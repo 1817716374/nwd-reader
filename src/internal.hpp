@@ -423,7 +423,62 @@ inline double elapsed(std::chrono::steady_clock::time_point start) {
              std::chrono::steady_clock::now() - start)
       .count();
 }
+// NWF loading-stage base transform. Column-major; maps coordinates in the
+// effective input unit to SceneSet output units. This is not a metric-world
+// correction of already transformed geometry or an aggregate relative
+// transform.
+struct ReferenceUnitTransform {
+  std::array<double, 16> matrix;
+  uint32_t input_units = 0, output_units = 0;
+  bool orientation_hint = false;
+};
+ReferenceUnitTransform reference_unit_transform(const Model &,
+                                                const NwfReference &,
+                                                uint32_t parent_units);
+ReferenceUnitTransform reference_unit_transform(
+    uint32_t source_units, const std::array<double, 16> &source_base,
+    const NwfReference &, uint32_t parent_units);
 std::array<double, 16> reference_placement_matrix(
     uint32_t source_units, const std::array<double, 16> &source_base,
     const NwfReference &, uint32_t parent_units);
+// Model orientation after reference loading, before SceneSet root replacement.
+// source contains the source partition's current vectors, not source-local
+// axes.
+using ::nwd::ReferenceOrientation;
+using ::nwd::ReferenceOrientationProfile;
+struct PreparedModelBaseAction;
+using ::nwd::ModelPartitionOrientation;
+ReferenceOrientation
+model_orientation_from_partition(const ReferenceOrientation &,
+                                 ReferenceOrientationProfile);
+ModelPartitionOrientation
+orientation_after_base_action(const ModelPartitionOrientation &,
+                              const PreparedModelBaseAction &,
+                              ReferenceOrientationProfile);
+ReferenceOrientation
+orientation_after_reference_override(const ReferenceOrientation &model,
+                                     const NwfReference &,
+                                     ReferenceOrientationProfile);
+using ::nwd::InitialUpSource;
+using ::nwd::InitialNorthPath;
+using ::nwd::InitialPartitionOrientation;
+// Direction phase of AddSceneInitialView only. world_up belongs to the already
+// selected/default-initialized current view; nullopt means its parts4 is
+// absent. SceneSet directions are filled independently only when exactly zero.
+// This is distinct from later GeneratePartitionForSceneSet root replacement.
+InitialPartitionOrientation initialize_partition_orientation(
+    const ReferenceOrientation &partition,
+    const std::optional<std::array<double, 3>> &world_up,
+    const ReferenceOrientation &scene_set, ReferenceOrientationProfile,
+    double vector_resolution = 1e-10, double rotation_tolerance = 1e-10);
+using ::nwd::SceneSetRootOrientation;
+// Root vectors are copied from the SceneSet after model orientation loading.
+// The tolerance is the native rotation-between-vectors default, not a vector
+// zero threshold. A supplied nonzero front is retained verbatim.
+SceneSetRootOrientation
+scene_set_root_orientation(const NwfData &, double rotation_tolerance = 1e-10);
+ReferenceOrientation reference_orientation(const Model &, const NwfReference &,
+                                           uint32_t parent_units,
+                                           const ReferenceOrientation &source,
+                                           ReferenceOrientationProfile);
 } // namespace nwd::detail

@@ -12,7 +12,7 @@
 - **共享字段定义**：读取 common schema、分区引用及外部几何描述中的有类型字段、GUID和包围盒。
 - **材质**：读取环境色、漫反射、高光、自发光、光泽度和透明度，以及资产节点、参数和贴图连接。
 - **纹理**：保留内嵌文件的原始字节，支持外部纹理查找、路径重映射和可用状态查询。
-- **引用加载**：递归加载 NWF 引用，复用同一源文件，同时保留各次引用的独立节点、分层材质覆盖、对象变换和纹理映射记录；被引用场景包含多个模型分区时，分别按各模型的基准变换应用引用放置。嵌套 NWF 也支持引用节点上的受支持 affine/单位放置，并与子树变换组合；旧式根覆盖和方向变化会作为不支持项报告。产品选择器可关联到模型路径或显式标记为 NWF 项目根，避免把项目级范围误认成某个引用模型的根路径；旧式引用覆盖按引用出现保留，SceneSet 缓存按版本分流读取。NWF 内多个图纸命名空间分别解析，`NwfData::additional_contexts` 保留各自的选择器、外观和变换数据；`ProjectOptions::nwf_context_namespace` 可显式选择根 NWF 的图纸上下文。
+- **引用加载**：递归加载 NWF 引用，复用同一源文件，同时保留各次引用的独立节点、分层材质覆盖、对象变换和纹理映射记录；被引用场景包含多个模型分区时，分别按各模型的基准变换应用引用放置。嵌套 NWF 也支持引用节点上的受支持 affine/单位放置，并与子树变换组合；方向覆盖按引用节点独立查询，旧式根覆盖仍会报告为不支持。产品选择器可关联到模型路径或显式标记为 NWF 项目根，避免把项目级范围误认成某个引用模型的根路径；旧式引用覆盖按引用出现保留，SceneSet 缓存按版本分流读取。NWF 内多个图纸命名空间分别解析，`NwfData::additional_contexts` 保留各自的选择器、外观和变换数据；`ProjectOptions::nwf_context_namespace` 可显式选择根 NWF 的图纸上下文。
 - **视点与选择集**：读取视点目录、相机与裁剪设置、批注、外观覆盖、静态选择和有类型的搜索条件。
 - **动画**：读取场景、轨道、关键帧、时间和插值开关，以及平移、旋转、缩放、颜色、不透明度和相机参数。
 - **脚本**：读取脚本启用状态、条件的取反/括号/AND/OR、动作顺序，以及键盘、定时器、变量、碰撞、动画、脚本和热点事件；保留消息、模型加载、变量设置、属性提取、视点和动画动作的数据与共享引用。
@@ -903,7 +903,29 @@ XML 读取限制输入长度、节点数、属性数、深度及解码文本总�
 
 NWF 引用支持替换源模型的基准变换，包含旋转、平移、缩放和剪切；已验证的单位覆盖会在米制项目矩阵中与基准替换组合，源几何仍共享。`model_base_matrix()` 返回源基准矩阵，`reference_placement_matrix()` 返回引用所需的米制修正矩阵。方向提示的变化单独保存在节点的 `orientation_changed` 中。
 
-`NwfReference.load_flags` 的 bit0、bit1、bit2 分别表示采用保存的单位、基准变换和朝向向量；版本244之前的缺省值为7，之后保留文件中的显式值。引用放置仅在 bit1 启用时替换基准变换；bit0/bit1可以组合不同的来源、引用和父级单位，项目矩阵在米制空间应用对应的基准修正。非恒等替换遇到奇异源基准时会明确报错。朝向向量保留原始记录，尚未提供加载后的有效向量查询；嵌套引用和Navisworks多文件根的最终矩阵仍未与产品运行时逐项对照。
+`NwfReference.load_flags` 的 bit0、bit1、bit2 分别表示采用保存的单位、基准变换和朝向向量；版本244之前的缺省值为7，之后保留文件中的显式值。引用放置仅在 bit1 启用时替换基准变换；bit0/bit1可以组合不同的来源、引用和父级单位，项目矩阵在米制空间应用对应的基准修正。非恒等替换遇到奇异源基准时会明确报错。朝向向量保留原始记录，加载阶段的方向可按引用出现查询。嵌套引用和Navisworks多文件根的最终矩阵仍未与产品运行时逐项对照。
+
+### 引用方向 / Reference directions
+
+`nwf_root_orientation(data)` 返回 SceneSet 根分区的三个方向。仅当前向为零时，从上方向生成前向并标记 `front_generated`。原始字段仍保存在 `NwfData` 中。
+
+`project_reference_orientation(project, id, profile)` 按引用出现计算方向。对嵌套 NWF 传入引用节点，对 NWD 或 NWC 传入引用下的具体模型节点。结果不修改共享数据。缺少分区方向时返回空值。未解析或未放置的节点、非法编号和无法可靠计算的变换抛出 `nwd::Error`。
+
+```cpp
+auto state = nwd::project_reference_orientation(
+    project, id, nwd::ReferenceOrientationProfile::native2026);
+if (state) {
+    const auto& partition = state->after_base.partition;
+    const auto& model = state->model_after_override;
+    // Use partition for the initial-view step. The saved override affects model.
+}
+```
+
+`native2017` 复制保存的方向，`native2026` 复制时逐个归一化。两者对实际变换后的分区方向都进行归一化。方向提示和方向覆盖不会对几何额外施加旋转。`initialize_nwf_orientation()` 接收基准变换后的分区方向、已选视图的上方向（缺失时传 `std::nullopt`）、当前父 SceneSet 方向和读取规则，返回初始化后的分区、模型及 SceneSet 方向。视图选择和插件回调由调用方处理。
+
+`nwf_root_orientation(data)` keeps the saved SceneSet directions and derives a front vector from up only when front is zero. For `project_reference_orientation`, pass a nested NWF occurrence or a specific model node under an NWD/NWC reference. The query preserves shared sources, returns `std::nullopt` for absent partition directions and throws `nwd::Error` for invalid or unresolved occurrences and unreliable transformations.
+
+Choose the loading profile explicitly. `native2017` copies saved directions, while `native2026` normalizes them individually. Both normalize transformed partition directions. The hint and the model-only override add no rotation to the geometry. To evaluate the initial-view step, pass `state->after_base.partition`, the selected world-up (or `std::nullopt`), the current parent SceneSet directions and the profile to `initialize_nwf_orientation()`. Its result separates partition, model and SceneSet directions. View selection and plugin callbacks remain with the caller.
 
 `NwfReference` 和 `NwfData` 的 `up`、`north`、`front` 分别返回保存的上向、北向和前向向量，不自动归一化或推算缺失方向。来源记录在格式版本109之前没有前向字段，`front` 返回零向量。
 

@@ -4012,7 +4012,9 @@ struct ProjectNode {
   std::array<double, 16> to_parent{1, 0, 0, 0, 0, 1, 0, 0,
                                    0, 0, 1, 0, 0, 0, 0, 1}; // meters to meters
   bool placement_supported = true;
-  bool orientation_changed = false; // source/reference orientation hint differs
+  // Change of transform hint relative to the source base (false at NWF root).
+  // Independent of the direction override selected by load_flags bit 2.
+  bool orientation_changed = false;
   // requested_path remains the original source. ProjectSource holds the NWC.
   bool used_nwc_companion = false;
 };
@@ -4297,6 +4299,60 @@ struct Project {
 const SavedPathBinding *saved_path_binding(const Project &, Id owner, Id block,
                                            Id path_link);
 Project load_project(const std::filesystem::path &, ProjectOptions = {});
+struct ReferenceOrientation {
+  std::array<double, 3> up{}, north{}, front{};
+};
+enum class ReferenceOrientationProfile { native2017, native2026 };
+// Explicit non-null partition/model states at a caller-selected load stage.
+// They need not match: source-load hooks and reference overrides can separate
+// them. None of these operations infer or execute plugin callbacks.
+struct ModelPartitionOrientation {
+  ReferenceOrientation model, partition;
+};
+enum class InitialUpSource { partition, view_world_up, default_y };
+enum class InitialNorthPath { projected, cross_x, cross_y };
+struct InitialPartitionOrientation {
+  ModelPartitionOrientation directions;
+  ReferenceOrientation scene_set;
+  InitialUpSource up_source = InitialUpSource::partition;
+  InitialNorthPath north_path = InitialNorthPath::projected;
+  bool front_generated = false;
+  std::array<bool, 3> scene_set_filled{};
+};
+struct SceneSetRootOrientation {
+  ReferenceOrientation directions;
+  bool front_generated = false;
+};
+// Directions are per occurrence. Profiles describe loading behavior and are
+// independent of the file version. All results own their values.
+struct NwfReferenceOrientation {
+  ReferenceOrientationProfile profile;
+  ReferenceOrientation source_partition;
+  ModelPartitionOrientation after_base;
+  ReferenceOrientation model_after_override;
+  uint32_t base_action_flags = 0;
+  bool orientation_hint = false;
+  bool override_selected = false;
+  bool source_front_generated = false; // nested SceneSet root only
+};
+// Project a SceneSet's saved vectors onto its root partition.
+SceneSetRootOrientation nwf_root_orientation(const NwfData &,
+                                           double rotation_tolerance = 1e-10);
+// Pass the nested NWF occurrence or an individual model node under an NWF
+// reference. Returns nullopt when the source partition has no saved directions.
+// Invalid, unresolved or unplaced occurrences throw Error. No plugin calls.
+std::optional<NwfReferenceOrientation>
+project_reference_orientation(const Project &, Id node,
+                              ReferenceOrientationProfile);
+// Explicit initial-view direction phase. Pass the partition after the base
+// action, the selected view's world-up (nullopt for absent), and the parent's
+// current SceneSet state. The model-only override does not modify the partition.
+InitialPartitionOrientation initialize_nwf_orientation(
+    const ReferenceOrientation &partition,
+    const std::optional<std::array<double, 3>> &world_up,
+    const ReferenceOrientation &scene_set, ReferenceOrientationProfile,
+    double vector_resolution = 1e-10, double rotation_tolerance = 1e-10);
+
   std::array<double, 16> model_base_matrix(const Model &);
 std::array<double, 16> nwf_transform_matrix(const NwfTransformOverride &);
 // Replaces the stored base transform in metric space, including validated

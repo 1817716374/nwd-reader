@@ -1,6 +1,7 @@
 #include "internal.hpp"
 #include "guid_store.hpp"
 #include "nwc_companion.hpp"
+#include "model_base_action.hpp"
 #include "xref_string.hpp"
 #include <cctype>
 #include <fstream>
@@ -12,6 +13,23 @@ namespace nwd {
 namespace {
 using namespace detail;
 using Matrix = std::array<double, 16>;
+std::array<double, 3> finite_direction(std::array<double, 3> v) {
+  for (double x : v)
+    require(std::isfinite(x), "nonfinite orientation");
+  return v;
+}
+std::array<double, 3> normalize_direction(std::array<double, 3> v) {
+  finite_direction(v);
+  // Native UnitVec uses a sum of squares and an exact zero-length branch.
+  const double length = std::sqrt((v[0] * v[0] + v[1] * v[1]) + v[2] * v[2]);
+  require(std::isfinite(length), "orientation length overflow");
+  if (length == 0)
+    return {};
+  for (auto &x : v)
+    x /= length;
+  return v;
+}
+
 std::optional<uint8_t> partition_original_overrides(const Object &o,
                                                     uint32_t version) {
   if (o.type != 32)
@@ -1919,16 +1937,12 @@ class Loader {
             require(bool(cs.nwf), "referenced file has no parsed scene");
             require(!r.legacy_override_patch,
                     "nested NWF legacy root override not supported");
-            require(r.orientation_flag == 0,
-                    "nested NWF orientation hint not supported");
-            if (r.load_flags & 4)
-              require(r.up == cs.nwf->up && r.north == cs.nwf->north &&
-                          r.front == cs.nwf->front,
-                      "nested NWF orientation override not supported");
+            // Saved directions are a model-only override. The transform hint
+            // does not apply a second rotation to the metric geometry.
             out.nodes[child].to_parent =
                 detail::reference_placement_matrix(
                     cs.nwf->linear_units, identity(), r, nwf->linear_units);
-            out.nodes[child].orientation_changed = false;
+            out.nodes[child].orientation_changed = r.orientation_flag != 0;
           }
         } catch (const Error &e) {
           out.nodes[child].placement_supported = false;
@@ -2350,20 +2364,41 @@ Matrix nwf_transform_matrix(const NwfTransformOverride &t) {
 Matrix model_base_matrix(const Model &m) {
   return attribute_matrix(base_attribute(m));
 }
-Matrix reference_placement_matrix(const Model &m, const NwfReference &r,
-                                  uint32_t parent_units) {
-  detail::require(m.linear_units >= 0, "unknown NWF source units");
+detail::ReferenceUnitTransform
+detail::reference_unit_transform(const Model &m, const NwfReference &r,
+                                 uint32_t parent_units) {
+  require(m.linear_units >= 0, "unknown NWF source units");
   const auto source_units = static_cast<uint32_t>(m.linear_units);
-  const bool replace_units = (r.load_flags & 1) != 0;
-  const bool replace_transform = (r.load_flags & 2) != 0;
+  const auto base = (r.load_flags & 2) ? identity() : model_base_matrix(m);
+  return reference_unit_transform(source_units, base, r, parent_units);
+}
+detail::ReferenceUnitTransform detail::reference_unit_transform(
+    uint32_t source_units, const std::array<double, 16> &source_base,
+    const NwfReference &r, uint32_t parent_units) {
+  (void)unit(source_units);
   (void)unit(parent_units);
-  detail::require(r.orientation_flag <= 1, "invalid NWF orientation hint");
-  if (!replace_transform &&
-      (!replace_units || r.linear_units == source_units))
-    return identity();
-  auto old = model_base_matrix(m);
-  return detail::reference_placement_matrix(source_units, old, r,
-                                            parent_units);
+  require(r.orientation_flag <= 1, "invalid NWF orientation hint");
+  const bool replace_transform = (r.load_flags & 2) != 0;
+  const auto input = (r.load_flags & 1) ? r.linear_units : source_units;
+  const auto old_input = replace_transform ? r.linear_units : source_units;
+  const auto old_output = replace_transform ? parent_units : source_units;
+  const double input_scale = unit(input) / unit(old_input);
+  const double output_scale = unit(old_output) / unit(parent_units);
+  auto matrix = replace_transform ? affine(r.affine) : source_base;
+  // Native row-vector ScaleLeft changes the linear rows, not translation;
+  // after transposition these are the public matrix's first three columns.
+  // Preserve the native order of the two scaling stages.
+  if (input != old_input)
+    for (unsigned col = 0; col < 3; ++col)
+      for (unsigned row = 0; row < 3; ++row)
+        matrix[col * 4 + row] *= input_scale;
+  if (old_output != parent_units)
+    for (unsigned col = 0; col < 4; ++col)
+      for (unsigned row = 0; row < 3; ++row)
+        matrix[col * 4 + row] *= output_scale;
+  for (double v : matrix)
+    require(std::isfinite(v), "nonfinite NWF unit-adjusted transform");
+  return {matrix, input, parent_units, r.orientation_flag != 0};
 }
 std::array<double, 16> detail::reference_placement_matrix(
     uint32_t source_units, const std::array<double, 16> &source_base,
@@ -2377,36 +2412,300 @@ std::array<double, 16> detail::reference_placement_matrix(
       (!replace_units || r.linear_units == source_units))
     return identity();
 
-  const auto input_units = replace_units ? r.linear_units : source_units;
-  const auto old_input_units = replace_transform ? r.linear_units
-                                                  : source_units;
-  const auto old_output_units = replace_transform ? parent_units
-                                                   : source_units;
-  const double input_scale = unit(input_units) / unit(old_input_units);
-  const double output_scale = unit(old_output_units) / unit(parent_units);
   auto old = source_base;
-  auto next = replace_transform ? affine(r.affine) : source_base;
-  if (input_units != old_input_units)
-    for (unsigned col = 0; col < 3; ++col)
-      for (unsigned row = 0; row < 3; ++row)
-        next[col * 4 + row] *= input_scale;
-  if (old_output_units != parent_units)
-    for (unsigned col = 0; col < 4; ++col)
-      for (unsigned row = 0; row < 3; ++row)
-        next[col * 4 + row] *= output_scale;
-  for (double value : next)
-    detail::require(std::isfinite(value), "nonfinite NWF unit-adjusted transform");
-
-  const auto output_scale_m = unit(parent_units);
+  auto next = detail::reference_unit_transform(source_units, source_base, r,
+                                               parent_units)
+                  .matrix;
+  const double output_scale = unit(parent_units);
   for (unsigned col = 0; col < 4; ++col)
     for (unsigned row = 0; row < 3; ++row) {
       old[col * 4 + row] *= source_scale;
-      next[col * 4 + row] *= output_scale_m;
+      next[col * 4 + row] *= output_scale;
     }
   if (old == next)
     return identity();
   return multiply(next, inverse(old));
 }
+detail::ReferenceBaseAction
+detail::prepare_reference_base_action(const Model &m, const NwfReference &r,
+                                      uint32_t parent_units) {
+  const auto next = reference_unit_transform(m, r, parent_units);
+  return {prepare_model_base_action(model_base_matrix(m), next.matrix,
+                                    next.orientation_hint),
+          next.input_units, next.output_units};
+}
+static detail::SceneSetRootOrientation
+ensure_front_orientation(const detail::ReferenceOrientation &scene,
+                         double tolerance) {
+  require(std::isfinite(tolerance) && tolerance >= 0,
+          "invalid orientation rotation tolerance");
+  SceneSetRootOrientation result{{finite_direction(scene.up),
+                                  finite_direction(scene.north),
+                                  finite_direction(scene.front)},
+                                 false};
+  if (scene.front != std::array<double, 3>{})
+    return result;
+  result.front_generated = true;
+  auto &front = result.directions.front;
+  front = {0, 0, -1};
+  // ComputeFront rotates canonical up +Y onto the stored up, then rotates -Z.
+  // North is unrelated. Keep the native strict parallel/antiparallel tests.
+  const double dot = scene.up[1];
+  if (1 - dot < tolerance || 1 + dot < tolerance)
+    return result;
+  // +Y cross up. At the antipode, native +Y cross +X is -Z, so its half-turn
+  // also leaves front=-Z; that special branch has already returned above.
+  const auto axis = normalize_direction({scene.up[2], 0, -scene.up[0]});
+  const double sin_half = std::sqrt((1 - dot) * .5);
+  const double cos_half = std::sqrt((1 + dot) * .5);
+  const double x = axis[0] * sin_half, z = axis[2] * sin_half;
+  // The row-vector quaternion matrix has no implicit quaternion normalization.
+  // Only its third row is needed to transform canonical front=-Z.
+  const double twice_x = x + x;
+  front = normalize_direction(
+      {-(twice_x * z), twice_x * cos_half, -(1 - twice_x * x)});
+  return result;
+}
+detail::SceneSetRootOrientation
+detail::scene_set_root_orientation(const NwfData &scene, double tolerance) {
+  return ensure_front_orientation({scene.up, scene.north, scene.front},
+                                  tolerance);
+}
+
+detail::ReferenceOrientation
+detail::model_orientation_from_partition(const ReferenceOrientation &partition,
+                                         ReferenceOrientationProfile profile) {
+  require(profile == ReferenceOrientationProfile::native2017 ||
+              profile == ReferenceOrientationProfile::native2026,
+          "unknown reference orientation profile");
+  const auto copy = profile == ReferenceOrientationProfile::native2026
+                        ? normalize_direction
+                        : finite_direction;
+  return {copy(partition.up), copy(partition.north), copy(partition.front)};
+}
+
+detail::ModelPartitionOrientation
+detail::orientation_after_base_action(const ModelPartitionOrientation &before,
+                                      const PreparedModelBaseAction &action,
+                                      ReferenceOrientationProfile profile) {
+  require(profile == ReferenceOrientationProfile::native2017 ||
+              profile == ReferenceOrientationProfile::native2026,
+          "unknown reference orientation profile");
+  require((action.delta.flags & ~23u) == 0 &&
+              action.update_required == (action.delta.flags != 0),
+          "inconsistent prepared orientation action");
+  if (!action.update_required)
+    return before; // No copy/normalization, including the model/partition
+                   // split.
+  const auto transform = [&](const std::array<double, 3> &v) {
+    finite_direction(v);
+    auto result = v;
+    if (action.delta.flags & 7) {
+      const auto &delta = action.delta.matrix;
+      for (unsigned row = 0; row < 3; ++row)
+        result[row] =
+            (delta[row] * v[0] + delta[4 + row] * v[1]) + delta[8 + row] * v[2];
+    }
+    // A translation-only action still constructs UnitVec for each direction.
+    return normalize_direction(result);
+  };
+  const ReferenceOrientation partition{transform(before.partition.up),
+                                       transform(before.partition.north),
+                                       transform(before.partition.front)};
+  return {model_orientation_from_partition(partition, profile), partition};
+}
+
+detail::ReferenceOrientation detail::orientation_after_reference_override(
+    const ReferenceOrientation &model, const NwfReference &reference,
+    ReferenceOrientationProfile profile) {
+  require(profile == ReferenceOrientationProfile::native2017 ||
+              profile == ReferenceOrientationProfile::native2026,
+          "unknown reference orientation profile");
+  if (!(reference.load_flags & 4))
+    return model;
+  return model_orientation_from_partition(
+      {reference.up, reference.north, reference.front}, profile);
+}
+
+detail::InitialPartitionOrientation detail::initialize_partition_orientation(
+    const ReferenceOrientation &partition,
+    const std::optional<std::array<double, 3>> &world_up,
+    const ReferenceOrientation &scene_set, ReferenceOrientationProfile profile,
+    double resolution, double rotation_tolerance) {
+  require(profile == ReferenceOrientationProfile::native2017 ||
+              profile == ReferenceOrientationProfile::native2026,
+          "unknown reference orientation profile");
+  require(std::isfinite(resolution) && resolution >= 0 &&
+              std::isfinite(resolution * resolution),
+          "invalid orientation vector resolution");
+  InitialPartitionOrientation out;
+  out.directions.partition = partition;
+  out.scene_set = scene_set;
+  auto &p = out.directions.partition;
+  finite_direction(p.up);
+  if (p.up == std::array<double, 3>{}) {
+    out.up_source =
+        world_up ? InitialUpSource::view_world_up : InitialUpSource::default_y;
+    p.up =
+        world_up ? finite_direction(*world_up) : std::array<double, 3>{0, 1, 0};
+  }
+  const auto cross = [](const std::array<double, 3> &a,
+                        const std::array<double, 3> &b) {
+    finite_direction(a);
+    finite_direction(b);
+    return finite_direction({a[1] * b[2] - a[2] * b[1],
+                             a[2] * b[0] - a[0] * b[2],
+                             a[0] * b[1] - a[1] * b[0]});
+  };
+  const auto length2 = [](const std::array<double, 3> &v) {
+    const auto square = (v[0] * v[0] + v[1] * v[1]) + v[2] * v[2];
+    require(std::isfinite(square), "orientation cross length overflow");
+    return square;
+  };
+  const double threshold = resolution * resolution;
+  const auto sideways = cross(p.north, p.up);
+  if (length2(sideways) > threshold) {
+    p.north = normalize_direction(cross(p.up, sideways));
+  } else {
+    auto fallback = cross(p.up, {1, 0, 0});
+    out.north_path = InitialNorthPath::cross_x;
+    // The two native comparisons deliberately differ at equality.
+    if (length2(fallback) < threshold) {
+      fallback = cross(p.up, {0, 1, 0});
+      out.north_path = InitialNorthPath::cross_y;
+    }
+    p.north = normalize_direction(fallback);
+  }
+  const auto front = ensure_front_orientation(p, rotation_tolerance);
+  p.front = front.directions.front;
+  out.front_generated = front.front_generated;
+  out.directions.model = model_orientation_from_partition(p, profile);
+  const std::array<const std::array<double, 3> *, 3> model{
+      &out.directions.model.up, &out.directions.model.north,
+      &out.directions.model.front};
+  const std::array<std::array<double, 3> *, 3> target{
+      &out.scene_set.up, &out.scene_set.north, &out.scene_set.front};
+  for (unsigned i = 0; i < 3; ++i)
+    if (*target[i] == std::array<double, 3>{}) {
+      *target[i] = *model[i];
+      out.scene_set_filled[i] = true;
+    }
+  return out;
+}
+
+detail::ReferenceOrientation detail::reference_orientation(
+    const Model &m, const NwfReference &r, uint32_t parent_units,
+    const ReferenceOrientation &source, ReferenceOrientationProfile profile) {
+  // A final-field projection may skip the old-base computation if the saved
+  // override selects all three directions. It is not a full loading operation.
+  if (r.load_flags & 4)
+    return orientation_after_reference_override({}, r, profile);
+  const auto initial = model_orientation_from_partition(source, profile);
+  const auto prepared = prepare_reference_base_action(m, r, parent_units);
+  return orientation_after_base_action({initial, source}, prepared.action,
+                                       profile)
+      .model;
+}
+
+Matrix reference_placement_matrix(const Model &m, const NwfReference &r,
+                                  uint32_t parent_units) {
+  detail::require(m.linear_units >= 0, "unknown NWF source units");
+  const auto source_units = static_cast<uint32_t>(m.linear_units);
+  (void)unit(parent_units);
+  const bool replace_units = (r.load_flags & 1) != 0;
+  const bool replace_transform = (r.load_flags & 2) != 0;
+  detail::require(r.orientation_flag <= 1, "invalid NWF orientation hint");
+  // With the source units still selected, an unselected transform leaves the
+  // source model's metric placement unchanged. This fast path also avoids
+  // inverting a possibly singular base transform.
+  if (!replace_transform &&
+      (!replace_units || r.linear_units == source_units))
+    return identity();
+  // ApplyToPartition chooses either the source base or the reference affine;
+  // both are projected through the same source-unit-aware helper.
+  return detail::reference_placement_matrix(source_units,
+                                            model_base_matrix(m), r,
+                                            parent_units);
+}
+SceneSetRootOrientation nwf_root_orientation(const NwfData &data,
+                                            double tolerance) {
+  return detail::scene_set_root_orientation(data, tolerance);
+}
+
+std::optional<NwfReferenceOrientation>
+project_reference_orientation(const Project &project, Id id,
+                              ReferenceOrientationProfile profile) {
+  using namespace detail;
+  require(profile == ReferenceOrientationProfile::native2017 ||
+              profile == ReferenceOrientationProfile::native2026,
+          "unknown reference orientation profile");
+  require(id < project.nodes.size(), "orientation node outside project");
+  const auto &node = project.nodes[id];
+  const bool nested = node.model == none;
+  const Id link = nested ? id : node.parent;
+  require(link < project.nodes.size(), "orientation reference outside project");
+  const auto &occ = project.nodes[link];
+  require(occ.parent < project.nodes.size() && occ.reference != none &&
+              occ.source < project.sources.size() && occ.source == node.source &&
+              occ.placement_supported && node.placement_supported &&
+              occ.status == "loaded" && node.status == "loaded",
+          "expected a placed NWF reference or referenced model");
+  const auto owner = project.nodes[occ.parent].source;
+  require(owner < project.sources.size() && project.sources[owner].nwf,
+          "orientation requires parent SceneSet");
+  const auto &parent = *project.sources[owner].nwf;
+  require(occ.reference < parent.references.size(),
+          "orientation reference outside SceneSet");
+  const auto &r = parent.references[occ.reference];
+  const auto &source = project.sources[node.source];
+  NwfReferenceOrientation result{};
+  result.profile = profile;
+  PreparedModelBaseAction action;
+  if (nested) {
+    require(bool(source.nwf), "select a model node for a scene reference");
+    const auto root = nwf_root_orientation(*source.nwf);
+    result.source_partition = root.directions;
+    result.source_front_generated = root.front_generated;
+    const auto next = reference_unit_transform(source.nwf->linear_units,
+                                               identity(), r,
+                                               parent.linear_units);
+    action = prepare_model_base_action(identity(), next.matrix,
+                                       next.orientation_hint);
+  } else {
+    require(source.scene && node.model < source.scene->models.size(),
+            "orientation model outside source");
+    const auto &model = source.scene->models[node.model];
+    if (source.version < 53)
+      return std::nullopt;
+    const auto &root = path_object(model, 0);
+    if (root.type != 32 || root.numbers.empty())
+      return std::nullopt;
+    const auto fields = partition_orientation_fields(root, source.version);
+    result.source_partition = {fields.up, fields.north,
+                               fields.front.value_or(std::array<double, 3>{})};
+    action = prepare_reference_base_action(model, r, parent.linear_units).action;
+  }
+  const auto &partition = result.source_partition;
+  result.after_base = orientation_after_base_action(
+      {model_orientation_from_partition(partition, profile), partition},
+      action, profile);
+  result.model_after_override =
+      orientation_after_reference_override(result.after_base.model, r, profile);
+  result.override_selected = (r.load_flags & 4) != 0;
+  result.orientation_hint = action.orientation_hint;
+  result.base_action_flags = action.delta.flags;
+  return result;
+}
+
+InitialPartitionOrientation initialize_nwf_orientation(
+    const ReferenceOrientation &partition,
+    const std::optional<std::array<double, 3>> &world_up,
+    const ReferenceOrientation &scene_set, ReferenceOrientationProfile profile,
+    double resolution, double tolerance) {
+  return detail::initialize_partition_orientation(partition, world_up, scene_set,
+                                                  profile, resolution, tolerance);
+}
+
 const Model &appearance_arena(const Project &p, ProjectAppearance a) {
   const auto &s = p.sources.at(a.source);
   if (a.model == none) {
