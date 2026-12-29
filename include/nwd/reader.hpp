@@ -4232,13 +4232,19 @@ struct ProjectOptions {
   uint64_t max_external_rcs_voxels = 1000000;
   // Allow matching NWC snapshots of loader inputs. Explicit remaps win.
   bool use_nwc_companions = true;
+  // Apply v72 NWF selectors to converted 3DS meshes on a unique structural
+  // and bounds match. Native fragment checksums cannot be verified there.
+  // Candidates are exposed in Project::studio_bindings even when disabled.
+  bool accept_studio_bounds = false;
 };
+struct StudioData; // Optional 3DS source records, see nwd/studio.hpp
 struct ProjectSource {
   std::filesystem::path path;
   uint32_t version = 0;
   std::shared_ptr<const Scene> scene;
   std::shared_ptr<const NwfData> nwf;
   std::shared_ptr<const ProductData> products;
+  std::shared_ptr<const StudioData> studio; // NWF external 3DS, version is 0
 };
 enum class NwfOverrideProfile { native2013, native2017, native2026 };
 struct NwfRootState {
@@ -4526,6 +4532,12 @@ struct PresenterResourceReference {
   std::shared_ptr<const std::vector<uint8_t>>
       bytes; // shared embedded/external bytes when texture loading is enabled
 };
+struct StudioBinding {
+  Id owner = none, link = none; // NWF occurrence and its PathMap ID
+  Id node = none, path = none;  // model occurrence and Model.paths ID
+  bool empty_mesh = false;
+  bool accepted = false; // structural match only, never a checksum assertion
+};
 struct Project {
   std::vector<ProjectSource> sources; // shared scene or selected NWF context
   std::vector<ProjectNode> nodes; // each reference occurrence stays distinct
@@ -4556,6 +4568,7 @@ struct Project {
   // within each owner. See transform_overrides for per-instance matrices.
   std::vector<NwfTransformBinding> transform_bindings;
   std::vector<NwfAppearanceBinding> appearance_bindings;
+  std::vector<StudioBinding> studio_bindings;
 };
 const SavedPathBinding *saved_path_binding(const Project &, Id owner, Id block,
                                            Id path_link);

@@ -1,4 +1,5 @@
 #include <nwd/reader.hpp>
+#include <nwd/studio.hpp>
 #include <iostream>
 static const char *content_status(
     nwd::ExternalGeometryFile::ContentStatus status) {
@@ -24,7 +25,16 @@ static int run(const std::filesystem::path &file) {
     options.reader.products = true;
     // options.search_paths.push_back(texture_directory);
     // options.remaps.emplace_back(original_name, local_file);
+    // options.accept_studio_bounds = true; // See the 3DS matching policy.
     auto project = nwd::load_project(file, options);
+    for (const auto &src : project.sources)
+      if (src.studio)
+        std::cout << "3DS meshes " << src.studio->meshes.size()
+                  << ", materials " << src.studio->materials.size()
+                  << ", cameras " << src.studio->cameras.size() << '\n';
+    if (!project.studio_bindings.empty())
+      std::cout << "3DS path candidates " << project.studio_bindings.size()
+                << ", accepted " << options.accept_studio_bounds << '\n';
     for (const auto &w : project.warnings)
       std::cerr << w << '\n';
     for (nwd::Id id = 0; id < project.nodes.size(); ++id) {

@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "nwd/studio.hpp"
 #include "guid_store.hpp"
 #include "nwc_companion.hpp"
 #include "model_base_action.hpp"
@@ -336,6 +337,7 @@ ProjectAppearance resolve_appearance(const Project &p, Id node, Id instance,
     return groups.front().appearance;
   return {sid, none, initial.default_appearance};
 }
+#include "studio.inc"
 class Loader {
   ProjectOptions options;
   Project out;
@@ -346,7 +348,7 @@ class Loader {
     // Retain the mapped directory only when other sheets may be requested.
     std::optional<Document> multisheet;
   };
-  std::map<std::string, CachedFile> cache;
+  std::map<std::pair<std::string, bool>, CachedFile> cache;
   // Indexed by source, then directory block. An unknown prefix is not a
   // sibling sheet: keep its selectors visible as unresolved.
   std::vector<std::vector<bool>> inactive_products;
@@ -670,6 +672,21 @@ class Loader {
     if (protein)
       r.protein_classification = protein->classification;
     const auto &owner = out.sources.at(sid).path;
+    if (out.sources[sid].studio) {
+      // External 3DS texture names are relative to the mesh file and
+      // have no container directory or Navisworks XRef table.
+      r.uses_xref = false;
+      try {
+        auto target = resolve(owner, requested);
+        r.status = target.status;
+        r.file = target.file;
+      } catch (const std::exception &e) {
+        r.status = "reference_error";
+        r.diagnostic = e.what();
+      }
+      file_references.emplace(cache_key, result);
+      return result;
+    }
     try {
       auto &context = file_context(owner);
       r.scope_status = context.scope;
@@ -930,9 +947,10 @@ class Loader {
       }
     }
   }
-  Id source(const std::filesystem::path &file, std::string_view selector) {
+  Id source(const std::filesystem::path &file, std::string_view selector,
+            bool studio_reference) {
     const auto k = key(file);
-    auto &entry = cache[k];
+    auto &entry = cache[{k, studio_reference}];
     if (entry.first != none) {
       // A scene stores every model partition in one shared source.
       if (out.sources[entry.first].scene)
@@ -947,6 +965,16 @@ class Loader {
     require(out.sources.size() <
                 std::min<uint64_t>(none, options.reader.max_objects),
             "project source limit");
+    if (studio_reference) {
+      ProjectSource src;
+      src.path = file;
+      studio::load(src, options.reader);
+      const auto id = static_cast<Id>(out.sources.size());
+      out.sources.push_back(std::move(src));
+      inactive_products.emplace_back();
+      entry.first = id;
+      return id;
+    }
     Document d = [&] {
       if (entry.multisheet)
         return *entry.multisheet;
@@ -1100,6 +1128,8 @@ class Loader {
   }
   bool match(const NwfPath &p, const Model &m, Id id, Id project_node,
              const ModelIndex &model_index, bool legacy_fragments) {
+    if ((p.flags & 256) && out.sources[out.nodes[project_node].source].studio)
+      return false; // A converted mesh has no serialized NWC checksum.
     return match_path_fields(p, m, id, model_index, legacy_fragments) &&
            matches_node_guid(p, project_node, id);
   }
@@ -1222,7 +1252,11 @@ class Loader {
       const double expected = path.bounds[axis] * path_unit_scale;
       if (!std::isfinite(expected))
         return false;
-      const double tolerance = 1e-4 + std::abs(expected) * 1e-10;
+      // The 3DS source frame and vertices are binary32. Only this
+      // conversion uses a separate tolerance in the NWF coordinate unit.
+      const bool studio = bool(out.sources[out.nodes[project_node].source].studio);
+      const double tolerance = studio ? 0.005 * path_unit_scale
+                                      : 1e-4 + std::abs(expected) * 1e-10;
       if (std::abs(entry.bounds[axis] - expected) > tolerance)
         return false;
     }
@@ -1578,10 +1612,26 @@ class Loader {
           if (p.parent == 0 && p.type == 32 &&
               match(p, m, 0, node, *indices.at(node), false))
             found.emplace_back(node, 0);
-          for (auto child : children)
-            if (match(p, m, child, node, *indices.at(node),
-                      legacy_fragments(node)))
+          for (auto child : children) {
+            // Only the v72 lcodp3ds0 global PathMap has been checked.
+            // Do not discard a checksum constraint on native sources.
+            constexpr unsigned studio_fields = 1 | 2 | 4 | 16 | 64 | 256;
+            if (!local && out.sources[source_id].version == 72 &&
+                out.sources[out.nodes[node].source].studio &&
+                p.flags == studio_fields &&
+                p.sibling >= 0 && p.type == 22 && p.class_name == "Mesh" &&
+                p.bounds_bit16 && !p.bounds_bit32 && p.bounds.size() == 6) {
+              NwfPath key;
+              key.flags = p.flags & ~256u;
+              key.type = p.type;
+              key.name = p.name;
+              key.class_name = p.class_name;
+              if (match_path_fields(key, m, child, *indices.at(node), false))
+                found.emplace_back(node, child);
+            } else if (match(p, m, child, node, *indices.at(node),
+                             legacy_fragments(node)))
               found.emplace_back(node, child);
+          }
         }
         // Bounds are authoritative when paired with the fragment checksum
         // sequence (verified against real 2023 NWFs). Without checksums, use
@@ -1592,6 +1642,13 @@ class Loader {
             p.bounds.size() == 6 && ((p.flags & 256) || found.size() > 1)) {
           const bool include_descendants = !(p.flags & 256);
           std::erase_if(found, [&](const Location &candidate) {
+            if ((p.flags & 256) &&
+                out.sources[out.nodes[candidate.first].source].studio) {
+              auto parts = indices.at(candidate.first)->instances(candidate.second);
+              if (parts.empty() || p.fragment_checksums.empty())
+                return !parts.empty() || !p.fragment_checksums.empty() ||
+                       *p.bounds_bit16 != std::array<double, 6>{1, 1, 1, 0, 0, 0};
+            }
             auto matches = [&](bool local_union) {
               return matches_path_bounds(
                   p, candidate.first, candidate.second,
@@ -1618,6 +1675,20 @@ class Loader {
                 return x == found.front();
               }))
             found.resize(1);
+        }
+        if (found.size() == 1 && (p.flags & 256) &&
+            out.sources[out.nodes[found[0].first].source].studio) {
+          const auto [node, path] = found.front();
+          require(out.studio_bindings.size() < options.reader.max_objects,
+                  "3DS binding limit");
+          out.studio_bindings.push_back({owner, static_cast<Id>(i), node, path,
+                                         p.fragment_checksums.empty(),
+                                         options.accept_studio_bounds});
+          if (!options.accept_studio_bounds) {
+            missing("3DS candidate without native fragment checksum for NWF path " +
+                    std::to_string(i));
+            continue;
+          }
         }
         if (found.size() == 1)
           mapping[i] = std::move(found);
@@ -1960,7 +2031,7 @@ class Loader {
   void visit(const std::filesystem::path &file, Id node, unsigned depth,
              const std::string &partition = {},
              std::string_view nwf_context_namespace = {},
-             bool ancestor_snapshot = false) {
+             bool ancestor_snapshot = false, bool studio_reference = false) {
     if (depth > options.max_reference_depth) {
       out.nodes[node].status = "depth_limit";
       missing("reference depth exceeded: " + utf8(file));
@@ -1969,7 +2040,8 @@ class Loader {
     Id sid;
     try {
       sid = source(file, depth ? std::string_view(partition)
-                               : nwf_context_namespace);
+                               : nwf_context_namespace,
+                   studio_reference);
     } catch (const std::exception &e) {
       out.nodes[node].status = "parse_error";
       missing(utf8(file) + ": " + e.what());
@@ -2085,7 +2157,13 @@ class Loader {
               out.warnings.push_back("referenced file differs from saved size: " +
                                      utf8(resolved.file));
           }
-      visit(resolved.file, child, depth + 1, r.partition, {}, reset_children);
+      const auto ext = utf8(resolved.file.extension());
+      const bool studio_child =
+          r.plugin == "lcodp3ds0" && (r.load_flags & 3) == 3 &&
+          ext.size() == 4 && ext.starts_with(".3") &&
+          (ext[2] == 'd' || ext[2] == 'D') && (ext[3] == 's' || ext[3] == 'S');
+      visit(resolved.file, child, depth + 1, r.partition, {}, reset_children,
+            studio_child);
       const auto &child_root = out.nodes[child].root_overrides;
       roots_available &= child_root.partition_node != none;
       if (nwf->references.size() == 1)

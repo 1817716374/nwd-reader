@@ -328,6 +328,16 @@ for (const auto& item : saved.items) { // saved 是 nwd::SavedItems
 
 `animation_enum_name(AnimationEnum, value)` 查询播放起止、停止、变量、定时器和事件触发模式的稳定名称；未知值返回空视图。例如播放起点值2表示 `current_position`，终点值2表示 `specified_time`，须选择对应枚举域。原始数值保持不变。含非空脚本的原生文件验证仍不足，应检查每块状态。
 
+### NWF 引用的 3DS 网格 / 3DS mesh references in NWF
+
+`load_project()` 支持由 `lcodp3ds0` 引用、保存了单位与变换覆盖并带关键帧层级的 3DS 文件。通过 `ProjectSource::scene` 读取共享三角网格、实例、材质和 UV，通过 `project_world_matrix()` 取每次引用的米制变换。包含 [nwd/studio.hpp](include/nwd/studio.hpp) 后，可从 `ProjectSource::studio` 读取原始节点编号、材质分组、面标志、平滑组、纹理通道、相机和关键帧。场景使用第一组关键帧。名称保留源文件的字节编码，3DS 光源目前只统计数量。
+
+对内部版本 72 的工程，设置 `options.reader.products = true` 可检查保存的选择器。3DS 文件没有对应的原生片段校验值，默认将唯一的结构和包围盒候选列在 `Project::studio_bindings` 中，保留未解析状态。若接受这种匹配，可在加载前设置 `options.accept_studio_bounds = true`。此时 `accepted` 表示按该策略选用，不能证明几何完全相同。空网格按空边界和空片段列表另行核对。NWD/NWC 的校验规则保持不变。
+
+`load_project()` reads 3DS mesh references from `lcodp3ds0` with saved unit and transform overrides and a keyframe hierarchy. Use `ProjectSource::scene` for shared triangles, occurrences, materials and UVs. Use `project_world_matrix()` for metric placement. Include [nwd/studio.hpp](include/nwd/studio.hpp) to inspect `ProjectSource::studio` for node IDs, face groups, smoothing masks, texture channels, cameras and keys. `strip_faces` and `palette_vertices` map geometry slots back to source IDs. The scene uses the first keys. Names retain their original bytes. Only the count of 3DS lights is available.
+
+Set `options.reader.products = true` to load saved selectors. For wire version 72, `Project::studio_bindings` lists unique candidates by hierarchy, sibling slot, class, name and transformed local bounds (0.005 project units per component). Empty meshes require the empty box and no stored fragments. The default leaves these assignments unresolved because native fragment checksums are unavailable. Set `options.accept_studio_bounds = true` before loading to apply the candidates. Even an accepted match cannot distinguish different meshes with identical structure and bounds. This option does not change NWD/NWC checksum validation.
+
 ### NWF 引用的 NWC 缓存 / NWC snapshots for NWF references
 
 当 NWF 通过 `LcNwcLoaderPlugin:` 引用 DWG 等源文件时，`load_project()` 默认在源文件旁、项目目录和 `search_paths` 中查找同名的 `.nwc`。只有一份候选符合保存的源路径、图纸、时间戳、大小、插件版本、选项和依赖记录时，才自动使用它。调用方的 `remaps` 优先。可设置 `ProjectOptions::use_nwc_companions = false` 关闭自动查找。
