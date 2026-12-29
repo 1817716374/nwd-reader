@@ -231,7 +231,7 @@ options.nwf_context_namespace = "com.autodesk.dwf.ePlot_<sheet-id>";
 auto project = nwd::load_project("drawing.nwf", options);
 ```
 
-该选择只作用于根 NWF；嵌套 NWF 使用自身默认上下文。`Document::read_nwf_context(namespace)` 可单独读取精确命名空间；空字符串保持 `read_nwf()` 的默认行为。
+该选择只作用于根 NWF；嵌套 NWF 使用自身默认上下文。`Document::read_nwf_context(namespace)` 可单独读取精确命名空间；空字符串保持 `read_nwf()` 的默认行为。启用 `reader.products` 时，产品目录仍覆盖整个文件。项目绑定和 Presenter 资源只排除已确认属于其他 SceneSet 的块。缺少对应 SceneSet 的非空路径引用会报告为未解析，避免误用当前图纸的 PathMap。
 
 ```sh
 cmake -S examples -B build-examples -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/path/to/install
@@ -912,7 +912,9 @@ for (const auto& field : simulation.ordered_fields) {
 
 `DatabaseLinks` 的名称索引属于自身的 `objects`，与 SQL、连接字符串和字段映射一起返回；`tagged_connection` 使用 UTF-8，保留宏表达式，不执行外部数据库查询。`Grids` 保留系统、轴线和楼层层级，段类型 `5` 是直线、`2` 是圆弧。`GuidStore` 保留源顺序和重复 GUID；`SceneStatistics.text` 保留统计报告原文。
 
-`SavedItem.sheet_info` 返回图纸ID、初始文件/图纸、属性类别和来源GUID；文件根的 `file_info.default_sheet_matches` 按原始图纸ID列出所有直接子项匹配，不擅自消除重复。`light` 的 `object` 与 `material_asset` 索引属于同一 `SavedItems.objects`，现代灯光另提供 `position` 和 `target`。
+`SavedItem.sheet_info` 返回图纸 ID、初始文件和图纸、属性类别及来源 GUID。内部版本 222–430 在 `legacy_file_and_sheet` 中保留原字符串，按首个 `?` 分出 `initial_file` 与 `initial_sheet`。没有分隔符时后者未设置，末尾分隔符对应空字符串。431 起两个字段独立读取。
+
+文件根的 `file_info.default_sheet_matches` 按原始图纸ID列出所有直接子项匹配，不擅自消除重复。`light` 的 `object` 与 `material_asset` 索引属于同一 `SavedItems.objects`，现代灯光另提供 `position` 和 `target`。
 
 `FileDatabase.tables` 保留数据库普通表的原始列与行；`DatabaseCell` 区分NULL、64位整数、浮点数、字符串和二进制字节。空BLOB与NULL、自动索引的NULL SQL与空字符串分别保留。`schema` 保留视图/索引/触发器定义，但读取器不会执行这些定义。`unread_virtual_tables` 返回保留了DDL但未读取其逻辑行的虚拟表名；对应 `ProductBlock` 状态为 `partial`，普通表和可见的shadow tables仍保留。应用表中BLOB内部格式和业务关联需另行解释。
 

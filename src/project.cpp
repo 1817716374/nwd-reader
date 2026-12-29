@@ -139,11 +139,17 @@ struct Resolution {
   std::filesystem::path file;
   std::string status = "missing";
 };
+std::string_view product_namespace(std::string_view name) {
+  auto split = name.rfind('\\');
+  return split == name.npos ? std::string_view{} : name.substr(0, split);
+}
 template <class F>
-void product_selectors(const ProductData &products, F callback) {
+void product_selectors(const ProductData &products,
+                       const std::vector<bool> &inactive, F callback) {
   for (Id block = 0; block < products.blocks.size(); ++block) {
     const auto &b = products.blocks[block];
-    if (b.status != ProductStatus::decoded)
+    if ((!inactive.empty() && inactive[block]) ||
+        b.status != ProductStatus::decoded)
       continue;
     std::visit(
         [&](const auto &v) {
@@ -178,6 +184,9 @@ class Loader {
   ProjectOptions options;
   Project out;
   std::map<std::string, Id> cache;
+  // Indexed by source, then directory block. An unknown prefix is not a
+  // sibling sheet: keep its selectors visible as unresolved.
+  std::vector<std::vector<bool>> inactive_products;
   std::map<Id, std::unique_ptr<NodeGuidIndex>> node_guid_indices;
   std::set<std::string> active;
   std::map<std::pair<Id, Id>, std::vector<ProjectAppearance>> overrides;
@@ -596,20 +605,12 @@ class Loader {
     ProjectSource s;
     s.path = file;
     s.version = d.version();
-    bool nwf =
-        std::any_of(d.chunks().begin(), d.chunks().end(), [](const Chunk &c) {
-          return c.name.ends_with("LcOpNwfSceneSet");
-        });
-    std::set<std::string, std::less<>> nwf_context_namespaces;
-    if (nwf)
-      for (const auto &chunk : d.chunks())
-        if (chunk.name.ends_with("LcOpNwfSceneSet")) {
-          const auto separator = chunk.name.rfind('\\');
-          nwf_context_namespaces.insert(
-              separator == chunk.name.npos
-                  ? std::string{}
-                  : chunk.name.substr(0, separator));
-        }
+    std::set<std::string_view> nwf_context_namespaces;
+    for (const auto &chunk : d.chunks())
+      if (chunk.name == "LcOpNwfSceneSet" ||
+          chunk.name.ends_with("\\LcOpNwfSceneSet"))
+        nwf_context_namespaces.insert(product_namespace(chunk.name));
+    const bool nwf = !nwf_context_namespaces.empty();
     if (nwf)
       s.nwf = std::make_shared<NwfData>(
           d.read_nwf_context(nwf_context_namespace));
@@ -618,21 +619,21 @@ class Loader {
     if (options.reader.products)
       s.products = s.scene ? s.scene->products
                            : std::make_shared<ProductData>(d.read_products());
+    std::vector<bool> inactive;
     if (s.products) {
+      if (s.nwf) {
+        nwf_context_namespaces.erase(s.nwf->path_map_namespace);
+        if (!nwf_context_namespaces.empty())
+          inactive.resize(d.chunks().size());
+      }
       size_t remaining = 0;
       const auto &parsed =
           s.scene ? s.scene->parsed_chunks : s.nwf->parsed_chunks;
       for (size_t i = 0; i < d.chunks().size(); ++i) {
-        if (nwf && !nwf_context_namespace.empty() && !parsed[i]) {
-          const auto &name = d.chunks()[i].name;
-          const auto separator = name.rfind('\\');
-          const auto chunk_namespace =
-              separator == name.npos ? std::string_view{}
-                                     : std::string_view(name).substr(
-                                           0, separator);
-          if (nwf_context_namespaces.contains(chunk_namespace) &&
-              chunk_namespace != nwf_context_namespace)
-            continue;
+        if (!inactive.empty() && nwf_context_namespaces.contains(
+                                     product_namespace(d.chunks()[i].name))) {
+          inactive[i] = true;
+          continue;
         }
         if (s.products->blocks[i].status == ProductStatus::failed ||
             s.products->blocks[i].status == ProductStatus::partial ||
@@ -646,6 +647,7 @@ class Loader {
     }
     auto id = static_cast<Id>(out.sources.size());
     out.sources.push_back(std::move(s));
+    inactive_products.push_back(std::move(inactive));
     cache.emplace(std::move(cache_key), id);
     // Reuse eager Scene resource buffers, retaining file directory identity.
     if (auto scene = out.sources[id].scene; scene && options.reader.resources) {
@@ -830,14 +832,8 @@ class Loader {
     if (!source.products)
       return;
     for (Id block = 0; block < source.products->blocks.size(); ++block) {
-      const auto &chunk_name = source.products->chunks.at(block).name;
-      const auto separator = chunk_name.rfind('\\');
-      const auto chunk_namespace =
-          separator == chunk_name.npos
-              ? std::string_view{}
-              : std::string_view(chunk_name).substr(0, separator);
-      if (source.nwf &&
-          chunk_namespace != source.nwf->path_map_namespace)
+      const auto &inactive = inactive_products[out.nodes[owner].source];
+      if (!inactive.empty() && inactive[block])
         continue;
       const auto &b = source.products->blocks[block];
       const auto *saved = std::get_if<SavedItems>(&b.value);
@@ -859,8 +855,7 @@ class Loader {
       std::vector<Id> ids(unique.begin(), unique.end());
       std::sort(ids.begin(), ids.end());
       const auto &name = source.products->chunks[block].name;
-      auto split = name.rfind('\\');
-      auto prefix = split == name.npos ? std::string{} : name.substr(0, split);
+      auto prefix = product_namespace(name);
       bool context = source.nwf && saved->implicit_node_map &&
                      prefix == source.nwf->path_map_namespace;
       for (Id id : ids) {
@@ -896,31 +891,20 @@ class Loader {
     const auto source_id = out.nodes[owner].source;
     auto data = out.sources[source_id].nwf;
     const auto products = out.sources[source_id].products;
-    auto product_in_context = [&](Id block) {
-      if (!data || !products)
-        return true;
-      const auto &name = products->chunks.at(block).name;
-      const auto separator = name.rfind('\\');
-      const auto name_space =
-          separator == name.npos ? std::string_view{}
-                                 : std::string_view(name).substr(0, separator);
-      return name_space == data->path_map_namespace;
-    };
+    const auto &inactive = inactive_products[source_id];
     auto empty_selector = [](std::span<const Id> paths) {
       return std::all_of(paths.begin(), paths.end(),
                          [](Id id) { return id == 0 || id == none; });
     };
     bool have_product_selectors = false;
     if (products)
-      product_selectors(*products, [&](Id block, Id, auto, bool, auto paths) {
-        if (!product_in_context(block))
-          return;
+      product_selectors(*products, inactive, [&](Id, Id, auto, bool, auto paths) {
         have_product_selectors |= !empty_selector(paths);
       });
     bool have_saved_paths = false;
     if (products)
       for (Id block = 0; block < products->blocks.size(); ++block) {
-        if (!product_in_context(block))
+        if (!inactive.empty() && inactive[block])
           continue;
         const auto &b = products->blocks[block];
         if (b.status == ProductStatus::decoded)
@@ -938,11 +922,9 @@ class Loader {
     };
     auto unresolved_products = [&] {
       if (products)
-        product_selectors(*products,
+        product_selectors(*products, inactive,
                           [&](Id block, Id record, ProductBindingKind kind,
                               bool node_scope, std::span<const Id> paths) {
-                            if (!product_in_context(block))
-                              return;
                             ProductBinding b;
                             b.owner = owner;
                             b.block = block;
@@ -1177,7 +1159,7 @@ class Loader {
       out.texture_space_assignments.push_back({owner, node, path, record});
     }
     if (products)
-      product_selectors(*products, [&](Id block, Id record,
+      product_selectors(*products, inactive, [&](Id block, Id record,
                                        ProductBindingKind kind, bool node_scope,
                                        std::span<const Id> paths) {
         auto &binding = out.product_bindings.emplace_back();
@@ -1191,9 +1173,7 @@ class Loader {
           return;
         }
         const auto &name = products->chunks[block].name;
-        auto split = name.rfind('\\');
-        auto prefix =
-            split == name.npos ? std::string{} : name.substr(0, split);
+        auto prefix = product_namespace(name);
         bool project_root = false;
         if (prefix == data->path_map_namespace && data->path_map_kind != 0) {
           Id only = none;
@@ -1503,6 +1483,9 @@ class Loader {
         continue;
       for (Id block_id = 0; block_id < source.products->blocks.size();
            ++block_id) {
+        const auto &inactive = inactive_products[sid];
+        if (!inactive.empty() && inactive[block_id])
+          continue;
         const auto &block = source.products->blocks[block_id];
         if (block.status == ProductStatus::failed ||
             block.status == ProductStatus::not_handled)

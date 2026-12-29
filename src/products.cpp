@@ -572,8 +572,14 @@ void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
       if (version >= 431) {
         v.initial_file = r.string();
         v.initial_sheet = r.string();
-      } else if (version >= 222)
+      } else if (version >= 222) {
         v.legacy_file_and_sheet = r.string();
+        const auto &combined = *v.legacy_file_and_sheet;
+        const auto separator = combined.find('?');
+        v.initial_file = combined.substr(0, separator);
+        if (separator != std::string::npos)
+          v.initial_sheet = combined.substr(separator + 1);
+      }
       if (version >= 251)
         v.initial_sheet_display_name = r.string();
       if (version >= 246)
