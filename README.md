@@ -51,6 +51,10 @@
 
 整个 viewer 缺失时返回空 `optional`。其中 `avatar` 使用借用的 `std::string_view`，保留 NULL 与空字符串区别；使用期间须保留来源视点，并避免修改其字符串存储。`ViewerState::scaled(factor)` 可按显式比例返回尺寸、第三人称距离、重力值和终端速度的缩放副本，保留角度、倍率、标志及缺失字段；比例由调用方提供。
 
+线流版本与软件发行年份不同。当前、主、平面和剖面视图共用同一套字段规则。首选视角从版本 1 开始保存，图元标志从 11 开始，导航角色从 46 开始。按 `parts` 访问实际读取的部分，`parts | ignored_parts` 可还原原始标记。
+
+Wire versions differ from product years. Current, home, plan and section views share the same layout. Preferred FOV starts at version 1, primitive flags at 11 and viewer data at 46. Use `parts` for decoded fields and `parts | ignored_parts` for the original mask.
+
 ## 裁剪数据
 
 `CurrentView::named_clip_settings()` 返回保存的链接状态、当前平面索引、裁剪范围，以及按版本可选的模式、启用标记、裁剪盒和 XYZW 四元数。只有视点而没有裁剪集合的记录返回空 `optional`。范围与裁剪盒分别保存，向量和四元数保留原值。
@@ -61,9 +65,13 @@
 
 ## 加载后的裁剪与有效平面
 
-`CurrentView::loaded_clipping(profile)` 返回独立的 `LoadedClipSet` 快照；保存视点复用同一接口。动画裁剪关键帧使用 `AnimationKeyFrame::loaded_clipping(wire_version, profile)`，版本来自所属 `Document::version()`。也可调用 `loaded_clip_set(planes, settings, declared_count, wire_version, profile)` 处理原始裁剪数组。裁剪记录完全缺失时返回空 `optional`；存在时必须提供原始计数，避免把旧格式的 0 猜成 1。
+`CurrentView::loaded_clipping(profile)` 返回独立的 `LoadedClipSet` 快照；保存视点复用同一接口。动画裁剪关键帧使用 `AnimationKeyFrame::loaded_clipping(wire_version, profile)`，版本来自所属 `Document::version()`。也可调用 `loaded_clip_set(planes, settings, declared_count, wire_version, profile)` 处理原始裁剪数组。裁剪记录完全缺失时返回空 `optional`；版本 0 至 4 只保存一个平面，计数传 `std::nullopt`。版本 5 起传入原始计数，包括 0。
 
-`ClipLoadProfile::reader_2017` 和 `reader_2026` 显式选择两种加载规则，不根据文件年份自动选择。支持裁剪线流版本 18 起的字段：旧平面保留原法向长度并补齐未保存的默认槽；116 起的平面按保存方向构建三轴帧。107 前缺少盒，118 前缺少盒朝向。2026 规则还修复现代集合中非空但体积不正的盒及含 NaN 的盒四元数。`box_defaulted`、`orientation_defaulted`、`box_reset`、`orientation_nan_reset` 分别记录默认与修复；`profile`、`wire_version`、`serialized_plane_count` 保留加载来源。原始字段保持可用。
+`ClipSettings::selection_present` 表示是否保存了链接状态和当前平面索引（版本 5 起），`range_present` 表示是否保存了裁剪范围（版本 18 起）。缺失时对应默认值为未链接、索引 0 和空范围。
+
+Wire versions 0–4 store a single plane without a count. Pass `std::nullopt` for the count. From version 5, pass the saved count even when it is zero. Check `ClipSettings::selection_present` for the link flag and current plane index (5+) and `range_present` for the clipping range (18+). Missing fields default to unlinked, index zero and an empty range.
+
+`ClipLoadProfile::reader_2017` 和 `reader_2026` 显式选择两种加载规则，不根据文件年份自动选择。旧平面保留原法向长度并补齐未保存的默认槽；116 起的平面按保存方向构建三轴帧。107 前缺少盒，118 前缺少盒朝向。2026 规则还修复现代集合中非空但体积不正的盒及含 NaN 的盒四元数。`box_defaulted`、`orientation_defaulted`、`box_reset`、`orientation_nan_reset` 分别记录默认与修复；`profile`、`wire_version`、`serialized_plane_count` 保留加载来源。原始字段保持可用。
 
 ```cpp
 if (auto clip = view.loaded_clipping(nwd::ClipLoadProfile::reader_2026)) {

@@ -2654,13 +2654,15 @@ struct ClipBounds {
 struct ClipSettings {
   bool linked = false;
   int32_t current_plane = 0;
-  ClipBounds range; // saved range, separate from the clipping box
+  ClipBounds range; // Empty default before version 18, separate from the box.
   // Stored from version107, independent of the selected mode.
   std::optional<uint32_t> mode; // 0=planes, 1=box; preserves unknown codes
   std::optional<bool> enabled;
   std::optional<ClipBounds> box;
   // Stored from version118. XYZW, not normalized or replaced with identity.
   std::optional<std::array<double, 4>> box_orientation;
+  bool selection_present = true; // linked and current_plane from version 5
+  bool range_present = true;     // range from version 18
 };
 // Interpret saved clip arrays, including those on AnimationKeyFrame.
 // No allocation or normalization; inconsistent arrays throw Error.
@@ -2695,6 +2697,7 @@ struct LoadedClipSet {
   bool box_reset = false, orientation_defaulted = false,
        orientation_nan_reset = false;
   bool box_defaulted = false;
+  // Implicitly one in versions 0..4. From version 5, the actual count word.
   uint32_t serialized_plane_count = 6;
 };
 struct ClipPlaneEquation {
@@ -2707,7 +2710,7 @@ struct ActiveClipPlanes {
   uint32_t count = 0;
 };
 // Fresh load with an explicit implementation profile (not a file-year guess).
-// Wire versions >=18; present records require their original declared count.
+// Versions 0..4 require one plane and nullopt. From 5 supply the saved count.
 // A completely absent set returns nullopt; inconsistent/unsupported fields,
 // unknown profiles and invalid numerical operations throw Error. The input is
 // unchanged, including nonfinite saved fields repaired by the selected profile.
@@ -2734,6 +2737,8 @@ struct CurrentView {
   bool viewer_avatar_is_null = false;
   // Legacy count0 still follows one independently serialized first plane.
   std::optional<uint32_t> clip_declared_plane_count;
+  // parts is the effective mask. Retain any skipped, version-inapplicable bits.
+  uint32_t ignored_parts = 0;
   // Interprets the current raw arrays without allocation or cached copies.
   // Absent fields remain absent. Invalid or inconsistent arrays throw Error.
   ViewpointState named_state() const;

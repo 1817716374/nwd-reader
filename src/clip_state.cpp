@@ -9,7 +9,10 @@ LoadedClipSet loaded_legacy_clip_set(std::span<const ClipPlane> planes,
   if (profile != ClipLoadProfile::reader_2017 &&
       profile != ClipLoadProfile::reader_2026)
     throw Error("clip state: unknown load profile");
-  if (version < 18 || version >= 116 || declared_count > 6 ||
+  if (version >= 116 || declared_count > 6 ||
+      (version < 5 && declared_count != 1) ||
+      settings.selection_present != (version >= 5) ||
+      settings.range_present != (version >= 18) ||
       planes.size() != (declared_count ? declared_count : 1) ||
       settings.mode.has_value() != (version >= 107) ||
       settings.enabled.has_value() != (version >= 107) ||

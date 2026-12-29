@@ -849,6 +849,12 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     b.value = read_product_thumbnail(r);
     return;
   }
+  if (kind == "LcOpCurrentViewElement" ||
+      kind == "LcOpHomeViewElement" || kind == "LcOpPlanViewElement" ||
+      kind == "LcOpSectionViewElement") {
+    b.value = read_current_view(r, version);
+    return;
+  }
   if (version < 82 && version != 72 && kind != "LcOpShadOverridesElement" &&
       !(kind == "LcOpNwdSpatialHierarchy" && version >= 28))
     throw Unsupported("product version not validated below 82");
@@ -1078,10 +1084,6 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     b.value.emplace<GraphicsSystemState>().saved_value = r.u32();
   } else if (kind == "LcOpXRefTable") {
     b.value = read_xref_table(r, options);
-  } else if (kind == "LcOpCurrentViewElement" ||
-             kind == "LcOpHomeViewElement" || kind == "LcOpPlanViewElement" ||
-             kind == "LcOpSectionViewElement") {
-    b.value = read_current_view(r, version);
   } else if (kind == "LcOpBackgroundElement") {
     auto &v = b.value.emplace<Background>();
     if (version >= 110)

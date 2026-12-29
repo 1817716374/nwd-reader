@@ -11,12 +11,13 @@ loaded_clip_set(std::span<const ViewFields> planes, const ViewFields &settings,
   if (planes.empty() && settings.integers.empty() && settings.numbers.empty() &&
       settings.strings.empty() && !declared_count)
     return std::nullopt;
-  if (version < 18)
-    throw Error("clip load: unsupported version before18");
-  if (!declared_count || *declared_count > 6 ||
-      (version >= 116
-           ? *declared_count != 6 || planes.size() != 6
-           : planes.size() != (*declared_count ? *declared_count : 1)))
+  if (version < 5) {
+    if (declared_count || planes.size() != 1)
+      throw Error("clip load: expected a single uncounted plane");
+  } else if (!declared_count || *declared_count > 6 ||
+             (version >= 116
+                  ? *declared_count != 6 || planes.size() != 6
+                  : planes.size() != (*declared_count ? *declared_count : 1)))
     throw Error("clip load: missing or inconsistent declared plane count");
   std::array<ClipPlane, 6> named;
   for (size_t i = 0; i < planes.size(); ++i)
@@ -26,7 +27,7 @@ loaded_clip_set(std::span<const ViewFields> planes, const ViewFields &settings,
   if (version >= 116)
     return detail::loaded_modern_clip_set(present, parsed, version, profile);
   return detail::loaded_legacy_clip_set(present, parsed, version,
-                                        *declared_count, profile);
+                                        declared_count.value_or(1), profile);
 }
 
 std::optional<LoadedClipSet>
