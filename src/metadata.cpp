@@ -1153,9 +1153,16 @@ public:
       o.integers.push_back(r.u32());
       break;
     case 38:
+      common(o);
+      break;
     case 68:
     case 70:
       common(o);
+      if (version < 22) {
+        o.name = str();
+        if (o.type == 70)
+          o.class_name = object();
+      }
       break;
     case 102:
       o.strings.push_back(str());
@@ -1173,6 +1180,13 @@ public:
     case 67:
       common(o);
       o.wide.push_back(r.u64());
+      // Older explicit subclasses append names after the numeric value.
+      // The anonymous form has only the class name.
+      if (version < 22 && o.type != 64) {
+        if (o.type == 66)
+          o.name = str();
+        o.class_name = object();
+      }
       break;
     case 92: {
       common(o);

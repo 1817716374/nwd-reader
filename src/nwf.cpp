@@ -317,15 +317,30 @@ bool detail::match_path_fields(const NwfPath &p, const Model &m, Id id,
           return false;
     }
   }
-  if (p.flags & 8) {
-    bool same = false;
+  if (p.flags & (8 | 128)) {
+    // The high byte holds subclass flags. PathMap takes the first stable
+    // attribute of each requested kind, in node attribute order.
+    auto pending = p.flags & (8u | 128u);
     for (auto r : o.attributes) {
+      if (r.object == none)
+        continue;
       const auto &a = resolve_object(m, r);
-      if ((a.type == 64 || a.type == 66 || a.type == 67) && !a.wide.empty() &&
-          a.wide[0] == p.entity)
-        same = true;
+      const auto flags = a.flags >> 24;
+      if ((pending & 8) && (flags & 1) &&
+          (a.type == 64 || a.type == 66 || a.type == 67)) {
+        if (a.wide.empty() || a.wide[0] != p.entity)
+          return false;
+        pending &= ~8u;
+      }
+      if ((pending & 128) && flags && (a.type == 68 || a.type == 70)) {
+        if (a.name == none || p.source != resolve_string(m.graphs[r.graph], a.name))
+          return false;
+        pending &= ~128u;
+      }
+      if (!pending)
+        break;
     }
-    if (!same)
+    if (pending)
       return false;
   }
   return true;

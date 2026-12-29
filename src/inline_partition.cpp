@@ -67,8 +67,8 @@ bool bind_override_map(NodeOverrides &overrides, const Model &model) {
     uint64_t work = uint64_t(model.paths.size()) + map.paths.size();
     for (size_t i = 1; i < map.paths.size(); ++i) {
       const auto &p = map.paths[i];
-      if (p.parent >= i || targets[p.parent] == none || (p.flags & (128 | 512)))
-        continue; // source tokens and GUIDs require independent evidence
+      if (p.parent >= i || targets[p.parent] == none || (p.flags & 512))
+        continue; // GUIDs require a model-specific index
       const auto children = path_children(model, index, targets[p.parent], p);
       if (children.size() > work)
         break;

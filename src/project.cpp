@@ -1212,8 +1212,6 @@ class Loader {
           mapping[0].emplace_back(node, 0);
       for (size_t i = 1; i < paths.size(); ++i) {
         const auto &p = paths[i];
-        if (local && (p.flags & 128))
-          continue;
         const auto reference = reference_root(p);
         if (reference) {
           if (*reference == none) {

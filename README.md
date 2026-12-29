@@ -367,6 +367,10 @@ NWF 路径表可使用全表统一字段或逐条字段。`NwfPath.flags` 返回
 
 NWF path records can inherit a fixed field mask or carry their own. `NwfPath.sibling` indexes the original child list. When loading a source model with a format version below 37, `load_project()` accounts for reversed sibling numbering without changing model path IDs.
 
+匹配模型子路径时，`NwfPath.entity`（掩码 `0x08`）对应节点上的第一个稳定 64 位数字标识，`NwfPath.source`（`0x80`）对应第一个稳定名称属性的字符串。两者同时存在时必须分别匹配。请勿将 `source` 当作引用文件路径。
+
+For model child paths, `NwfPath.entity` (mask `0x08`) identifies the first stable 64-bit numeric attribute on the node. `NwfPath.source` (`0x80`) holds the string from the first stable name attribute. Both must match when present. Use the reference record for file paths.
+
 内部格式版本低于 34 时，节点覆盖块有自己的路径表。`NodeOverrides.embedded_map->links[i]` 保存第 i 条路径覆盖在该表中的原始编号。仅调用 `read_products()` 时，`paths[i].path_link` 为 `nwd::none`。读取 NWD/NWC 时，启用产品读取并在 `read_scene()` 返回后检查 `associations_verified`，再使用非空的模型路径。读取 NWF 时，设置 `ProjectOptions.reader.products = true`，从 `Project.product_bindings` 中按引用位置和块查找状态为 `resolved` 的目标。不同表中的相同编号可以指向不同构件。
 
 Before format version 34, each node override block owns a path map. `NodeOverrides.embedded_map->links[i]` is the original local ID for path override i. With `read_products()` alone, `paths[i].path_link` stays `nwd::none`. For NWD/NWC, enable product reading and check `associations_verified` after `read_scene()` before using non-null model paths. For NWF, set `ProjectOptions.reader.products = true` and use `resolved` entries in `Project.product_bindings` for the relevant occurrence and block. Equal IDs in different maps can identify different components.
