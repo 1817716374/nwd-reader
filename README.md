@@ -297,7 +297,9 @@ cmake --build build-examples --config Release --parallel
 | `triangle_indices()` / `attribute_value()` | 读取三角槽索引以及槽对应的法线、颜色或 UV |
 | `world_matrix()` / `project_world_matrix()` | 获取源单位矩阵或项目米制矩阵 |
 | `appearance_stack()` / `appearance_arena()` | 获取实例基础外观、内到外排列的原始 NWF 覆盖层及各自材质存储区 |
-| `effective_appearance()` | 获取最外层原始覆盖引用；不将跨文件的部分字段伪造成合成对象 |
+| `loaded_appearance()` | 查询引用实例经过各层 NWF 默认外观、重置及路径组处理后的永久外观 |
+| `effective_appearance()` | 兼容查询，取最后显式指定材质的路径组或基础外观 |
+| `saved_material_snapshot()` / `saved_appearance()` | 读取视点材质组、原始路径、默认外观和对象图引用 |
 | `describe_asset()` | 获取材质资产节点、参数、连接和纹理 URI |
 | `Scene.schemas` / `Model.schema_references` | 共享字段定义及分区引用 |
 | `NwfData.option_values` / `NwfReference.cache_plugins` | 缓存插件配置、嵌套选项及枚举对象 |
@@ -1169,7 +1171,15 @@ for (const auto& path : locator.paths) {
 
 NWD/NWC 支持 `lichunk-007/008` 容器及内部格式版本 `103/112/431/448`；内部版本不等同于软件发布年份。NWF 当前主要支持内部版本 `448` 的引用、路径关联和外观覆盖记录。
 
-`appearance_stack(project, node, instance)` 返回模型保存的基础 Appearance，以及按内层到外层顺序排列的原始 NWF 覆盖记录。跨文件覆盖保留各自的 `source/model/appearance` 身份和 `Appearance.flags`；调用方可据 flags 解释哪些字段由该层提供。兼容字段 `appearance_overrides` 和 `effective_appearance()` 只投影最外层显式选择材质（flags bit 1）的覆盖；其它字段从分层接口读取。项目纹理活动性按最外层显式 asset 字段处理；未显式写入 asset 时沿用前一层。
+用 `loaded_appearance(project, node, instance)` 查询永久外观。先检查返回值的 `appearance != nwd::none`，再通过 `appearance_arena(project, value).appearances.at(value.appearance)` 读取。同一 NWC 被引用多次时，各次引用独立计算。每个材质块先应用默认外观或重置，再依次应用命中的路径组。整份外观被替换，未指定的纹理不会从前一个外观继承。`TextureFile::active` 按此结果判断资产使用情况。
+
+`appearance_stack(project, node, instance)` 保留基础外观和由内到外的显式路径覆盖，包括已被后续记录覆盖的组。`owner` 指向 NWF 引用节点，`selection` 索引该来源的 `appearance_overrides`。`appearance_snapshots` 保存每块的分组区间、默认值和尾部对象类型。兼容接口 `effective_appearance()` 只查询最后一个显式选择材质的路径组，找不到时返回基础外观。
+
+对于保存视点中的材质记录，`saved_material_snapshot(saved, record, version)` 返回分组、路径索引及默认外观。`saved_appearance(saved, object, version)` 中的材质和资产编号指向同一个 `SavedItems::objects.objects`。路径列表借用原记录的内存，需保留原对象且避免修改。路径能否匹配到实例，需另行检查项目关联结果。
+
+Use `loaded_appearance(project, node, instance)` for the permanent appearance of a particular model occurrence. If `value.appearance != nwd::none`, look it up in `appearance_arena(project, value).appearances`. Each snapshot applies a default or reset before its ordered path groups. Each match replaces the entire appearance, including the texture selection. The texture activity check uses the same result.
+
+`appearance_stack()` exposes the base and explicit groups in application order, including superseded groups. Check `appearance_snapshots` for defaults and resets. The legacy `effective_appearance()` selects only the last explicit material group or the base. For saved viewpoints, `saved_material_snapshot()` borrows the original path lists and `saved_appearance()` returns graph-local material and asset IDs. Keep the original record alive and unchanged. A stored path ID alone does not establish an instance binding.
 
 对于文件版本 64 之前的 NWF 引用，`NwfReference::legacy_override_patch` 保留原始 values/mask。`ProjectNode::legacy_effective_root_original_overrides` 提供该次引用的 32 位合并计算结果。要查询加载后的分区字节，使用 `project_root_overrides(project, occurrence, NwfOverrideProfile::native2013)`。读取规则与文件版本分别选择。`native2013` 每层合并后只写入低字节，`native2017` 和 `native2026` 在该步骤保留原值。
 

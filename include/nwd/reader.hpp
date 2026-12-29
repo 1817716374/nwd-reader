@@ -2306,6 +2306,28 @@ struct Appearance {
   std::optional<uint32_t> legacy_discarded_enum; // pre405 bit2 without bit8
   bool legacy_face_mode_default =
       false; // pre405 bit8 without bit2: native 0x1b01
+  // Raw flags and words above remain available, including unknown bits.
+  constexpr uint32_t loaded_flags() const {
+    return flags & ~(material == none ? 1u : 0u) & ~(asset == none ? 32u : 0u);
+  }
+  constexpr std::optional<bool> protein_transparent() const {
+    if (flags & 64) return overrides[0] != 0;
+    return {};
+  }
+  constexpr std::optional<bool> lighting_enabled() const {
+    if (flags & 2) return overrides[1] != 0;
+    return {};
+  }
+  constexpr std::optional<uint32_t> shade_model() const {
+    if (flags & 4) return overrides[2];
+    return {};
+  }
+  constexpr std::optional<uint32_t> polygon_mode() const {
+    if (flags & 8) return legacy_face_mode_default ? 0x1b01u : overrides[3];
+    return {};
+  }
+  constexpr bool no_vertex_color() const { return flags & 16; }
+  constexpr bool not_physical() const { return flags & 128; }
 };
 struct LegacyAppearanceObject {
   Id owner = none;
@@ -3353,6 +3375,20 @@ struct SavedItems {
            (item.parent == none ? 0u : items.at(item.parent).loaded_child_list());
   }
 };
+// Saved viewpoint element (type 89). All IDs, including the returned
+// Appearance's material and asset, index SavedItems::objects.objects.
+// PathLink spans borrow the record's integers; no model binding is implied.
+struct SavedMaterialGroup {
+  Id appearance = none;
+  std::span<const Id> path_links;
+};
+struct SavedMaterialSnapshot {
+  std::vector<SavedMaterialGroup> groups;
+  Id tail_object = none, default_appearance = none;
+};
+SavedMaterialSnapshot saved_material_snapshot(const SavedItems &, Id record,
+                                              uint32_t version);
+Appearance saved_appearance(const SavedItems &, Id object, uint32_t version);
 // One entry per SavedItems::items slot. All IDs refer to the original block.
 struct AnimationItemInfo {
   bool loaded = false; // not superseded by a later folder list
@@ -4064,6 +4100,14 @@ struct OverridePathMap {
   std::vector<NwfPath> paths; // slot zero is the partition root or null
   std::vector<Id> links;      // wire IDs parallel to NodeOverrides::paths
 };
+// One material element, including empty resets. IDs refer to this NWF
+// context's appearance_overrides and appearance_values, never a child model.
+struct NwfAppearanceSnapshot {
+  Id chunk = none, first_selection = 0, selection_count = 0;
+  Id default_appearance = none; // absent/null/non-appearance tail resets
+  uint32_t tail_type = 0;
+  Id tail_index = none; // 55: appearance, 54: material, 182/185: asset
+};
 struct AppearanceSelection {
   Id appearance = none;
   std::vector<Id> paths; // NWF path-map IDs, not model path IDs
@@ -4092,7 +4136,8 @@ struct NwfContext {
   std::vector<AppearanceSelection> appearance_overrides;
   std::vector<NwfTransformOverride> transform_overrides;
   std::vector<NwfTextureSpace> texture_spaces;
-  Id global_asset = none;
+  Id global_asset = none; // compatibility: direct asset tail of last block
+  std::vector<NwfAppearanceSnapshot> appearance_snapshots;
   std::vector<std::string> unparsed_core;
 };
 struct NwfData {
@@ -4112,7 +4157,8 @@ struct NwfData {
   std::vector<AppearanceSelection> appearance_overrides;
   std::vector<NwfTransformOverride> transform_overrides;
   std::vector<NwfTextureSpace> texture_spaces;
-  Id global_asset = none;
+  Id global_asset = none; // compatibility: direct asset tail of last block
+  std::vector<NwfAppearanceSnapshot> appearance_snapshots;
   std::string saved_filename, xref_json;
   std::vector<std::pair<std::string, std::string>> path_remaps;
   std::vector<std::string> unparsed_core;
@@ -4181,6 +4227,7 @@ struct NwfRootState {
   uint8_t original = 0, applied_2013 = 0;
   bool generated = false; // empty or multi-reference SceneSet
 };
+class ModelIndex;
 struct ProjectNode {
   Id parent = none, source = none, model = none, reference = none;
   // Legacy values/mask patch serialized on the owning NWF reference (before
@@ -4199,6 +4246,11 @@ struct ProjectNode {
   // requested_path remains the original source. ProjectSource holds the NWC.
   bool used_nwc_companion = false;
   NwfRootState root_overrides; // after this stage, before enclosing aliases
+  // Occurrence-scoped material state. Only a reset over earlier assignments
+  // needs the shared fragment index. No defaults are expanded per instance.
+  Id appearance_owner = none;
+  Id first_default_owner = none, first_default_snapshot = none;
+  std::shared_ptr<const ModelIndex> appearance_reset_index;
 };
 struct ProjectAppearance {
   Id source = none, model = none,
@@ -4207,12 +4259,12 @@ struct ProjectAppearance {
 struct AppliedAppearance {
   Id node = none, instance = none;
   ProjectAppearance appearance;
+  Id owner = none, selection = none; // occurrence and NWF selection index
 };
 struct ProjectAppearanceStack {
   ProjectAppearance base;
-  // Raw NWF override records, ordered from the innermost referenced NWF to
-  // the outermost. Each layer keeps its own source/model identity and flags;
-  // callers can compose only the fields selected by that Appearance.flags.
+  // Explicit groups in application order, including superseded records.
+  // Defaults and resets are stored separately in appearance_snapshots.
   std::span<const AppliedAppearance> overrides;
 };
 struct AppliedTransform {
@@ -4638,6 +4690,9 @@ ProjectAppearance effective_appearance(const Project &, Id node, Id instance);
 // Base appearance plus every raw override, from inner to outer. The span is
 // borrowed from Project and remains valid until its layer vector is modified.
 ProjectAppearanceStack appearance_stack(const Project &, Id node, Id instance);
+// Permanent whole-appearance replacement after NWF defaults, resets and
+// selector groups. A result with appearance == none has no appearance.
+ProjectAppearance loaded_appearance(const Project &, Id node, Id instance);
 const Model &appearance_arena(const Project &, ProjectAppearance);
 std::array<double, 16> project_world_matrix(const Project &, Id node,
                                             Id instance); // output meters

@@ -12,6 +12,53 @@ std::string_view enum_name(const char *const (&names)[N],
   return value >= 0 && static_cast<size_t>(value) < N ? names[value] : "";
 }
 } // namespace
+Appearance saved_appearance(const SavedItems &saved, Id object, uint32_t version) {
+  const auto &objects = saved.objects.objects;
+  detail::require(object < objects.size(), "saved appearance ID");
+  auto a = detail::graph_appearance(objects[object], version);
+  auto child = [&](Id id, uint32_t flag, uint32_t type) {
+    return id == none || ((a.flags & flag) && id < objects.size() &&
+                          objects[id].type == type);
+  };
+  detail::require(child(a.material, 1, 54) &&
+                      child(a.asset, 32, detail::protein_asset_wire_type(version)),
+                  "saved appearance child");
+  return a;
+}
+SavedMaterialSnapshot saved_material_snapshot(const SavedItems &saved,
+                                               Id record, uint32_t version) {
+  const auto &graph = saved.objects;
+  detail::require(record < graph.objects.size(), "saved material record ID");
+  const auto &o = graph.objects[record];
+  const bool tail = version >= 438;
+  detail::require(o.type == 89 && o.strings.size() == 1 &&
+                      o.strings[0] < graph.strings.size() &&
+                      graph.strings[o.strings[0]] == "LcOpShadFragMaterialElement" &&
+                      !o.integers.empty() && o.integers[0] < o.integers.size() &&
+                      o.references.size() == size_t(o.integers[0]) + tail,
+                  "saved material element fields");
+  SavedMaterialSnapshot result;
+  result.groups.reserve(o.integers[0]);
+  const bool valid = detail::material_groups(o, [&](Id i, auto links) {
+    const auto ref = o.references[i];
+    if (ref.graph != 0 || ref.object >= graph.objects.size() ||
+        graph.objects[ref.object].type != 55)
+      return false;
+    result.groups.push_back({ref.object, links});
+    return true;
+  });
+  detail::require(valid, "saved material groups");
+  if (tail) {
+    const auto ref = o.references.back();
+    detail::require(ref.graph == 0 &&
+                        (ref.object == none || ref.object < graph.objects.size()),
+                    "saved material tail");
+    result.tail_object = ref.object;
+    if (ref.object != none && graph.objects[ref.object].type == 55)
+      result.default_appearance = ref.object;
+  }
+  return result;
+}
 std::string_view animation_enum_name(AnimationEnum domain,
                                      int32_t value) noexcept {
   static constexpr const char *start[]{"start", "end", "current_position",

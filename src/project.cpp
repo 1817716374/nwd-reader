@@ -289,6 +289,53 @@ void product_selectors(const ProductData &products,
         b.value);
   }
 }
+// Each group applies to all fragments on a path. A reset obtains the
+// backup of fragment zero once and applies it to the entire path. The
+// backup is the first non-null value: when the initial appearance is null,
+// a first assignment has no backup and a subsequent reset leaves it alone.
+ProjectAppearance resolve_appearance(const Project &p, Id node, Id instance,
+                                     ProjectAppearanceStack stack) {
+  const auto &leaf = p.nodes.at(node);
+  if (leaf.appearance_owner == none)
+    return stack.base;
+  const auto owner = leaf.appearance_owner;
+  const auto source = p.nodes.at(owner).source;
+  const auto &context = p.sources.at(source).nwf;
+  require(context && !context->appearance_snapshots.empty(),
+          "NWF appearance owner");
+  const auto &snapshot = context->appearance_snapshots.back();
+  const auto groups = stack.overrides;
+  if (!groups.empty() && groups.back().owner == owner &&
+      groups.back().selection >= snapshot.first_selection)
+    return groups.back().appearance;
+  if (snapshot.default_appearance != none)
+    return {source, none, snapshot.default_appearance};
+  const auto first_owner = leaf.first_default_owner;
+  if (first_owner == none && groups.empty())
+    return stack.base;
+  const auto &model = p.sources.at(leaf.source).scene->models.at(leaf.model);
+  require(bool(leaf.appearance_reset_index), "NWF appearance reset index");
+  const auto ids = leaf.appearance_reset_index->instances(
+      model.instances.at(instance).path);
+  require(!ids.empty(), "NWF appearance reset path");
+  const auto first = model.inline_projection ? ids.back() : ids.front();
+  const auto original = model.instances[first].appearance;
+  if (original != none)
+    return {leaf.source, leaf.model, original};
+  // Descendant occurrences have larger IDs. Within a block the default
+  // precedes all its groups, even when the wire tail references a group.
+  if (first_owner == none || (!groups.empty() && groups.front().owner > first_owner))
+    return groups.front().appearance;
+  const auto sid = p.nodes.at(first_owner).source;
+  const auto &initial_context = p.sources.at(sid).nwf;
+  require(bool(initial_context), "NWF initial appearance owner");
+  const auto &initial = initial_context->appearance_snapshots.at(
+      leaf.first_default_snapshot);
+  if (!groups.empty() && groups.front().owner == first_owner &&
+      groups.front().selection < initial.first_selection)
+    return groups.front().appearance;
+  return {sid, none, initial.default_appearance};
+}
 class Loader {
   ProjectOptions options;
   Project out;
@@ -312,10 +359,51 @@ class Loader {
   };
   std::map<Id, CoreGuids> core_guids;
   std::set<Id> active;
-  std::map<std::pair<Id, Id>, ModelIndex> model_indices;
+  std::map<std::pair<Id, Id>, std::shared_ptr<const ModelIndex>> model_indices;
   std::unordered_multimap<size_t, size_t> warning_indices;
   size_t indexed_warnings = 0;
-  std::map<std::pair<Id, Id>, std::vector<ProjectAppearance>> overrides;
+  std::map<std::pair<Id, Id>, std::vector<AppliedAppearance>> overrides;
+  uint64_t appearance_visits = 0, appearance_layers = 0;
+  std::shared_ptr<const ModelIndex> model_index(Id node) {
+    const auto &leaf = out.nodes[node];
+    auto &index = model_indices[{leaf.source, leaf.model}];
+    if (!index)
+      index = std::make_shared<ModelIndex>(model(node));
+    return index;
+  }
+  void prepare_appearance_resets() {
+    for (Id node = 0; node < out.nodes.size(); ++node) {
+      auto &leaf = out.nodes[node];
+      if (leaf.appearance_owner == none)
+        continue;
+      auto source = out.nodes[leaf.appearance_owner].source;
+      const auto &last = out.sources[source].nwf->appearance_snapshots.back();
+      if (last.default_appearance != none)
+        continue;
+      bool prior = leaf.first_default_owner != none;
+      if (!prior) {
+        for (auto it = overrides.lower_bound({node, 0});
+             it != overrides.end() && it->first.first == node; ++it) {
+          const auto &first = it->second.front();
+          if (first.owner != leaf.appearance_owner ||
+              first.selection < last.first_selection) {
+            prior = true;
+            break;
+          }
+        }
+      }
+      if (!prior)
+        continue;
+      leaf.appearance_reset_index = model_index(node);
+      if (out.sources[leaf.source].version < 5 && model(node).inline_projection) {
+        for (const auto &frag : model(node).instances)
+          if (leaf.appearance_reset_index->instances(frag.path).size() > 1) {
+            missing("unknown pre-5 inline fragment ordering for NWF appearance reset");
+            break;
+          }
+      }
+    }
+  }
   std::map<std::tuple<Id, Id, Id>, Matrix> transform_overrides;
   std::map<std::string, std::shared_ptr<const std::vector<uint8_t>>>
       texture_cache;
@@ -1296,6 +1384,19 @@ class Loader {
     for (size_t i = owner + 1; i < end; ++i)
       if (out.nodes[i].model != none)
         leaves.push_back(static_cast<Id>(i));
+    if (!data->appearance_snapshots.empty()) {
+      const auto &snapshots = data->appearance_snapshots;
+      const auto initial = std::find_if(snapshots.begin(), snapshots.end(),
+          [](const auto &s) { return s.default_appearance != none; });
+      for (auto node : leaves) {
+        auto &leaf = out.nodes[node];
+        leaf.appearance_owner = owner;
+        if (leaf.first_default_owner == none && initial != snapshots.end()) {
+          leaf.first_default_owner = owner;
+          leaf.first_default_snapshot = static_cast<Id>(initial - snapshots.begin());
+        }
+      }
+    }
     auto has_targets = [&](const auto &records) {
       return std::any_of(records.begin(), records.end(), [&](const auto &r) {
         return !empty_selector(r.paths);
@@ -1325,12 +1426,8 @@ class Loader {
       // Unknown units make the saved bounds unusable for identity matching,
       // but must not prevent the rest of the NWF from loading.
     }
-    for (auto node : leaves) {
-      const auto &leaf = out.nodes[node];
-      auto it = model_indices.try_emplace(std::pair{leaf.source, leaf.model},
-                                          model(node)).first;
-      indices.emplace(node, &it->second);
-    }
+    for (auto node : leaves)
+      indices.emplace(node, model_index(node).get());
     auto nonzero_guid = [](const std::array<uint8_t, 16> &guid) {
       return std::any_of(guid.begin(), guid.end(),
                          [](uint8_t byte) { return byte != 0; });
@@ -1505,7 +1602,8 @@ class Loader {
                              : Mapping{};
     Id local_block = none;
     Mapping local_mapping;
-    for (const auto &selection : data->appearance_overrides)
+    for (Id record = 0; record < data->appearance_overrides.size(); ++record) {
+      const auto &selection = data->appearance_overrides[record];
       for (auto id : selection.paths) {
         require(selection.appearance <
                     data->appearance_values.appearances.size(),
@@ -1524,14 +1622,21 @@ class Loader {
           while (!paths.empty()) {
             auto p = paths.back();
             paths.pop_back();
-            for (auto instance : indices.at(node)->instances(p))
+            require(++appearance_visits <= options.reader.max_objects,
+                    "NWF appearance path traversal limit");
+            for (auto instance : indices.at(node)->instances(p)) {
+              require(++appearance_layers <= options.reader.max_objects,
+                      "NWF appearance layer limit");
               overrides[{node, instance}].push_back(
-                  {source_id, none, selection.appearance});
+                  {node, instance, {source_id, none, selection.appearance},
+                   owner, record});
+            }
             auto children = indices.at(node)->children(p);
             paths.insert(paths.end(), children.begin(), children.end());
           }
         }
       }
+    }
     auto select_node =
         [&](std::span<const Id> paths) -> std::optional<Location> {
       std::vector<std::pair<Location, size_t>> candidates;
@@ -2092,17 +2197,13 @@ class Loader {
       const auto &m = model(node);
       auto it = overrides.lower_bound({node, 0});
       for (Id i = 0; i < m.instances.size(); ++i) {
-        ProjectAppearance selected{n.source, n.model,
-                                   m.instances[i].appearance};
+        ProjectAppearanceStack stack{{n.source, n.model,
+                                      m.instances[i].appearance}, {}};
         if (it != overrides.end() && it->first == std::pair{node, i}) {
-          for (const auto layer : it->second) {
-            const auto &appearance =
-                appearance_arena(out, layer).appearances.at(layer.appearance);
-            if (appearance.flags & 32)
-              selected = layer;
-          }
+          stack.overrides = it->second;
           ++it;
         }
+        const auto selected = resolve_appearance(out, node, i, stack);
         if (selected.appearance == none)
           continue;
         const auto &arena = appearance_arena(out, selected);
@@ -2298,27 +2399,25 @@ public:
       return std::move(out);
     }
     visit(f, 0, 0, {}, options.nwf_context_namespace);
+    prepare_appearance_resets();
     if (options.resolve_external_geometry)
       external_files();
     if (options.reader.products)
       presenter_resources();
     if (options.load_textures)
       textures();
-    for (const auto &[key, layers] : overrides) {
-      require(!layers.empty(), "empty NWF appearance layer stack");
-      std::optional<ProjectAppearance> material_override;
-      for (const auto layer : layers) {
-        const auto &appearance =
-            appearance_arena(out, layer).appearances.at(layer.appearance);
-        if (appearance.flags & 1)
-          material_override = layer;
+    out.appearance_override_layers.reserve(appearance_layers);
+    for (const auto &entry : overrides) {
+      const auto &layers = entry.second;
+      for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
+        const auto a = it->appearance;
+        if (appearance_arena(out, a).appearances.at(a.appearance).flags & 1) {
+          out.appearance_overrides.push_back(*it);
+          break;
+        }
       }
-      if (material_override)
-        out.appearance_overrides.push_back(
-            {key.first, key.second, *material_override});
-      for (const auto layer : layers)
-        out.appearance_override_layers.push_back(
-            {key.first, key.second, layer});
+      out.appearance_override_layers.insert(out.appearance_override_layers.end(),
+                                            layers.begin(), layers.end());
     }
     for (const auto &[key, value] : transform_overrides) {
       const auto [owner, node, instance] = key;
@@ -2750,6 +2849,9 @@ const Model &appearance_arena(const Project &p, ProjectAppearance a) {
   }
   detail::require(bool(s.scene), "appearance arena is not scene");
   return s.scene->models.at(a.model);
+}
+ProjectAppearance loaded_appearance(const Project &p, Id node, Id instance) {
+  return resolve_appearance(p, node, instance, appearance_stack(p, node, instance));
 }
 ProjectAppearance effective_appearance(const Project &p, Id node, Id instance) {
   const auto &n = p.nodes.at(node);

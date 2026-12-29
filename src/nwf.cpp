@@ -561,6 +561,7 @@ NwfContext move_nwf_context(NwfData &&source) {
   out.transform_overrides = std::move(source.transform_overrides);
   out.texture_spaces = std::move(source.texture_spaces);
   out.global_asset = source.global_asset;
+  out.appearance_snapshots = std::move(source.appearance_snapshots);
   out.unparsed_core = std::move(source.unparsed_core);
   return out;
 }
@@ -665,6 +666,7 @@ NwfData Document::read_nwf_context(std::string_view requested_namespace) const {
     }
     for (const auto i : scoped.appearances) {
       read_nwf_appearances(data, read_chunk(i), version(), options());
+      data.appearance_snapshots.back().chunk = static_cast<Id>(i);
       data.appearance_chunks.push_back(static_cast<Id>(i));
     }
     for (const auto i : scoped.transforms) {

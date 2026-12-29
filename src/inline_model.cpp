@@ -267,21 +267,9 @@ void project_inline_model(Model &model, uint32_t version,
           !(legacy.excluded_fields & (1ull << 25)))
         projection->legacy_appearance_fields.push_back(binding.owner);
     } else {
-      const bool ignored =
-          version < 405 && (source.flags & 2) && !(source.flags & 8);
-      require(source.references.size() == 2 &&
-                  source.integers.size() == (ignored ? 5u : 4u),
-              "inline appearance fields");
-      for (const auto ref : source.references)
-        require(ref.graph == 0, "inline appearance graph");
-      a.flags = source.flags;
-      a.material = mapped(projection->materials, source.references[0].object);
-      a.asset = mapped(projection->assets, source.references[1].object);
-      std::copy_n(source.integers.begin(), 4, a.overrides.begin());
-      if (ignored)
-        a.legacy_discarded_enum = source.integers[4];
-      a.legacy_face_mode_default =
-          version < 405 && (source.flags & 8) && !(source.flags & 2);
+      a = graph_appearance(source, version);
+      a.material = mapped(projection->materials, a.material);
+      a.asset = mapped(projection->assets, a.asset);
     }
   }
   for (const auto &binding : model.inline_partition->shape_bindings) {

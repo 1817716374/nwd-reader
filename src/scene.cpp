@@ -237,25 +237,47 @@ public:
   }
   void read_overrides(NwfData &data) {
     auto n = r.u32();
-    require(n <= options.max_objects, "appearance override count limit");
+    // Wire versions before 34 store an implicit path set, not a link array.
+    if (version < 34 && n)
+      throw UnsupportedLayout("pre-34 NWF material implicit path set");
+    const auto first = data.appearance_overrides.size();
+    const auto limit = std::min<uint64_t>(none, options.max_objects);
+    require(first <= limit && n <= limit - first &&
+                data.appearance_snapshots.size() < limit,
+            "appearance override count limit");
+    NwfAppearanceSnapshot snapshot{none, static_cast<Id>(first), n};
+    uint64_t links = 0;
     for (uint32_t i = 0; i < n; ++i) {
       auto a = object();
       require(a.type == 55, "NWF override must be appearance");
       AppearanceSelection s;
       s.appearance = a.index;
       auto count = r.u32();
-      require(count <= options.max_objects, "override path count limit");
+      links += count;
+      require(links <= options.max_objects, "override path count limit");
       for (uint32_t j = 0; j < count; ++j)
         s.paths.push_back(r.u32());
       data.appearance_overrides.push_back(std::move(s));
     }
+    Id asset = none;
     if (version >= 438) {
       auto a = object();
-      require(!a.type || a.type == protein_asset_wire_type(version),
-              "unsupported NWF global asset");
-      data.global_asset = a.type == 182 ? protein_asset(a.index) : a.index;
+      snapshot.tail_type = a.type;
+      if (a.type == 55)
+        snapshot.default_appearance = a.index;
+      else if (a.type == protein_asset_wire_type(version)) {
+        if (a.type == 182)
+          a.index = protein_asset(a.index);
+        asset = a.index; // retained for inspection, not a default appearance
+      } else
+        require(!a.type || a.type == 54, "unsupported NWF appearance tail");
+      snapshot.tail_index = a.index;
     }
     r.exact();
+    require(m.appearances.size() <= limit && m.materials.size() <= limit &&
+                m.assets.size() <= limit, "NWF appearance arena limit");
+    data.global_asset = asset;
+    data.appearance_snapshots.push_back(snapshot);
   }
 };
 std::shared_ptr<LegacyFragmentTable>

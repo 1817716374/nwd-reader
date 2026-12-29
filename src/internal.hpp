@@ -352,6 +352,38 @@ void read_metadata(Model &, std::span<const uint8_t>,
                    std::vector<bool> &, const GeometryStreamContext * = nullptr,
                    std::span<const SchemaDefinition> = {},
                    LegacyFragmentTable * = nullptr);
+template <class F> bool material_groups(const Object &o, F accept) {
+  if (o.integers.empty())
+    return false;
+  size_t at = 1;
+  for (Id i = 0; i < o.integers[0]; ++i) {
+    if (at == o.integers.size())
+      return false;
+    const auto n = o.integers[at++];
+    if (n > o.integers.size() - at ||
+        !accept(i, std::span(o.integers).subspan(at, n)))
+      return false;
+    at += n;
+  }
+  return at == o.integers.size();
+}
+inline Appearance graph_appearance(const Object &o, uint32_t version) {
+  const bool ignored = version < 405 && (o.flags & 2) && !(o.flags & 8);
+  require(o.type == 55 && o.references.size() == 2 &&
+              o.integers.size() == (ignored ? 5u : 4u),
+          "appearance fields");
+  for (const auto ref : o.references)
+    require(ref.graph == 0, "appearance graph");
+  Appearance a;
+  a.flags = o.flags;
+  a.material = o.references[0].object;
+  a.asset = o.references[1].object;
+  std::copy_n(o.integers.begin(), 4, a.overrides.begin());
+  if (ignored)
+    a.legacy_discarded_enum = o.integers[4];
+  a.legacy_face_mode_default = version < 405 && (o.flags & 8) && !(o.flags & 2);
+  return a;
+}
 // Visit stored path identities without flattening or copying source records.
 // Return false for a malformed public record or a rejected identity.
 template <class F> bool saved_path_links(const SavedItems &saved, F accept) {
@@ -407,19 +439,7 @@ template <class F> bool saved_path_links(const SavedItems &saved, F accept) {
         if (!accept(o.integers[i]))
           return false;
     } else if (name == "LcOpShadFragMaterialElement") {
-      if (o.integers.empty())
-        return false;
-      size_t at = 1;
-      for (uint32_t group = 0; group < o.integers[0]; ++group) {
-        if (at == o.integers.size())
-          return false;
-        auto n = o.integers[at++];
-        if (n > o.integers.size() - at ||
-            !links(std::span(o.integers).subspan(at, n)))
-          return false;
-        at += n;
-      }
-      if (at != o.integers.size())
+      if (!material_groups(o, [&](Id, auto ids) { return links(ids); }))
         return false;
     } else
       return false;
