@@ -261,6 +261,9 @@ void decode_nwf_path_map(NwfData &out, std::span<const uint8_t> bytes) {
   }
   out.path_map_flags = r.u32();
   require((out.path_map_flags & ~0x3ffu) == 0, "unknown path map fields");
+  // Only maps with optional identity fields have a per-entry mask.
+  // Fixed layouts inherit the header even when the mask is zero.
+  const bool entry_mask = (out.path_map_flags & 0x38eu) != 0;
   std::vector<Id> stack{0};
   for (;;) {
     auto signed_depth = r.read<int32_t>();
@@ -272,7 +275,7 @@ void decode_nwf_path_map(NwfData &out, std::span<const uint8_t> bytes) {
     stack.resize(depth);
     NwfPath p;
     p.parent = stack.back();
-    p.flags = r.u32();
+    p.flags = entry_mask ? r.u32() : out.path_map_flags;
     require((p.flags & ~out.path_map_flags) == 0,
             "path fields outside map mask");
     if (p.flags & 64)

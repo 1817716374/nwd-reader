@@ -363,6 +363,10 @@ if (target.status == nwd::SavedItemPathStatus::resolved) {
 
 `ModelIndex::children(path)` 返回直接子节点，`instances(path)` 返回直接关联的实例；遍历整棵树时继续访问子节点。实例通过 ID 引用共享几何和外观，应保留这种关联以降低内存占用。
 
+NWF 路径表可使用全表统一字段或逐条字段。`NwfPath.flags` 返回当前路径实际使用的字段掩码，`sibling` 表示来源父节点的子项下标。源模型内部版本低于 37 时，兄弟节点的路径编号按逆序分配。`load_project()` 会将保存的下标转换为正确的路径编号，保留同一对象的不同出现位置。
+
+NWF path records can inherit a fixed field mask or carry their own. `NwfPath.sibling` indexes the original child list. When loading a source model with a format version below 37, `load_project()` accounts for reversed sibling numbering without changing model path IDs.
+
 `fragment_flags(model, instance)` 按模型的片段版本解释实体、几何反向、变换反向、内部变换和外观索引等标志。`appearance_index()` 是打包字段，与 `instance.appearance` 的对象编号分开使用。没有显式变换时，`world_matrix()` 仅在版本 27 起且原点标志有效时使用几何原点。原始 `instance.flags` 和 `instance.bits` 均保留。
 
 `primitive_types(model, instance)` 区分面、线、点、捕捉点和文字。用 `index.primitives(model, path)` 可在不展开几何的情况下取得直接实例的图元总数 `count`、类型并集 `types` 和实体判断 `all_surfaces_solid`。重复实例分别计数，子路径不计入。只有存在含面的片段且每个这样的片段都带有效实体标志时，实体判断才为真。版本号指文件内部格式编号，10 以前默认为面，65 以前忽略实体位，96 起识别文字位。

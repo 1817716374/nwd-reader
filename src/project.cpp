@@ -1304,14 +1304,21 @@ class Loader {
         if (p.parent == 0 && p.type == 32 &&
             match(p, m, 0, node, *indices.at(node), false))
           found.emplace_back(node, 0);
-        for (size_t j = 0; j < children.size(); ++j) {
-          auto child = children[j];
-          if ((!(p.flags & 64) || p.sibling < 0 ||
-               static_cast<size_t>(p.sibling) == j) &&
-              match(p, m, child, node, *indices.at(node),
+        if ((p.flags & 64) && p.sibling >= 0) {
+          // The saved ordinal indexes the source group child vector. Old
+          // models assign path IDs with a reverse sibling walk, even when
+          // the referencing NWF was written by a more recent version.
+          size_t slot = static_cast<size_t>(p.sibling);
+          if (slot >= children.size())
+            continue;
+          if (m.fragment_version < 37)
+            slot = children.size() - 1 - slot;
+          children = children.subspan(slot, 1);
+        }
+        for (auto child : children)
+          if (match(p, m, child, node, *indices.at(node),
                     legacy_fragments(node)))
             found.emplace_back(node, child);
-        }
       }
       // Bounds are authoritative when paired with the fragment checksum
       // sequence (verified against real 2023 NWFs). Without checksums, use
