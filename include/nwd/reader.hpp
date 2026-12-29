@@ -3939,6 +3939,14 @@ struct ProductBinding {
   // and all of its reference occurrences, rather than one source model path.
   bool project_root = false;
 };
+// One original NWF transform record on a particular project occurrence.
+// A resolved target identifies a path, independently of matrix application.
+struct NwfTransformBinding {
+  Id owner = none, record = none; // record indexes owner source transform_overrides
+  ProductBindingStatus status = ProductBindingStatus::unresolved;
+  Id node = none, path = none; // Project.nodes and source Model.paths
+  bool project_root = false;   // node is the NWF owner, path is none
+};
 struct SavedPathBinding {
   Id owner = none, block = none, path_link = none;
   ProductBindingStatus status = ProductBindingStatus::unresolved;
@@ -4136,7 +4144,7 @@ struct PresenterResourceReference {
       bytes; // shared embedded/external bytes when texture loading is enabled
 };
 struct Project {
-  std::vector<ProjectSource> sources; // each canonical file parsed once
+  std::vector<ProjectSource> sources; // shared scene or selected NWF context
   std::vector<ProjectNode> nodes; // each reference occurrence stays distinct
   // Outermost override that selects a material (flags bit 1), sorted by
   // (node,instance), preserving the legacy material-override projection.
@@ -4161,6 +4169,9 @@ struct Project {
   // One entry per distinct source identity, sorted by (owner,block,path_link).
   // SavedItems keep the original repeated IDs and field positions.
   std::vector<SavedPathBinding> saved_path_bindings;
+  // Retains group targets, duplicates and unresolved records in wire order
+  // within each owner. See transform_overrides for per-instance matrices.
+  std::vector<NwfTransformBinding> transform_bindings;
 };
 const SavedPathBinding *saved_path_binding(const Project &, Id owner, Id block,
                                            Id path_link);

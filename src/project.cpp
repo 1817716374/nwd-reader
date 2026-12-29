@@ -728,7 +728,7 @@ class Loader {
            *result.guid == p.guid;
   }
   bool match(const NwfPath &p, const Model &m, Id id, Id project_node,
-             const ModelIndex &model_index) {
+             const ModelIndex &model_index, bool legacy_fragments) {
     auto ref = path_reference(m, id);
     const auto &o = resolve_object(m, ref);
     const auto &g = m.graphs[ref.graph];
@@ -749,15 +749,32 @@ class Loader {
       const auto instances = model_index.instances(id);
       if (instances.size() != p.fragment_checksums.size())
         return false;
+      bool ordered = true;
       for (size_t i = 0; i < instances.size(); ++i) {
         const auto instance_id = instances[i];
         if (instance_id >= m.instances.size())
           return false;
         const auto reference = m.instances[instance_id].geometry_reference;
-        if (reference >= m.geometry_references.size() ||
-            m.geometry_references[reference].checksum !=
-                p.fragment_checksums[i])
+        if (reference >= m.geometry_references.size())
           return false;
+        if (m.geometry_references[reference].checksum !=
+            p.fragment_checksums[i]) {
+          if (!legacy_fragments)
+            return false;
+          ordered = false;
+        }
+      }
+      if (!ordered) {
+        // The old PathMap can enumerate geometry references in table order
+        // even when a later scene writer permuted the instance slots.
+        std::vector<Id> refs;
+        refs.reserve(instances.size());
+        for (auto i : instances)
+          refs.push_back(m.instances[i].geometry_reference);
+        std::sort(refs.begin(), refs.end());
+        for (size_t i = 0; i < refs.size(); ++i)
+          if (m.geometry_references[refs[i]].checksum != p.fragment_checksums[i])
+            return false;
       }
     }
     if (p.flags & 8) {
@@ -776,12 +793,13 @@ class Loader {
   struct PathBoundsCacheEntry {
     bool computed = false;
     bool valid = false;
+    bool descendants = false, local_union = false;
     std::array<double, 6> bounds{};
   };
   bool matches_path_bounds(
       const NwfPath &path, Id project_node, Id path_id,
       const ModelIndex &model_index, double path_unit_scale,
-      bool include_descendants,
+      bool include_descendants, bool legacy_fragments,
       std::map<Id, std::vector<PathBoundsCacheEntry>> &cache) {
     // The first six values (global PathMap bit 16) have been verified as
     // bounds in the owning NWF's linear units. The second six-value block
@@ -796,8 +814,12 @@ class Loader {
     if (path_id >= it->second.size())
       return false;
     auto &entry = it->second[path_id];
-    if (!entry.computed) {
+    if (!entry.computed || entry.descendants != include_descendants ||
+        entry.local_union != legacy_fragments) {
+      entry = {};
       entry.computed = true;
+      entry.descendants = include_descendants;
+      entry.local_union = legacy_fragments;
       const auto &m = model(project_node);
       std::array<double, 6> bounds{
           std::numeric_limits<double>::infinity(),
@@ -811,7 +833,10 @@ class Loader {
       while (!pending.empty()) {
         const auto current = pending.back();
         pending.pop_back();
-        for (const auto instance : model_index.instances(current)) {
+        const auto instances = model_index.instances(current);
+        Matrix common{};
+        std::array<float, 6> local{};
+        for (const auto instance : instances) {
           if (instance >= m.instances.size())
             return false;
           const auto reference = m.instances[instance].geometry_reference;
@@ -824,11 +849,30 @@ class Loader {
           } catch (const Error &) {
             return false;
           }
+          const auto *box = &geometry.bounds;
+          if (legacy_fragments && instances.size() > 1) {
+            // One local AABB is transformed once. Never combine boxes in
+            // different frames or lose a NaN to min/max.
+            if (instance == instances.front()) {
+              local = geometry.bounds;
+              common = matrix;
+            } else if (matrix != common)
+              return false;
+            for (unsigned a = 0; a < 3; ++a) {
+              const auto lo = geometry.bounds[a], hi = geometry.bounds[a + 3];
+              if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi)
+                return false;
+              local[a] = std::min(local[a], lo);
+              local[a + 3] = std::max(local[a + 3], hi);
+            }
+            if (instance != instances.back())
+              continue;
+            box = &local;
+          }
           for (unsigned corner = 0; corner < 8; ++corner) {
             double point[3];
             for (unsigned axis = 0; axis < 3; ++axis) {
-              point[axis] =
-                  geometry.bounds[axis + (((corner >> axis) & 1) * 3)];
+              point[axis] = (*box)[axis + (((corner >> axis) & 1) * 3)];
               if (!std::isfinite(point[axis]))
                 return false;
             }
@@ -980,6 +1024,24 @@ class Loader {
                             out.product_bindings.push_back(b);
                           });
     };
+    const size_t binding_start = out.transform_bindings.size();
+    const auto count = data->transform_overrides.size();
+    require(binding_start <= options.reader.max_objects &&
+                count <= options.reader.max_objects - binding_start,
+            "NWF transform binding resource limit");
+    for (Id record = 0; record < count; ++record) {
+      auto &binding = out.transform_bindings.emplace_back();
+      binding.owner = owner;
+      binding.record = record;
+      const auto link = data->transform_overrides[record].path;
+      if (!link || link == none)
+        binding.status = ProductBindingStatus::empty;
+      else if (link == 1 && data->path_map_kind != 0) {
+        binding.status = ProductBindingStatus::resolved;
+        binding.node = owner;
+        binding.project_root = true;
+      }
+    }
     for (const auto &s : data->unparsed_core)
       missing("NWF core override unparsed: " + s);
     std::vector<Id> leaves;
@@ -1109,6 +1171,16 @@ class Loader {
           continue;
         }
       }
+      // Verified for version 72 snapshots referencing version 103 scenes.
+      // Require the complete structural key and a terminal bit-16 box.
+      auto legacy_fragments = [&](Id node) {
+        constexpr uint32_t required = 1 | 2 | 8 | 64 | 256;
+        return out.sources[source_id].version == 72 && p.type == 22 &&
+               (p.flags & required) == required && p.sibling >= 0 &&
+               p.fragment_checksums.size() > 1 && p.bounds_bit16 &&
+               !p.bounds_bit32 &&
+               out.sources[out.nodes[node].source].version == 103;
+      };
       std::vector<Location> found;
       for (auto [node, parent] : mapping.at(p.parent)) {
         if (reference && leaf_references.at(node) != *reference)
@@ -1116,13 +1188,14 @@ class Loader {
         const auto &m = model(node);
         auto children = indices.at(node)->children(parent);
         if (p.parent == 1 && p.type == 32 &&
-            match(p, m, 0, node, *indices.at(node)))
+            match(p, m, 0, node, *indices.at(node), false))
           found.emplace_back(node, 0);
         for (size_t j = 0; j < children.size(); ++j) {
           auto child = children[j];
-          if (match(p, m, child, node, *indices.at(node)) &&
-              (!(p.flags & 64) || p.sibling < 0 ||
-               static_cast<size_t>(p.sibling) == j))
+          if ((!(p.flags & 64) || p.sibling < 0 ||
+               static_cast<size_t>(p.sibling) == j) &&
+              match(p, m, child, node, *indices.at(node),
+                    legacy_fragments(node)))
             found.emplace_back(node, child);
         }
       }
@@ -1138,7 +1211,8 @@ class Loader {
           return !matches_path_bounds(
               p, candidate.first, candidate.second,
               *indices.at(candidate.first), path_unit_scale,
-              include_descendants, path_bounds_cache);
+              include_descendants, legacy_fragments(candidate.first),
+              path_bounds_cache);
         });
       }
       if (found.size() == 1)
@@ -1281,9 +1355,17 @@ class Loader {
           out.nodes[leaf].placement_supported = false;
         }
       }
-      for (const auto &t : data->transform_overrides) {
-        if (t.path == 0 || t.path == none)
+      for (Id record = 0; record < count; ++record) {
+        const auto &t = data->transform_overrides[record];
+        auto &binding = out.transform_bindings[binding_start + record];
+        if (binding.status == ProductBindingStatus::empty)
           continue;
+        if (binding.project_root) {
+          missing("NWF project-root transform application unsupported");
+          for (Id leaf : leaves)
+            out.nodes[leaf].placement_supported = false;
+          continue;
+        }
         require(t.path < mapping.size(), "transform path bounds");
         if (mapping[t.path].size() != 1) {
           missing("unresolved NWF object transform assignment " +
@@ -1293,9 +1375,13 @@ class Loader {
           continue;
         }
         const auto [leaf, path] = mapping[t.path].front();
-        // Native snapshot records name geometry nodes, not group subtrees.
+        binding.status = ProductBindingStatus::resolved;
+        binding.node = leaf;
+        binding.path = path;
+        // A group can carry its own record alongside descendant records.
+        // Keep its identity without applying a second transform to children.
         if (path_object(model(leaf), path).type != 22) {
-          missing("NWF transform assignment is not a geometry node");
+          missing("NWF group transform application unsupported");
           out.nodes[leaf].placement_supported = false;
           continue;
         }
