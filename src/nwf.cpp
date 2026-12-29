@@ -246,24 +246,107 @@ NwfData decode_nwf_scene_set(std::span<const uint8_t> bytes, uint32_t version,
   r.exact();
   return out;
 }
-void decode_nwf_path_map(NwfData &out, std::span<const uint8_t> bytes) {
-  Cursor r(bytes, "NWF path map");
-  out.path_map_kind = r.u32();
-  require(out.path_map_kind <= 2, "unknown NWF path map kind");
+std::span<const Id> detail::path_children(const Model &m, const ModelIndex &index,
+                                          Id parent, const NwfPath &p) {
+  auto children = index.children(parent);
+  if (!(p.flags & 64) || p.sibling < 0)
+    return children;
+  // The saved ordinal indexes the source group child vector. Old models
+  // assign path IDs with a reverse sibling walk, independently of NWF age.
+  size_t slot = static_cast<size_t>(p.sibling);
+  if (slot >= children.size())
+    return {};
+  if (m.fragment_version < 37)
+    slot = children.size() - 1 - slot;
+  return children.subspan(slot, 1);
+}
+bool detail::match_path_fields(const NwfPath &p, const Model &m, Id id,
+                               const ModelIndex &model_index,
+                               bool legacy_fragments) {
+  auto ref = path_reference(m, id);
+  const auto &o = resolve_object(m, ref);
+  const auto &g = m.graphs[ref.graph];
+  if ((p.flags & 1) && p.type != o.type)
+    return false;
+  if ((p.flags & 4) && p.name != resolve_string(g, o.name))
+    return false;
+  if (p.flags & 2) {
+    if (o.class_name == none || o.class_name >= g.objects.size())
+      return false;
+    const auto &c = g.objects[o.class_name];
+    if (c.strings.empty() || p.class_name != resolve_string(g, c.strings[0]))
+      return false;
+  }
+  if (p.flags & 256) {
+    const auto instances = model_index.instances(id);
+    if (instances.size() != p.fragment_checksums.size())
+      return false;
+    const auto wire = m.fragment_version;
+    // Below 5 the runtime computes a checksum from a fresh serialization.
+    // A missing word cannot be used as a zero-valued identity.
+    if (wire < 5 && !instances.empty())
+      return false;
+    const bool reverse = wire < 28 && m.inline_projection;
+    bool ordered = true;
+    for (size_t i = 0; i < instances.size(); ++i) {
+      const auto instance_id = instances[reverse ? instances.size() - 1 - i : i];
+      if (instance_id >= m.instances.size())
+        return false;
+      const auto reference = m.instances[instance_id].geometry_reference;
+      if (reference >= m.geometry_references.size())
+        return false;
+      auto checksum = m.geometry_references[reference].checksum;
+      if (wire < 79 && !checksum)
+        checksum = 1;
+      if (checksum != p.fragment_checksums[i]) {
+        if (!legacy_fragments)
+          return false;
+        ordered = false;
+      }
+    }
+    if (!ordered) {
+      // The old PathMap can enumerate geometry references in table order
+      // even when a later scene writer permuted the instance slots.
+      std::vector<Id> refs;
+      refs.reserve(instances.size());
+      for (auto i : instances)
+        refs.push_back(m.instances[i].geometry_reference);
+      std::sort(refs.begin(), refs.end());
+      for (size_t i = 0; i < refs.size(); ++i)
+        if (m.geometry_references[refs[i]].checksum != p.fragment_checksums[i])
+          return false;
+    }
+  }
+  if (p.flags & 8) {
+    bool same = false;
+    for (auto r : o.attributes) {
+      const auto &a = resolve_object(m, r);
+      if ((a.type == 64 || a.type == 66 || a.type == 67) && !a.wide.empty() &&
+          a.wide[0] == p.entity)
+        same = true;
+    }
+    if (!same)
+      return false;
+  }
+  return true;
+}
+void detail::read_implicit_path_map(Cursor &r, uint32_t &kind, uint32_t &flags,
+                                    std::vector<NwfPath> &paths, uint64_t limit) {
+  kind = r.u32();
+  require(kind <= 2, "unknown NWF path map kind");
   // The table has one initial slot. It holds the aggregate root for
   // kinds 1/2, and a null pointer for an explicitly empty kind 0 map.
-  out.path_map_flags = 0;
-  out.paths.clear();
-  out.paths.emplace_back();
-  if (out.path_map_kind < 2) {
-    r.exact();
+  flags = 0;
+  paths.clear();
+  paths.emplace_back();
+  uint64_t remaining = limit;
+  if (kind < 2)
     return;
-  }
-  out.path_map_flags = r.u32();
-  require((out.path_map_flags & ~0x3ffu) == 0, "unknown path map fields");
+  flags = r.u32();
+  require((flags & ~0x3ffu) == 0, "unknown path map fields");
   // Only maps with optional identity fields have a per-entry mask.
   // Fixed layouts inherit the header even when the mask is zero.
-  const bool entry_mask = (out.path_map_flags & 0x38eu) != 0;
+  const bool entry_mask = (flags & 0x38eu) != 0;
   std::vector<Id> stack{0};
   for (;;) {
     auto signed_depth = r.read<int32_t>();
@@ -273,10 +356,13 @@ void decode_nwf_path_map(NwfData &out, std::span<const uint8_t> bytes) {
     auto depth = uint32_t(std::abs(signed_depth));
     require(depth <= stack.size() && depth < 512, "invalid NWF path depth");
     stack.resize(depth);
+    require(remaining != 0 && paths.size() < 1000000,
+            "NWF path map resource limit");
+    --remaining;
     NwfPath p;
     p.parent = stack.back();
-    p.flags = entry_mask ? r.u32() : out.path_map_flags;
-    require((p.flags & ~out.path_map_flags) == 0,
+    p.flags = entry_mask ? r.u32() : flags;
+    require((p.flags & ~flags) == 0,
             "path fields outside map mask");
     if (p.flags & 64)
       p.sibling = r.read<int32_t>();
@@ -294,13 +380,16 @@ void decode_nwf_path_map(NwfData &out, std::span<const uint8_t> bytes) {
       p.source = r.string();
     if (p.flags & 256) {
       auto n = r.u32();
-      require(n <= 1000000, "path fragment checksum count");
+      require(n <= 1000000 && n <= remaining &&
+                  n <= (r.data.size() - r.pos) / 4,
+              "path fragment checksum count");
+      remaining -= n;
       for (uint32_t j = 0; j < n; ++j)
         p.fragment_checksums.push_back(r.u32());
     }
     if (signed_depth < 0) {
       for (unsigned bit : {16u, 32u})
-        if (out.path_map_flags & bit) {
+        if (flags & bit) {
           std::array<double, 6> bounds{};
           for (auto &value : bounds) {
             value = r.read<double>();
@@ -312,12 +401,16 @@ void decode_nwf_path_map(NwfData &out, std::span<const uint8_t> bytes) {
             p.bounds_bit32 = bounds;
         }
     }
-    require(out.paths.size() < 1000000, "NWF path map resource limit");
-    auto id = static_cast<Id>(out.paths.size());
-    out.paths.push_back(std::move(p));
+    auto id = static_cast<Id>(paths.size());
+    paths.push_back(std::move(p));
     if (signed_depth > 0)
       stack.push_back(id);
   }
+}
+void decode_nwf_path_map(NwfData &out, std::span<const uint8_t> bytes) {
+  Cursor r(bytes, "NWF path map");
+  read_implicit_path_map(r, out.path_map_kind, out.path_map_flags, out.paths,
+                         Options{}.max_objects);
   r.exact();
 }
 void decode_nwf_transforms(NwfData &out, std::span<const uint8_t> bytes) {
@@ -543,7 +636,11 @@ NwfData Document::read_nwf_context(std::string_view requested_namespace) const {
           std::to_string(scoped.duplicate_path_maps.front()));
     if (scoped.path_map) {
       data.path_map_chunk = static_cast<Id>(*scoped.path_map);
-      decode_nwf_path_map(data, read_chunk(*scoped.path_map));
+      auto bytes = read_chunk(*scoped.path_map);
+      Cursor paths(bytes, "NWF path map");
+      read_implicit_path_map(paths, data.path_map_kind, data.path_map_flags,
+                             data.paths, options().max_objects);
+      paths.exact();
     }
     for (const auto i : scoped.appearances) {
       read_nwf_appearances(data, read_chunk(i), version(), options());

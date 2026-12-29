@@ -3578,6 +3578,7 @@ struct NodeScopedOverride {
   std::vector<Id> paths; // node identity, not one specific occurrence
   uint32_t flags = 0;
 };
+struct OverridePathMap;
 struct NodeOverrides {
   std::vector<NodeOverride> paths;
   std::vector<NodeScopedOverride> nodes;
@@ -3587,6 +3588,9 @@ struct NodeOverrides {
   bool mask_value_encoding = false;
   Id model = none;
   bool associations_verified = false;
+  // Before version 34 the block owns its path map. In this case path_link
+  // is a resolved model path or none; local IDs remain in embedded_map.
+  std::shared_ptr<const OverridePathMap> embedded_map;
 };
 struct CacheMetadata {
   int32_t version = 0;
@@ -3873,6 +3877,11 @@ struct NwfPath {
   // Six-value terminal bounds are retained by their global PathMap mask bit.
   // `bounds` above remains the original concatenated wire-order projection.
   std::optional<std::array<double, 6>> bounds_bit16, bounds_bit32;
+};
+struct OverridePathMap {
+  uint32_t kind = 0, flags = 0;
+  std::vector<NwfPath> paths; // slot zero is the partition root or null
+  std::vector<Id> links;      // wire IDs parallel to NodeOverrides::paths
 };
 struct AppearanceSelection {
   Id appearance = none;

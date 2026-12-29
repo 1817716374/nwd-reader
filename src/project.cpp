@@ -254,9 +254,13 @@ void product_selectors(const ProductData &products,
             constexpr auto kind = std::is_same_v<T, HyperlinkOverrides>
                                       ? ProductBindingKind::hyperlink
                                       : ProductBindingKind::node_override;
-            for (Id record = 0; record < v.paths.size(); ++record)
-              callback(block, record, kind, false,
-                       std::span<const Id>(&v.paths[record].path_link, 1));
+            for (Id record = 0; record < v.paths.size(); ++record) {
+              const Id *link = &v.paths[record].path_link;
+              if constexpr (std::is_same_v<T, NodeOverrides>)
+                if (v.embedded_map)
+                  link = &v.embedded_map->links.at(record);
+              callback(block, record, kind, false, std::span<const Id>(link, 1));
+            }
             for (Id record = 0; record < v.nodes.size(); ++record)
               callback(block, record, kind, true,
                        std::span<const Id>(v.nodes[record].paths));
@@ -813,74 +817,8 @@ class Loader {
   }
   bool match(const NwfPath &p, const Model &m, Id id, Id project_node,
              const ModelIndex &model_index, bool legacy_fragments) {
-    auto ref = path_reference(m, id);
-    const auto &o = resolve_object(m, ref);
-    const auto &g = m.graphs[ref.graph];
-    if ((p.flags & 1) && p.type != o.type)
-      return false;
-    if ((p.flags & 4) && p.name != resolve_string(g, o.name))
-      return false;
-    if (p.flags & 2) {
-      if (o.class_name == none || o.class_name >= g.objects.size())
-        return false;
-      const auto &c = g.objects[o.class_name];
-      if (c.strings.empty() || p.class_name != resolve_string(g, c.strings[0]))
-        return false;
-    }
-    if (!matches_node_guid(p, project_node, id))
-      return false;
-    if (p.flags & 256) {
-      const auto instances = model_index.instances(id);
-      if (instances.size() != p.fragment_checksums.size())
-        return false;
-      const auto wire = out.sources[out.nodes[project_node].source].version;
-      // Below 5 the runtime computes a checksum from a fresh serialization.
-      // A missing word cannot be used as a zero-valued identity.
-      if (wire < 5 && !instances.empty())
-        return false;
-      const bool reverse = wire < 28 && m.inline_projection;
-      bool ordered = true;
-      for (size_t i = 0; i < instances.size(); ++i) {
-        const auto instance_id = instances[reverse ? instances.size() - 1 - i : i];
-        if (instance_id >= m.instances.size())
-          return false;
-        const auto reference = m.instances[instance_id].geometry_reference;
-        if (reference >= m.geometry_references.size())
-          return false;
-        auto checksum = m.geometry_references[reference].checksum;
-        if (wire < 79 && !checksum)
-          checksum = 1;
-        if (checksum != p.fragment_checksums[i]) {
-          if (!legacy_fragments)
-            return false;
-          ordered = false;
-        }
-      }
-      if (!ordered) {
-        // The old PathMap can enumerate geometry references in table order
-        // even when a later scene writer permuted the instance slots.
-        std::vector<Id> refs;
-        refs.reserve(instances.size());
-        for (auto i : instances)
-          refs.push_back(m.instances[i].geometry_reference);
-        std::sort(refs.begin(), refs.end());
-        for (size_t i = 0; i < refs.size(); ++i)
-          if (m.geometry_references[refs[i]].checksum != p.fragment_checksums[i])
-            return false;
-      }
-    }
-    if (p.flags & 8) {
-      bool same = false;
-      for (auto r : o.attributes) {
-        const auto &a = resolve_object(m, r);
-        if ((a.type == 64 || a.type == 66 || a.type == 67) && !a.wide.empty() &&
-            a.wide[0] == p.entity)
-          same = true;
-      }
-      if (!same)
-        return false;
-    }
-    return true;
+    return match_path_fields(p, m, id, model_index, legacy_fragments) &&
+           matches_node_guid(p, project_node, id);
   }
   struct PathBoundsCacheEntry {
     bool computed = false;
@@ -1083,17 +1021,27 @@ class Loader {
     auto empty_selector = [&](std::span<const Id> paths) {
       return std::all_of(paths.begin(), paths.end(), empty_link);
     };
+    auto embedded = [&](Id block) -> const OverridePathMap * {
+      const auto &value = products->blocks[block].value;
+      const auto *v = std::get_if<NodeOverrides>(&value);
+      return v ? v->embedded_map.get() : nullptr;
+    };
     auto empty_product = [&](Id block, std::span<const Id> paths) {
+      if (auto map = embedded(block))
+        return paths.front() == none || (!paths.front() && !map->kind);
       if (null_root && product_namespace(products->chunks[block].name) !=
                            data->path_map_namespace)
         return std::all_of(paths.begin(), paths.end(),
                            [](Id id) { return id == none; });
       return empty_selector(paths);
     };
-    bool have_product_selectors = false;
+    bool have_product_selectors = false, have_embedded = false;
     if (products)
       product_selectors(*products, inactive, [&](Id block, Id, auto, bool, auto paths) {
-        have_product_selectors |= !empty_product(block, paths);
+        if (embedded(block))
+          have_embedded |= !empty_product(block, paths);
+        else
+          have_product_selectors |= !empty_product(block, paths);
       });
     bool have_saved_paths = false;
     if (products)
@@ -1161,15 +1109,16 @@ class Loader {
     const bool have_transforms = std::any_of(
         data->transform_overrides.begin(), data->transform_overrides.end(),
         [&](const auto &t) { return !empty_link(t.path); });
-    if (!have_transforms && !have_product_selectors && !have_saved_paths &&
-        !has_targets(data->appearance_overrides) &&
-        !has_targets(data->texture_spaces)) {
+    const bool need_global = have_transforms || have_product_selectors ||
+                             have_saved_paths || has_targets(data->appearance_overrides) ||
+                             has_targets(data->texture_spaces);
+    if (!need_global && !have_embedded) {
       unresolved_products();
       bind_saved_paths(owner, no_saved_target);
       return;
     }
     using Location = std::pair<Id, Id>;
-    std::vector<std::vector<Location>> mapping(data->paths.size());
+    using Mapping = std::vector<std::vector<Location>>;
     // Only topology is shared. Bounds, paths and transforms stay local to
     // each occurrence, including references from distinct NWF sheets.
     std::map<Id, const ModelIndex *> indices;
@@ -1182,21 +1131,10 @@ class Loader {
       // but must not prevent the rest of the NWF from loading.
     }
     for (auto node : leaves) {
-      if (mapping.empty()) {
-        missing("NWF overrides lack path root");
-        unresolved_products();
-        bind_saved_paths(owner, no_saved_target);
-        if (have_transforms && !ancestor_snapshot)
-          for (Id leaf : leaves)
-            out.nodes[leaf].placement_supported = false;
-        return;
-      }
       const auto &leaf = out.nodes[node];
       auto it = model_indices.try_emplace(std::pair{leaf.source, leaf.model},
                                           model(node)).first;
       indices.emplace(node, &it->second);
-      if (!null_root)
-        mapping[0].emplace_back(node, 0);
     }
     auto nonzero_guid = [](const std::array<uint8_t, 16> &guid) {
       return std::any_of(guid.begin(), guid.end(),
@@ -1265,94 +1203,123 @@ class Loader {
       }
       return index;
     };
-    for (size_t i = 1; i < data->paths.size(); ++i) {
-      const auto &p = data->paths[i];
-      const auto reference = reference_root(p);
-      if (reference) {
-        if (*reference == none) {
-          missing("NWF path " + std::to_string(i) + " " + p.name +
-                  ": ambiguous reference");
+    std::map<const Model *, std::vector<Id>> first_paths;
+    auto resolve_table = [&](std::span<const NwfPath> paths, uint32_t flags,
+                             bool empty_root, bool local) {
+      Mapping mapping(paths.size());
+      if (!empty_root && !paths.empty())
+        for (Id node : leaves)
+          mapping[0].emplace_back(node, 0);
+      for (size_t i = 1; i < paths.size(); ++i) {
+        const auto &p = paths[i];
+        if (local && (p.flags & 128))
           continue;
-        }
-        const auto &models = reference_models[*reference];
-        if (models.only == none) {
-          missing("NWF path " + std::to_string(i) + " " + p.name +
-                  ": unmatched");
-          continue;
-        }
-        if (!models.multiple) {
-          mapping[i].emplace_back(models.only, 0);
-          continue;
-        }
-      }
-      // Verified for version 72 snapshots referencing version 103 scenes.
-      // Require the complete structural key and a terminal bit-16 box.
-      auto legacy_fragments = [&](Id node) {
-        constexpr uint32_t required = 1 | 2 | 8 | 64 | 256;
-        return out.sources[source_id].version == 72 && p.type == 22 &&
-               (p.flags & required) == required && p.sibling >= 0 &&
-               p.fragment_checksums.size() > 1 && p.bounds_bit16 &&
-               !p.bounds_bit32 &&
-               out.sources[out.nodes[node].source].version == 103;
-      };
-      std::vector<Location> found;
-      for (auto [node, parent] : mapping.at(p.parent)) {
-        if (reference && leaf_references.at(node) != *reference)
-          continue;
-        const auto &m = model(node);
-        auto children = indices.at(node)->children(parent);
-        if (p.parent == 0 && p.type == 32 &&
-            match(p, m, 0, node, *indices.at(node), false))
-          found.emplace_back(node, 0);
-        if ((p.flags & 64) && p.sibling >= 0) {
-          // The saved ordinal indexes the source group child vector. Old
-          // models assign path IDs with a reverse sibling walk, even when
-          // the referencing NWF was written by a more recent version.
-          size_t slot = static_cast<size_t>(p.sibling);
-          if (slot >= children.size())
+        const auto reference = reference_root(p);
+        if (reference) {
+          if (*reference == none) {
+            missing("NWF path " + std::to_string(i) + " " + p.name +
+                    ": ambiguous reference");
             continue;
-          if (m.fragment_version < 37)
-            slot = children.size() - 1 - slot;
-          children = children.subspan(slot, 1);
+          }
+          const auto &models = reference_models[*reference];
+          if (models.only == none) {
+            missing("NWF path " + std::to_string(i) + " " + p.name +
+                    ": unmatched");
+            continue;
+          }
+          if (!models.multiple) {
+            mapping[i].emplace_back(models.only, 0);
+            continue;
+          }
         }
-        for (auto child : children)
-          if (match(p, m, child, node, *indices.at(node),
-                    legacy_fragments(node)))
-            found.emplace_back(node, child);
+        // Verified for version 72 snapshots referencing version 103 scenes.
+        // Require the complete structural key and a terminal bit-16 box.
+        auto legacy_fragments = [&](Id node) {
+          constexpr uint32_t required = 1 | 2 | 8 | 64 | 256;
+          return out.sources[source_id].version == 72 && p.type == 22 &&
+                 (p.flags & required) == required && p.sibling >= 0 &&
+                 p.fragment_checksums.size() > 1 && p.bounds_bit16 &&
+                 !p.bounds_bit32 &&
+                 out.sources[out.nodes[node].source].version == 103;
+        };
+        std::vector<Location> found;
+        for (auto [node, parent] : mapping.at(p.parent)) {
+          if (reference && leaf_references.at(node) != *reference)
+            continue;
+          const auto &m = model(node);
+          auto children = path_children(m, *indices.at(node), parent, p);
+          if (p.parent == 0 && p.type == 32 &&
+              match(p, m, 0, node, *indices.at(node), false))
+            found.emplace_back(node, 0);
+          for (auto child : children)
+            if (match(p, m, child, node, *indices.at(node),
+                      legacy_fragments(node)))
+              found.emplace_back(node, child);
+        }
+        // Bounds are authoritative when paired with the fragment checksum
+        // sequence (verified against real 2023 NWFs). Without checksums, use
+        // bounds only to narrow an otherwise ambiguous structural match; some
+        // exporters save aggregate-node bounds while others save direct-node
+        // bounds, so a unique type/name/sibling match is retained as-is.
+        if ((flags & 16) && !(flags & 32) &&
+            p.bounds.size() == 6 && ((p.flags & 256) || found.size() > 1)) {
+          const bool include_descendants = !(p.flags & 256);
+          std::erase_if(found, [&](const Location &candidate) {
+            auto matches = [&](bool local_union) {
+              return matches_path_bounds(
+                  p, candidate.first, candidate.second,
+                  *indices.at(candidate.first), path_unit_scale,
+                  include_descendants, local_union, path_bounds_cache);
+            };
+            // RuntimeBoundingBox extends each placed fragment. Some older
+            // snapshots instead store one transformed common-frame box.
+            return !matches(false) &&
+                   !(legacy_fragments(candidate.first) && matches(true));
+          });
+        }
+        if (local && !found.empty()) {
+          // Embedded overrides call FindLink after rebuilding the node
+          // sequence. Repeated identical sequences select the first link.
+          for (auto &[node, path] : found) {
+            const auto &m = model(node);
+            auto [it, fresh] = first_paths.try_emplace(&m);
+            if (fresh)
+              it->second = first_source_paths(m);
+            path = it->second.at(path);
+          }
+          if (std::all_of(found.begin(), found.end(), [&](auto x) {
+                return x == found.front();
+              }))
+            found.resize(1);
+        }
+        if (found.size() == 1)
+          mapping[i] = std::move(found);
+        else
+          missing("NWF path " + std::to_string(i) + " " + p.name + ": " +
+                  (found.empty() ? "unmatched" : "ambiguous"));
       }
-      // Bounds are authoritative when paired with the fragment checksum
-      // sequence (verified against real 2023 NWFs). Without checksums, use
-      // bounds only to narrow an otherwise ambiguous structural match; some
-      // exporters save aggregate-node bounds while others save direct-node
-      // bounds, so a unique type/name/sibling match is retained as-is.
-      if ((data->path_map_flags & 16) && !(data->path_map_flags & 32) &&
-          p.bounds.size() == 6 && ((p.flags & 256) || found.size() > 1)) {
-        const bool include_descendants = !(p.flags & 256);
-        std::erase_if(found, [&](const Location &candidate) {
-          auto matches = [&](bool local_union) {
-            return matches_path_bounds(
-                p, candidate.first, candidate.second,
-                *indices.at(candidate.first), path_unit_scale,
-                include_descendants, local_union, path_bounds_cache);
-          };
-          // RuntimeBoundingBox extends each placed fragment. Some older
-          // snapshots instead store one transformed common-frame box.
-          return !matches(false) &&
-                 !(legacy_fragments(candidate.first) && matches(true));
-        });
-      }
-      if (found.size() == 1)
-        mapping[i] = std::move(found);
-      else
-        missing("NWF path " + std::to_string(i) + " " + p.name + ": " +
-                (found.empty() ? "unmatched" : "ambiguous"));
+      return mapping;
+    };
+    if (need_global && data->paths.empty()) {
+      missing("NWF overrides lack path root");
+      if (have_transforms && !ancestor_snapshot)
+        for (Id leaf : leaves)
+          out.nodes[leaf].placement_supported = false;
     }
+    const auto mapping = need_global
+                             ? resolve_table(data->paths, data->path_map_flags,
+                                             null_root, false)
+                             : Mapping{};
+    Id local_block = none;
+    Mapping local_mapping;
     for (const auto &selection : data->appearance_overrides)
       for (auto id : selection.paths) {
         require(selection.appearance <
                     data->appearance_values.appearances.size(),
                 "NWF appearance override identity");
         if (empty_link(id))
+          continue;
+        if (mapping.empty())
           continue;
         require(id < mapping.size(), "NWF selection ID bounds");
         if (mapping[id].empty()) {
@@ -1439,9 +1406,24 @@ class Loader {
         }
         const auto &name = products->chunks[block].name;
         auto prefix = product_namespace(name);
-        auto selected = prefix == data->path_map_namespace
-                            ? select_node(paths)
-                            : std::optional<Location>{};
+        std::optional<Location> selected;
+        if (prefix == data->path_map_namespace) {
+          if (const auto *map = embedded(block)) {
+            const auto link = paths.front();
+            if (!link)
+              selected = Location{owner, none};
+            else {
+              if (local_block != block) {
+                local_mapping = resolve_table(map->paths, map->flags,
+                                              !map->kind, true);
+                local_block = block;
+              }
+              if (link < local_mapping.size() && local_mapping[link].size() == 1)
+                selected = local_mapping[link].front();
+            }
+          } else if (!mapping.empty())
+            selected = select_node(paths);
+        }
         if (selected) {
           binding.status = ProductBindingStatus::resolved;
           binding.node = selected->first;
@@ -1470,6 +1452,8 @@ class Loader {
           continue;
         // The aggregate root has no geometry fragments.
         if (binding.project_root)
+          continue;
+        if (mapping.empty())
           continue;
         require(t.path < mapping.size(), "transform path bounds");
         if (mapping[t.path].size() != 1) {

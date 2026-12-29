@@ -848,7 +848,7 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     b.value = read_product_thumbnail(r);
     return;
   }
-  if (version < 82 && version != 72 &&
+  if (version < 82 && version != 72 && kind != "LcOpShadOverridesElement" &&
       !(kind == "LcOpNwdSpatialHierarchy" && version >= 28))
     throw Unsupported("product version not validated below 82");
   if (kind == "LcOpClashElement" &&
@@ -991,15 +991,23 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
         entry.flags |= uint32_t(r.byte()) << 8;
       }
     } else {
-      if (version < 34)
-        throw Unsupported("legacy node override implicit path map");
+      std::shared_ptr<OverridePathMap> map;
+      if (version < 34) {
+        map = std::make_shared<OverridePathMap>();
+        v.embedded_map = map;
+        read_implicit_path_map(r, map->kind, map->flags, map->paths,
+                               options.max_objects);
+      }
       for (;;) {
         auto flags = r.u32();
         if (!flags)
           break;
         require(v.paths.size() < options.max_objects,
                 "node override resource limit");
-        v.paths.push_back({r.u32(), flags});
+        const auto link = r.u32();
+        if (map)
+          map->links.push_back(link);
+        v.paths.push_back({map ? none : link, flags});
       }
     }
   } else if (kind == "LcOpNwdSerial") {
@@ -1384,6 +1392,17 @@ void detail::bind_product_paths(ProductBlock &block, std::string_view chunk,
               return;
             }
             v.model = static_cast<Id>(i);
+          }
+          if constexpr (std::is_same_v<T, NodeOverrides>) {
+            if (v.embedded_map) {
+              if (v.model != none && !v.implicit_node_map)
+                v.associations_verified = bind_override_map(v, models[v.model]);
+              if (!v.associations_verified) {
+                block.status = ProductStatus::partial;
+                block.diagnostic = "unresolved embedded node override path";
+              }
+              return;
+            }
           }
           if (v.model != none && !v.implicit_node_map) {
             auto valid_id = [&](Id id) {

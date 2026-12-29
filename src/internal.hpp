@@ -275,6 +275,14 @@ void read_presenter(PresenterData &, Cursor &, uint32_t, bool, const Options &);
 void read_presenter_lights(PresenterLights &, Cursor &, uint32_t,
                            const Options &);
 void read_render_style(RenderStyleData &, Cursor &, uint32_t, const Options &);
+void read_implicit_path_map(Cursor &, uint32_t &kind, uint32_t &flags,
+                            std::vector<NwfPath> &, uint64_t limit);
+std::span<const Id> path_children(const Model &, const ModelIndex &, Id parent,
+                                  const NwfPath &);
+bool match_path_fields(const NwfPath &, const Model &, Id path,
+                       const ModelIndex &, bool legacy_fragments);
+std::vector<Id> first_source_paths(const Model &);
+bool bind_override_map(NodeOverrides &, const Model &);
 void bind_product_paths(ProductBlock &, std::string_view,
                         const std::vector<Model> &);
 Inflated inflate_one(std::span<const uint8_t> input, uint64_t limit,

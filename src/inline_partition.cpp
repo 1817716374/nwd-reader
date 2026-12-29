@@ -42,6 +42,63 @@ struct PathSequences {
 };
 } // namespace
 
+// FindLink resolves an object sequence to its first source-order path.
+std::vector<Id> first_source_paths(const Model &model) {
+  std::vector<Id> candidates;
+  PathSequences sequences(model.paths, candidates, model.fragment_version < 37);
+  for (auto &group : sequences.canonical)
+    group = candidates[sequences.groups[group].offset];
+  return std::move(sequences.canonical);
+}
+
+bool bind_override_map(NodeOverrides &overrides, const Model &model) {
+  const auto &map = *overrides.embedded_map;
+  if (map.links.size() != overrides.paths.size() || map.paths.empty() ||
+      model.paths.empty())
+    return false;
+  std::vector<Id> targets(map.paths.size(), none);
+  if (map.kind != 0)
+    targets[0] = 0;
+  if (targets.size() > 1) {
+    ModelIndex index(model);
+    // PathMap selects a child slot. ReadPathContents then builds the full
+    // node sequence and FindLink picks its first source-order occurrence.
+    const auto first_paths = first_source_paths(model);
+    uint64_t work = uint64_t(model.paths.size()) + map.paths.size();
+    for (size_t i = 1; i < map.paths.size(); ++i) {
+      const auto &p = map.paths[i];
+      if (p.parent >= i || targets[p.parent] == none || (p.flags & (128 | 512)))
+        continue; // source tokens and GUIDs require independent evidence
+      const auto children = path_children(model, index, targets[p.parent], p);
+      if (children.size() > work)
+        break;
+      work -= children.size();
+      Id selected = none;
+      for (auto child : children) {
+        if (!match_path_fields(p, model, child, index, false))
+          continue;
+        const auto first = first_paths[child];
+        if (selected != none && selected != first) {
+          selected = none;
+          break;
+        }
+        selected = first;
+      }
+      targets[i] = selected;
+    }
+  }
+  bool complete = true;
+  for (size_t i = 0; i < map.links.size(); ++i) {
+    auto &record = overrides.paths[i];
+    const auto link = map.links[i];
+    record.path_link = link < targets.size() ? targets[link] : none;
+    if (link != none && !(link == 0 && map.kind == 0) &&
+        record.path_link == none)
+      complete = false;
+  }
+  return complete;
+}
+
 void bind_fragment_ordinals(Model &model, LegacyFragmentTable &table,
                             uint32_t version) {
   const auto &graph = model.graphs.at(model.hierarchy_graph);

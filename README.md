@@ -367,6 +367,10 @@ NWF 路径表可使用全表统一字段或逐条字段。`NwfPath.flags` 返回
 
 NWF path records can inherit a fixed field mask or carry their own. `NwfPath.sibling` indexes the original child list. When loading a source model with a format version below 37, `load_project()` accounts for reversed sibling numbering without changing model path IDs.
 
+内部格式版本低于 34 时，节点覆盖块有自己的路径表。`NodeOverrides.embedded_map->links[i]` 保存第 i 条路径覆盖在该表中的原始编号。仅调用 `read_products()` 时，`paths[i].path_link` 为 `nwd::none`。读取 NWD/NWC 时，启用产品读取并在 `read_scene()` 返回后检查 `associations_verified`，再使用非空的模型路径。读取 NWF 时，设置 `ProjectOptions.reader.products = true`，从 `Project.product_bindings` 中按引用位置和块查找状态为 `resolved` 的目标。不同表中的相同编号可以指向不同构件。
+
+Before format version 34, each node override block owns a path map. `NodeOverrides.embedded_map->links[i]` is the original local ID for path override i. With `read_products()` alone, `paths[i].path_link` stays `nwd::none`. For NWD/NWC, enable product reading and check `associations_verified` after `read_scene()` before using non-null model paths. For NWF, set `ProjectOptions.reader.products = true` and use `resolved` entries in `Project.product_bindings` for the relevant occurrence and block. Equal IDs in different maps can identify different components.
+
 `fragment_flags(model, instance)` 按模型的片段版本解释实体、几何反向、变换反向、内部变换和外观索引等标志。`appearance_index()` 是打包字段，与 `instance.appearance` 的对象编号分开使用。没有显式变换时，`world_matrix()` 仅在版本 27 起且原点标志有效时使用几何原点。原始 `instance.flags` 和 `instance.bits` 均保留。
 
 `primitive_types(model, instance)` 区分面、线、点、捕捉点和文字。用 `index.primitives(model, path)` 可在不展开几何的情况下取得直接实例的图元总数 `count`、类型并集 `types` 和实体判断 `all_surfaces_solid`。重复实例分别计数，子路径不计入。只有存在含面的片段且每个这样的片段都带有效实体标志时，实体判断才为真。版本号指文件内部格式编号，10 以前默认为面，65 以前忽略实体位，96 起识别文字位。
