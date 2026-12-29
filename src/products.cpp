@@ -848,7 +848,8 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     b.value = read_product_thumbnail(r);
     return;
   }
-  if (version < 82 && version != 72)
+  if (version < 82 && version != 72 &&
+      !(kind == "LcOpNwdSpatialHierarchy" && version >= 28))
     throw Unsupported("product version not validated below 82");
   if (kind == "LcOpClashElement" &&
       ((version < 301 && version != 103 && version != 112) || version > 450))
@@ -916,6 +917,14 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
       f.last_child = id;
       --f.remaining;
       n.type = r.u32();
+      if (version < 77 && (n.type == 4 || n.type == 5))
+        throw Unsupported("spatial node requires version 77");
+      if (n.parent != none) {
+        const auto parent_type = v.nodes[n.parent].type;
+        require(!(parent_type == 5 && n.type == 3) &&
+                    !(parent_type != 5 && n.type == 5),
+                "invalid spatial child for group type");
+      }
       if (n.type == 1 || n.type == 4)
         n.fragment = r.u32();
       else if (n.type == 2 || n.type == 3 || n.type == 5) {

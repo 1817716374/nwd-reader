@@ -127,27 +127,46 @@ Matrix legacy_path_frame(const Model &m, Id leaf, Id path, PathFrames &frames,
   }
   return frame;
 }
+// ReadStub remaps wire bit 29 to item-internal bit 17. Fragment-internal
+// bit 7 survives at version 243 and later, and in the pre-69 flag layout.
+bool internal_frame(uint32_t flags, uint32_t version) {
+  if (version < 69)
+    return flags & 0x80u;
+  return flags & (version >= 243 ? 0x20000080u : 0x20000000u);
+}
 Matrix legacy_snapshot_correction(const Model &m, Id leaf, Id path,
-                                  std::span<const Id> instances,
-                                  PathFrames &frames, uint64_t limit) {
-  const auto &first = m.instances[instances.front()];
+                                  const Instance &first, PathFrames &frames,
+                                  uint64_t limit) {
   const auto run = world_matrix(m, first);
   require(run[3] == 0 && run[7] == 0 && run[11] == 0 && run[15] == 1,
           "projective legacy fragment frame");
   require(first.geometry_reference < m.geometry_references.size(),
           "missing legacy geometry origin");
   const auto &origin = m.geometry_references[first.geometry_reference].origin;
-  // A snapshot converts once using fragment zero. Do not guess the first
-  // fragment in a different stream order if local frames disagree.
-  for (Id id : instances) {
-    const auto &f = m.instances[id];
-    require((f.flags & 0x20000000u) && f.auxiliary_transform == none &&
-                f.geometry_reference < m.geometry_references.size() &&
-                m.geometry_references[f.geometry_reference].origin == origin &&
-                world_matrix(m, f) == run,
-            "inconsistent legacy fragment frames");
+  // With both internal flags, the auxiliary fragment transform factors
+  // out of the item transform and back into the combined 1->3 matrix.
+  // Do not apply it a second time. A singular factor cannot be removed.
+  if (first.auxiliary_transform != none) {
+    require(first.auxiliary_transform < m.auxiliary_transforms.size(),
+            "missing legacy auxiliary frame");
+    const auto &aux = m.auxiliary_transforms[first.auxiliary_transform];
+    if (aux.type == 0)
+      (void)inverse(affine(aux.values));
+    else {
+      const unsigned count = aux.type == 1 ? 3 : 7;
+      require(aux.type == 1 || aux.type == 2, "unknown auxiliary frame");
+      for (unsigned j = 0; j < count; ++j)
+        require(std::isfinite(aux.values[j]), "nonfinite auxiliary frame");
+      if (aux.type == 2) {
+        double norm = 0;
+        for (unsigned j = 3; j < 7; ++j)
+          norm += aux.values[j] * aux.values[j];
+        require(std::abs(norm - 1) < 1e-5, "invalid auxiliary rotation");
+      }
+    }
   }
   auto frame = legacy_path_frame(m, leaf, path, frames, limit);
+  (void)inverse(frame); // the native 3->4 path must be invertible too
   // In column notation, T = P * internal * origin. The pre-240 correction
   // O * P * inverse(internal) * inverse(P) reduces to O * P * origin * inv(T).
   for (unsigned row = 0; row < 3; ++row)
@@ -1049,7 +1068,7 @@ class Loader {
       }
     }
   }
-  void bind(Id owner, size_t end) {
+  void bind(Id owner, size_t end, bool ancestor_snapshot) {
     const auto source_id = out.nodes[owner].source;
     auto data = out.sources[source_id].nwf;
     const auto products = out.sources[source_id].products;
@@ -1166,7 +1185,7 @@ class Loader {
         missing("NWF overrides lack path root");
         unresolved_products();
         bind_saved_paths(owner, no_saved_target);
-        if (have_transforms)
+        if (have_transforms && !ancestor_snapshot)
           for (Id leaf : leaves)
             out.nodes[leaf].placement_supported = false;
         return;
@@ -1302,11 +1321,16 @@ class Loader {
           p.bounds.size() == 6 && ((p.flags & 256) || found.size() > 1)) {
         const bool include_descendants = !(p.flags & 256);
         std::erase_if(found, [&](const Location &candidate) {
-          return !matches_path_bounds(
-              p, candidate.first, candidate.second,
-              *indices.at(candidate.first), path_unit_scale,
-              include_descendants, legacy_fragments(candidate.first),
-              path_bounds_cache);
+          auto matches = [&](bool local_union) {
+            return matches_path_bounds(
+                p, candidate.first, candidate.second,
+                *indices.at(candidate.first), path_unit_scale,
+                include_descendants, local_union, path_bounds_cache);
+          };
+          // RuntimeBoundingBox extends each placed fragment. Some older
+          // snapshots instead store one transformed common-frame box.
+          return !matches(false) &&
+                 !(legacy_fragments(candidate.first) && matches(true));
         });
       }
       if (found.size() == 1)
@@ -1427,12 +1451,10 @@ class Loader {
     if (have_transforms) {
       PathFrames frames;
       const auto version = out.sources[source_id].version;
-      struct Snapshot {
-        Matrix matrix;
-        std::optional<Matrix> correction;
-      };
-      std::map<Location, Snapshot> snapshots;
-      const auto active_chunk = data->transform_chunks.back();
+      std::map<Location, Matrix> snapshots, corrections;
+      std::map<Id, std::pair<Matrix, Matrix>> legacy_frames;
+      const auto active_chunk =
+          ancestor_snapshot ? none : data->transform_chunks.back();
       for (Id record = 0; record < count; ++record) {
         const auto &t = data->transform_overrides[record];
         auto &binding = out.transform_bindings[binding_start + record];
@@ -1445,8 +1467,9 @@ class Loader {
         if (mapping[t.path].size() != 1) {
           missing("unresolved NWF object transform assignment " +
                   std::to_string(t.path));
-          for (Id leaf : leaves)
-            out.nodes[leaf].placement_supported = false;
+          if (t.chunk == active_chunk)
+            for (Id leaf : leaves)
+              out.nodes[leaf].placement_supported = false;
           continue;
         }
         const auto [leaf, path] = mapping[t.path].front();
@@ -1472,10 +1495,11 @@ class Loader {
         const auto instances = indices.at(leaf)->instances(path);
         if (instances.empty())
           continue;
-        const auto ref = node.parent;
-        if (ref == none || out.nodes[ref].parent != owner ||
-            m.linear_units != static_cast<int>(data->linear_units)) {
-          missing("NWF object transforms require a direct same-unit source");
+        // Reference placement has already converted each source into the
+        // owning scene. Snapshot operations act in that scene's units.
+        if (!(path_unit_scale > 0 && m.meters_per_unit > 0) ||
+            !std::isfinite(m.meters_per_unit)) {
+          missing("unknown NWF object transform units");
           node.placement_supported = false;
           continue;
         }
@@ -1485,52 +1509,71 @@ class Loader {
         if (previous != snapshots.end()) {
           // Apply iterates in file order. MultRight in row notation is a
           // left multiply here. Internal frames survive the first override.
-          if (previous->second.correction)
-            matrix = multiply(matrix, *previous->second.correction);
-          auto &accumulated = previous->second.matrix;
+          if (auto it = corrections.find(key); it != corrections.end())
+            matrix = multiply(matrix, it->second);
+          auto &accumulated = previous->second;
           accumulated = multiply(matrix, accumulated);
           for (double v : accumulated)
             require(std::isfinite(v), "nonfinite NWF snapshot product");
           continue;
         }
-        std::optional<Matrix> correction;
-        // On disk bit 29 becomes item-internal bit 17, not the runtime
-        // override bit. Before source version 243 bit 7 is cleared on read.
+        // GetFragment(0) is the first path occurrence in the separate
+        // fragment stream (version >= 28). It is not the first checksum in
+        // a historical PathMap. Its conversion applies to every fragment.
         const auto source_version = out.sources[node.source].version;
-        if (version < 240 &&
-            std::any_of(instances.begin(), instances.end(), [&](Id id) {
-              return m.instances[id].flags &
-                     (source_version >= 243 ? 0x20000080u : 0x20000000u);
-            })) {
-          if (version != 72 || source_version != 103 ||
-              !node.placement_supported || node.to_parent != identity()) {
+        const auto &first = m.instances[instances.front()];
+        if (version < 240 && internal_frame(first.flags, source_version)) {
+          if (source_version < 28 || m.inline_projection) {
             missing("unsupported legacy NWF internal transform frame");
             node.placement_supported = false;
             continue;
           }
           try {
-            correction = legacy_snapshot_correction(
-                m, leaf, path, instances, frames, options.reader.max_objects);
-            matrix = multiply(matrix, *correction);
+            auto it = legacy_frames.find(leaf);
+            if (it == legacy_frames.end()) {
+              // D maps source coordinates to owner coordinates. The source
+              // correction C = P * origin * inv(T) becomes D * C * inv(D)
+              // because both the path frame and the run frame are placed.
+              auto d = identity();
+              for (Id id = leaf; id != owner; id = out.nodes[id].parent) {
+                require(id > owner && out.nodes[id].parent < id &&
+                            out.nodes[id].placement_supported,
+                        "invalid legacy placement chain");
+                d = multiply(out.nodes[id].to_parent, d);
+              }
+              for (unsigned col = 0; col < 4; ++col) {
+                const double scale =
+                    (col == 3 ? 1. : m.meters_per_unit) / path_unit_scale;
+                for (unsigned row = 0; row < 3; ++row)
+                  d[col * 4 + row] *= scale;
+              }
+              it = legacy_frames.emplace(leaf, std::pair{d, inverse(d)}).first;
+            }
+            auto correction = legacy_snapshot_correction(
+                m, leaf, path, first, frames, options.reader.max_objects);
+            const auto &[placement, undo] = it->second;
+            if (placement != identity())
+              correction = multiply(multiply(placement, correction), undo);
+            matrix = multiply(matrix, correction);
             for (double v : matrix)
               require(std::isfinite(v), "nonfinite legacy snapshot product");
+            corrections.emplace(key, correction);
           } catch (const Error &e) {
             missing(std::string("legacy NWF transform: ") + e.what());
             node.placement_supported = false;
             continue;
           }
         }
-        snapshots.emplace(key, Snapshot{matrix, correction});
+        snapshots.emplace(key, matrix);
       }
-      for (auto &[location, snapshot] : snapshots) {
+      for (auto &[location, matrix] : snapshots) {
         const auto [leaf, path] = location;
         const auto instances = indices.at(leaf)->instances(path);
         require(instances.size() <= options.reader.max_objects &&
                     transform_overrides.size() <=
                         options.reader.max_objects - instances.size(),
                 "NWF applied transform resource limit");
-        auto &matrix = snapshot.matrix;
-        auto scale = unit(data->linear_units);
+        const auto scale = path_unit_scale;
         for (unsigned i = 0; i < 3; ++i) {
           matrix[12 + i] *= scale;
           matrix[i * 4 + 3] /= scale;
@@ -1545,7 +1588,8 @@ class Loader {
   }
   void visit(const std::filesystem::path &file, Id node, unsigned depth,
              const std::string &partition = {},
-             std::string_view nwf_context_namespace = {}) {
+             std::string_view nwf_context_namespace = {},
+             bool ancestor_snapshot = false) {
     if (depth > options.max_reference_depth) {
       out.nodes[node].status = "depth_limit";
       missing("reference depth exceeded: " + utf8(file));
@@ -1613,6 +1657,11 @@ class Loader {
       Id id;
       ~End() { active.erase(id); }
     } end{active, sid};
+    // Apply resets all descendant fragment overrides, even for an empty
+    // snapshot. Keep nested bindings but skip materializing superseded
+    // matrices. This flag belongs to this occurrence, never the source.
+    const bool reset_children =
+        ancestor_snapshot || !nwf->transform_chunks.empty();
     for (size_t i = 0; i < nwf->references.size(); ++i) {
       const auto &r = nwf->references[i];
       require(out.nodes.size() <
@@ -1641,7 +1690,7 @@ class Loader {
             out.warnings.push_back("referenced file differs from saved size: " +
                                    utf8(resolved.file));
         }
-      visit(resolved.file, child, depth + 1, r.partition);
+      visit(resolved.file, child, depth + 1, r.partition, {}, reset_children);
       auto csid = out.nodes[child].source;
       if (csid != none) {
         const auto &cs = out.sources[csid];
@@ -1708,7 +1757,7 @@ class Loader {
         }
       }
     }
-    bind(node, out.nodes.size());
+    bind(node, out.nodes.size(), ancestor_snapshot);
   }
   void presenter_resources() {
     auto collect = [&](Id sid, Id block, Id model_id,

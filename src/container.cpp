@@ -95,8 +95,11 @@ std::optional<std::array<double, 6>> native_fragment_bounds(
     diagnostic = "instance references a missing GeometryReference";
     return std::nullopt;
   }
-  if (instance.auxiliary_transform != none) {
-    diagnostic = "auxiliary transform bounds semantics remain unresolved";
+  // CalcBoundingBox dispatches through the main run transform only.
+  // The separate internal transform never supplies an additional placement.
+  if (instance.auxiliary_transform != none &&
+      instance.auxiliary_transform >= model.auxiliary_transforms.size()) {
+    diagnostic = "instance references a missing auxiliary transform";
     return std::nullopt;
   }
   const auto &reference = model.geometry_references[instance.geometry_reference];
@@ -175,9 +178,9 @@ bool bind_native_fragment_slots(const Model &model, uint32_t version,
                                 SpatialHierarchy &tree) {
   tree.fragment_instances.clear();
   tree.fragment_slots_verified = false;
-  if (version != 448) {
+  if (version < 29 || version > 448 || model.inline_projection) {
     tree.fragment_mapping_diagnostic =
-        "native bounds/filter mapping is verified only for container version 448";
+        "spatial mapping requires a supported separate fragment table";
     return false;
   }
   constexpr size_t max_cached_transforms = 1'000'000;
@@ -195,8 +198,17 @@ bool bind_native_fragment_slots(const Model &model, uint32_t version,
       tree.fragment_mapping_diagnostic = std::move(diagnostic);
       return false;
     }
-    if (native_fragment_is_sensible(*bounds))
-      tree.fragment_instances.push_back(static_cast<Id>(i));
+    // Older readers append every valid shape. Manage 2026 sets the
+    // partition's skip-spatial flag on *any* rejected box. Never shift
+    // saved slot numbers to account for a discarded instance.
+    if (!native_fragment_is_sensible(*bounds)) {
+      tree.fragment_instances.clear();
+      tree.fragment_mapping_diagnostic =
+          "spatial hierarchy skipped after invalid fragment bounds at instance " +
+          std::to_string(i);
+      return false;
+    }
+    tree.fragment_instances.push_back(static_cast<Id>(i));
   }
   for (const auto &node : tree.nodes)
     if (auto slot = node.partition_fragment_slot();
@@ -757,9 +769,8 @@ Scene Document::read_scene() const {
           continue;
         require(tree->model == none, "ambiguous spatial model namespace");
         tree->model = static_cast<Id>(m);
-        // Native ReadFragments compacts objects using the native bounds test.
-        // Reproduce that sequence before translating hierarchy slots into
-        // Model.instances indexes; never treat the slot as an instance ID.
+        // Only expose the slot mapping when the full input sequence
+        // survives the native bounds checks and every slot is in range.
         tree->associations_verified = true;
         bind_native_fragment_slots(model, version(), *tree);
       }

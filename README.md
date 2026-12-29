@@ -843,13 +843,13 @@ NWF 引用支持替换源模型的基准变换，包含旋转、平移、缩放�
 
 `NwfReference` 和 `NwfData` 的 `up`、`north`、`front` 分别返回保存的上向、北向和前向向量，不自动归一化或推算缺失方向。来源记录在格式版本109之前没有前向字段，`front` 返回零向量。
 
-对于直接、同单位引用，`project_world_matrix()` 会将 NWF 变换快照应用到目标几何路径的直接实例。组和模型分区的快照只保留绑定，不会再作用于子节点。`nwf_transform_matrix()` 提供原始载荷到列主序矩阵的转换，`Project.transform_overrides` 保留每个实例的米制覆盖矩阵。
+`project_world_matrix()` 先按引用链完成放置，再将所属 NWF 的对象变换应用到目标几何路径的直接实例，输出单位为米。支持可解析的嵌套引用及不同线性单位。组和模型分区的快照只保留绑定，不会再作用于子节点。`nwf_transform_matrix()` 提供原始载荷到列主序矩阵的转换，`Project.transform_overrides` 保留每个实例的米制覆盖矩阵。
 
 `Project.transform_bindings` 按每个 NWF 引用出现保留原始变换与目标路径的关联，包括重复、空值和未解析记录。`owner` 是 NWF 项目节点，`record` 索引该来源的 `NwfData::transform_overrides`。状态为 `resolved` 时，`node` 和 `path` 标识目标模型节点和模型路径。若 `project_root` 为真，目标为所属项目根，`path` 为 `nwd::none`。绑定成功后仍需检查 `placement_supported`。项目根没有直接几何实例。若无法确定坐标系，读取器会报告诊断。
 
-同一快照内指向同一几何路径的变换按文件顺序依次作用。在同一图纸上下文中，后一个快照替换前一个快照，空快照会清除该上下文先前的覆盖。原始记录仍可按 `NwfTransformOverride::chunk` 追溯到 `Document::chunks()` 的目录索引。
+同一快照内指向同一几何路径的变换按文件顺序依次作用。在同一图纸上下文中，后一个快照替换前一个快照，即使快照为空，也会重置该项目子树内先前的对象变换。外层没有快照块时保留内层变换。重复引用同一文件时，每次引用的状态相互独立。原始记录仍可按 `NwfTransformOverride::chunk` 追溯到 `Document::chunks()` 的目录索引。
 
-版本 72 的 NWF 引用版本 103 的模型时，若引用放置为单位矩阵且目标片段共用同一仿射变换和几何原点，读取器可按结构树路径校正旧版内部变换。此时 `Project.transform_overrides` 返回校正后的矩阵。要获取文件原值，请读取 `NwfData::transform_overrides`。
+内部版本低于 240 的 NWF 在读取独立片段表时，按目标路径的首个片段判断是否需要内部变换校正。读取器将校正转换到所属 NWF 的坐标系，再应用到该路径的所有片段。早期内联片段、不可逆的校正坐标系及投影型内部变换仍有限制。此时 `Project.transform_overrides` 返回校正后的矩阵。要获取文件原值，请读取 `NwfData::transform_overrides`。
 
 `Instance.auxiliary_transform` 引用 `Model.auxiliary_transforms` 中的辅助仿射、平移或平移＋旋转记录。这些数据保持源值，与当前实例矩阵分开返回。
 
@@ -928,7 +928,7 @@ for (const auto& field : simulation.ordered_fields) {
 
 `FileDatabase.tables` 保留数据库普通表的原始列与行；`DatabaseCell` 区分NULL、64位整数、浮点数、字符串和二进制字节。空BLOB与NULL、自动索引的NULL SQL与空字符串分别保留。`schema` 保留视图/索引/触发器定义，但读取器不会执行这些定义。`unread_virtual_tables` 返回保留了DDL但未读取其逻辑行的虚拟表名；对应 `ProductBlock` 状态为 `partial`，普通表和可见的shadow tables仍保留。应用表中BLOB内部格式和业务关联需另行解释。
 
-`SpatialHierarchy.nodes` 使用 `parent/first_child/next_sibling` 表达邻接关系。类型1/4的 `fragment` 和 `partition_fragment_slot()` 保留根 Partition 片段表槽号。`associations_verified` 只表示空间树块已按块名前缀绑定到来源模型；它不表示片段槽号可直接用于 `Model.instances`。只有将来 `fragment_slots_verified` 为 true 时，调用方才可把槽位映射到实例。当前解析器尚未证明这种跨表映射，因此保留原始槽号，不按数值范围猜测实例身份。单独 `read_products()` 保留未绑定状态。实例仍引用共享几何。
+`SpatialHierarchy.nodes` 使用 `parent/first_child/next_sibling` 表达邻接关系。类型1/4的 `fragment` 和 `partition_fragment_slot()` 保留根 Partition 片段表槽号。`associations_verified` 只表示空间树块已按块名前缀绑定到来源模型；它不表示片段槽号可直接用于 `Model.instances`。读取场景并开启 `Options::products` 后，可用 `instance_for_fragment_slot(slot)` 查询实例索引。只有 `fragment_slots_verified` 为真且槽号有效时才返回值。独立片段表的映射要求内部版本在 29 至 448 之间，所有片段通过边界检查，且保存的槽号均在表内。若校验失败，原始槽号仍保留，可检查 `fragment_mapping_diagnostic`。单独 `read_products()` 保留未绑定状态。实例仍引用共享几何。
 
 `HyperlinkOverrides.paths/nodes` 和 `NodeOverrides.paths/nodes` 分别保存路径级、节点级覆盖；节点记录的 `paths` 保留显式选择器或隐式候选列表。`TextureSpaceOverrides` 复用纹理空间记录。三种类型通过 `read_scene()` 读取时，共用与 Presenter 相同的模型命名空间和路径校验：只有 `associations_verified` 为true时，才能用 `model` 访问所属模型、将选择器视为该模型的路径索引。节点范围通过 `path_reference()` 取得共享节点身份；单独 `read_products()` 不绑定模型。
 
@@ -1041,7 +1041,7 @@ NWD/NWC 支持 `lichunk-007/008` 容器及内部格式版本 `103/112/431/448`�
 - 碰撞容器支持内部版本 `103/112` 与 `301–450` 的已实现布局；可通过 `SavedItem.type == 58` 和 `selection.path_links` 访问碰撞选择路径。
 - NWD/NWC 保存项的显式 PathLink 支持分区绑定。`load_project()` 会将 NWF PathMap 的外部文件根按引用 GUID 绑定到对应 NWC 出现及其模型根，再在该模型中解析子路径；根 GUID 缺失时才按文件名匹配，重复引用保留各自出现身份。PathMap 子节点带 GUID 字段时，会在所属模型的 `GuidStore` 中做精确 16 字节匹配；带 fragment checksum 数组时，会按序比对该节点直接实例的几何引用 checksum。内部版本 72 的 NWF 引用版本 103 的模型时，对带类型、类名、实体 ID、同级序号及 bit16 包围盒的多片段几何，还支持按几何引用表索引顺序核对校验值，并对共用同一变换的片段在局部合并包围盒后统一变换。全局 bit16 的单组六值 bounds（bit32 未启用）与 checksum 同存时，也会和项目坐标下的直接实例包围盒严格校验；无 checksum 时，bounds 只用于缩小歧义候选，不拒绝已有的唯一结构匹配。`NwfPath.bounds_bit16` 与 `bounds_bit32` 分别保留两个全局掩码对应的六值区块，原有 `bounds` 仍保留串接的原始顺序。无效或不匹配的 GUID/checksum/强校验 bounds 不退回名称匹配。无法唯一匹配的路径仍标为 unresolved。NWF 保存项也支持选择集名称定位；属性树等其他定位根、动态搜索和跨保存项关系尚未全部求值，未知子类型保留诊断。
 - 外部 `.rcs` 路径成功解析时，项目加载器通过 Schema 的唯一 `int32 index` 关联 RCS voxel；RCP 的 ZIP/XML、外部 RCS 加载及 Scan、ShotInfo、GroupInfo、保存视点 ID 关联已提供；其他 XML 字段语义、格式版本和坐标变换上下文仍有限制。
-- NWF 的混合单位变换、源单位重定义、多分区聚合放置，以及跨文件部分 Appearance 的最终字段合成语义仍未完整支持；原始覆盖层和字段标志已保留。
+- NWF 的多分区聚合放置、嵌套方向变化、早期内联模型的内部变换校正，以及跨文件部分 Appearance 的最终字段合成语义仍未完整支持。原始覆盖层和字段标志已保留。
 - 嵌套引用中的对象覆盖、源模型已有覆盖的重置仍有限制，项目会报告不完整并拒绝提供对应世界矩阵。
 - 纹理映射向量和方向枚举尚未全部赋予通用语义。
 - 某些复杂联合树需要额外的 GUID 或校验值才能消歧；未知 schema、对象类型或资产变体可能无法解析。
