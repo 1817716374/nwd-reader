@@ -3037,6 +3037,67 @@ struct Assignee {
   std::string name;
   std::optional<std::string> id;
 };
+struct NwfPath {
+  Id parent = none;
+  uint32_t flags = 0, type = 0;
+  int32_t sibling = -1;
+  std::string class_name, name, source;
+  std::array<uint8_t, 16> guid{};
+  uint64_t entity = 0;
+  std::vector<uint32_t> fragment_checksums;
+  std::vector<double> bounds;
+  // Six-value terminal bounds are retained by their global PathMap mask bit.
+  // `bounds` above remains the original concatenated wire-order projection.
+  std::optional<std::array<double, 6>> bounds_bit16, bounds_bit32;
+};
+struct SelectionLocatorPath {
+  std::string root;
+  std::vector<std::string> parts;
+};
+struct SelectionLocator {
+  bool select_all = false;
+  std::vector<SelectionLocatorPath> paths; // source order; union of targets
+};
+// Early clash paths are private to the clash block. They are never Model
+// PathLinks. Versions 3..35 use map_id, earlier records carry inline paths.
+struct LegacyClashPath {
+  Id map_id = none;
+  int32_t inline_size = -1; // -1 null, 0 empty, 1 partition only
+  uint32_t flags = 0;
+  std::vector<NwfPath> nodes; // includes partition at index 0 if present
+  std::optional<std::array<double, 6>> fragment_bounds;
+};
+struct LegacyClashSelection {
+  bool flag = false;
+  std::vector<LegacyClashPath> paths;
+  // One descriptor per declared node. Keep the original empty/missing
+  // descriptor even if the application would discard it during loading.
+  std::vector<LegacyClashPath> node_paths;
+};
+struct LegacyClashOptions {
+  std::array<uint32_t, 2> leading{};
+  uint32_t ignore_flags = 0;
+  std::array<uint32_t, 3> trailing{};
+  std::array<LegacyClashSelection, 2> selections; // before 36
+  std::array<SelectionLocator, 2> locators; // 8..59, after the results
+  std::array<std::string, 2> locator_roots; // retained even for zero paths
+  // The first three built-ins are encoded by bits 1..3. External plugins
+  // use the ignore_plugins table only on the pre-36 branch.
+  constexpr bool ignore_same_layer() const { return (ignore_flags & 2) != 0; }
+  constexpr bool ignore_same_file() const { return (ignore_flags & 4) != 0; }
+  constexpr bool ignore_same_group() const { return (ignore_flags & 8) != 0; }
+  constexpr bool ignore_plugin(size_t slot) const {
+    return slot < 28 && (ignore_flags & (uint32_t{16} << slot)) != 0;
+  }
+};
+struct LegacyClashMap {
+  uint32_t kind = 0, flags = 0;
+  std::vector<NwfPath> paths;
+};
+struct LegacyClashResult {
+  std::array<LegacyClashPath, 2> sides;
+  std::optional<std::string> comment; // before 3, no saved author or date
+};
 struct ClashTest {
   uint32_t type = 0, status = 0, simulation_type = 0;
   std::string custom_test;
@@ -3052,6 +3113,12 @@ struct ClashTest {
   std::optional<bool> merge_composites;
   std::optional<int32_t> priority;
   std::optional<Assignee> assignee;
+  std::shared_ptr<const LegacyClashOptions> legacy_options; // before 68
+  // Primitive flags are raw from version 76. Earlier tests default to 1.
+  constexpr uint32_t effective_primitives(size_t side) const {
+    auto bits = primitive_flags.at(side) & 7u;
+    return bits ? bits : 1u;
+  }
 };
 struct ClashSimulationEvent {
   uint32_t type = 0;
@@ -3074,6 +3141,11 @@ struct ClashResult {
   std::optional<int64_t> approved_time, resolved_time;
   std::optional<Assignee> approved_by, assigned_to, resolved_by;
   ClashSimulationEvent simulation;
+  std::shared_ptr<const LegacyClashResult> legacy_paths; // before 36
+  // Preserve the serialized enum in status. Version 113 inserted value 2.
+  constexpr uint32_t normalized_status(uint32_t version) const noexcept {
+    return version < 113 && (status == 2 || status == 3) ? status + 1 : status;
+  }
 };
 struct ClashResultGroup {
   std::string test_name; // serialized from version 450
@@ -3208,6 +3280,10 @@ struct SavedItems {
   // Named locators, searches, GUIDs and item-path strings are not evaluated.
   Id model = none;
   bool associations_verified = false, implicit_node_map = false;
+  std::shared_ptr<const LegacyClashMap> legacy_clash_map; // versions 3..35
+  // Parallel to legacy_clash_map->paths after scene binding. The wire
+  // IDs never change. Missing, null and ambiguous targets stay none.
+  std::vector<Id> legacy_clash_targets;
 };
 // ElementItemPath separates names with LF, not slash. Empty components are
 // significant; an entirely empty path denotes the element's implicit root.
@@ -3872,19 +3948,6 @@ ExternalReferenceScope external_reference_scope(std::span<const Chunk>);
 // name. Performs no filesystem lookup or general path normalization.
 std::u16string expand_embedded_reference_path(std::u16string_view path,
                                               std::u16string_view filename);
-struct NwfPath {
-  Id parent = none;
-  uint32_t flags = 0, type = 0;
-  int32_t sibling = -1;
-  std::string class_name, name, source;
-  std::array<uint8_t, 16> guid{};
-  uint64_t entity = 0;
-  std::vector<uint32_t> fragment_checksums;
-  std::vector<double> bounds;
-  // Six-value terminal bounds are retained by their global PathMap mask bit.
-  // `bounds` above remains the original concatenated wire-order projection.
-  std::optional<std::array<double, 6>> bounds_bit16, bounds_bit32;
-};
 struct OverridePathMap {
   uint32_t kind = 0, flags = 0;
   std::vector<NwfPath> paths; // slot zero is the partition root or null
@@ -4085,14 +4148,6 @@ struct SavedPathBinding {
   // A resolved NWF implicit root addresses the owner's project subtree,
   // rather than an arbitrary referenced model's path0.
   bool project_root = false;
-};
-struct SelectionLocatorPath {
-  std::string root;
-  std::vector<std::string> parts;
-};
-struct SelectionLocator {
-  bool select_all = false;
-  std::vector<SelectionLocatorPath> paths; // source order; union of targets
 };
 SelectionLocator parse_selection_locator(std::string_view,
                                          uint64_t max_parts = 1000000);

@@ -345,6 +345,52 @@ bool detail::match_path_fields(const NwfPath &p, const Model &m, Id id,
   }
   return true;
 }
+void detail::read_path_identity(Cursor &r, NwfPath &p, uint32_t flags,
+                                uint64_t &remaining) {
+  // Only maps with optional identity fields have a per-entry mask.
+  // Fixed layouts inherit the header even when the mask is zero.
+  const bool entry_mask = (flags & 0x38eu) != 0;
+  p.flags = entry_mask ? r.u32() : flags;
+  require((p.flags & ~flags) == 0,
+          "path fields outside map mask");
+  if (p.flags & 64)
+    p.sibling = r.read<int32_t>();
+  if (p.flags & 1)
+    p.type = r.u32();
+  if (p.flags & 2)
+    p.class_name = r.string();
+  if (p.flags & 4)
+    p.name = r.string();
+  if (p.flags & 512)
+    p.guid = guid(r);
+  if (p.flags & 8)
+    p.entity = r.u64();
+  if (p.flags & 128)
+    p.source = r.string();
+  if (p.flags & 256) {
+    auto n = r.u32();
+    require(n <= 1000000 && n <= remaining &&
+                n <= (r.data.size() - r.pos) / 4,
+            "path fragment checksum count");
+    remaining -= n;
+    for (uint32_t j = 0; j < n; ++j)
+      p.fragment_checksums.push_back(r.u32());
+  }
+}
+void detail::read_path_bounds(Cursor &r, NwfPath &p, uint32_t flags) {
+  for (unsigned bit : {16u, 32u})
+    if (flags & bit) {
+      std::array<double, 6> bounds{};
+      for (auto &value : bounds) {
+        value = r.read<double>();
+        p.bounds.push_back(value);
+      }
+      if (bit == 16)
+        p.bounds_bit16 = bounds;
+      else
+        p.bounds_bit32 = bounds;
+    }
+}
 void detail::read_implicit_path_map(Cursor &r, uint32_t &kind, uint32_t &flags,
                                     std::vector<NwfPath> &paths, uint64_t limit) {
   kind = r.u32();
@@ -359,9 +405,6 @@ void detail::read_implicit_path_map(Cursor &r, uint32_t &kind, uint32_t &flags,
     return;
   flags = r.u32();
   require((flags & ~0x3ffu) == 0, "unknown path map fields");
-  // Only maps with optional identity fields have a per-entry mask.
-  // Fixed layouts inherit the header even when the mask is zero.
-  const bool entry_mask = (flags & 0x38eu) != 0;
   std::vector<Id> stack{0};
   for (;;) {
     auto signed_depth = r.read<int32_t>();
@@ -376,46 +419,9 @@ void detail::read_implicit_path_map(Cursor &r, uint32_t &kind, uint32_t &flags,
     --remaining;
     NwfPath p;
     p.parent = stack.back();
-    p.flags = entry_mask ? r.u32() : flags;
-    require((p.flags & ~flags) == 0,
-            "path fields outside map mask");
-    if (p.flags & 64)
-      p.sibling = r.read<int32_t>();
-    if (p.flags & 1)
-      p.type = r.u32();
-    if (p.flags & 2)
-      p.class_name = r.string();
-    if (p.flags & 4)
-      p.name = r.string();
-    if (p.flags & 512)
-      p.guid = guid(r);
-    if (p.flags & 8)
-      p.entity = r.u64();
-    if (p.flags & 128)
-      p.source = r.string();
-    if (p.flags & 256) {
-      auto n = r.u32();
-      require(n <= 1000000 && n <= remaining &&
-                  n <= (r.data.size() - r.pos) / 4,
-              "path fragment checksum count");
-      remaining -= n;
-      for (uint32_t j = 0; j < n; ++j)
-        p.fragment_checksums.push_back(r.u32());
-    }
-    if (signed_depth < 0) {
-      for (unsigned bit : {16u, 32u})
-        if (flags & bit) {
-          std::array<double, 6> bounds{};
-          for (auto &value : bounds) {
-            value = r.read<double>();
-            p.bounds.push_back(value);
-          }
-          if (bit == 16)
-            p.bounds_bit16 = bounds;
-          else
-            p.bounds_bit32 = bounds;
-        }
-    }
+    read_path_identity(r, p, flags, remaining);
+    if (signed_depth < 0)
+      read_path_bounds(r, p, flags);
     auto id = static_cast<Id>(paths.size());
     paths.push_back(std::move(p));
     if (signed_depth > 0)

@@ -162,8 +162,11 @@ inline void validate_publish_attribute_flags(uint32_t flags, uint32_t version) {
           "invalid publish attribute property-vector flag");
 }
 inline void read_find_selection(Cursor &r, SavedSelection &out,
-                                uint64_t limit) {
-  out.locator = r.string();
+                                uint64_t limit, bool has_locator = true) {
+  if (has_locator)
+    out.locator = r.string();
+  else
+    out.locator.clear();
   if (out.locator.empty()) {
     auto n = r.u32();
     require(n <= limit && n <= (r.data.size() - r.pos) / 4,
@@ -275,6 +278,8 @@ void read_presenter(PresenterData &, Cursor &, uint32_t, bool, const Options &);
 void read_presenter_lights(PresenterLights &, Cursor &, uint32_t,
                            const Options &);
 void read_render_style(RenderStyleData &, Cursor &, uint32_t, const Options &);
+void read_path_identity(Cursor &, NwfPath &, uint32_t flags, uint64_t &budget);
+void read_path_bounds(Cursor &, NwfPath &, uint32_t flags);
 void read_implicit_path_map(Cursor &, uint32_t &kind, uint32_t &flags,
                             std::vector<NwfPath> &, uint64_t limit);
 std::span<const Id> path_children(const Model &, const ModelIndex &, Id parent,
@@ -283,6 +288,7 @@ bool match_path_fields(const NwfPath &, const Model &, Id path,
                        const ModelIndex &, bool legacy_fragments);
 std::vector<Id> first_source_paths(const Model &);
 bool bind_override_map(NodeOverrides &, const Model &);
+bool bind_clash_map(SavedItems &, const Model &);
 void bind_product_paths(ProductBlock &, std::string_view,
                         const std::vector<Model> &);
 Inflated inflate_one(std::span<const uint8_t> input, uint64_t limit,

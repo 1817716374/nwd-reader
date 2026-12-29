@@ -51,22 +51,19 @@ std::vector<Id> first_source_paths(const Model &model) {
   return std::move(sequences.canonical);
 }
 
-bool bind_override_map(NodeOverrides &overrides, const Model &model) {
-  const auto &map = *overrides.embedded_map;
-  if (map.links.size() != overrides.paths.size() || map.paths.empty() ||
-      model.paths.empty())
-    return false;
-  std::vector<Id> targets(map.paths.size(), none);
-  if (map.kind != 0)
+static std::vector<Id> embedded_targets(const Model &model, uint32_t kind,
+                                         std::span<const NwfPath> paths) {
+  std::vector<Id> targets(paths.size(), none);
+  if (kind != 0)
     targets[0] = 0;
   if (targets.size() > 1) {
     ModelIndex index(model);
     // PathMap selects a child slot. ReadPathContents then builds the full
     // node sequence and FindLink picks its first source-order occurrence.
     const auto first_paths = first_source_paths(model);
-    uint64_t work = uint64_t(model.paths.size()) + map.paths.size();
-    for (size_t i = 1; i < map.paths.size(); ++i) {
-      const auto &p = map.paths[i];
+    uint64_t work = uint64_t(model.paths.size()) + paths.size();
+    for (size_t i = 1; i < paths.size(); ++i) {
+      const auto &p = paths[i];
       if (p.parent >= i || targets[p.parent] == none || (p.flags & 512))
         continue; // GUIDs require a model-specific index
       const auto children = path_children(model, index, targets[p.parent], p);
@@ -87,6 +84,43 @@ bool bind_override_map(NodeOverrides &overrides, const Model &model) {
       targets[i] = selected;
     }
   }
+  return targets;
+}
+
+bool bind_clash_map(SavedItems &saved, const Model &model) {
+  const auto &map = *saved.legacy_clash_map;
+  if (map.paths.empty() || model.paths.empty())
+    return false;
+  auto &targets = saved.legacy_clash_targets;
+  targets = embedded_targets(model, map.kind, map.paths);
+  auto resolved = [&](const LegacyClashPath &path) {
+    const Id link = path.map_id;
+    return link > uint32_t(INT32_MAX) || (link == 0 && map.kind == 0) ||
+           (link < targets.size() && targets[link] != none);
+  };
+  for (const auto &item : saved.items) {
+    if (auto test = std::get_if<ClashTest>(&item.clash)) {
+      if (!test->legacy_options)
+        return false;
+      for (const auto &s : test->legacy_options->selections)
+        if (!std::all_of(s.paths.begin(), s.paths.end(), resolved) ||
+            !std::all_of(s.node_paths.begin(), s.node_paths.end(), resolved))
+          return false;
+    } else if (auto result = std::get_if<ClashResult>(&item.clash)) {
+      if (!result->legacy_paths || !resolved(result->legacy_paths->sides[0]) ||
+          !resolved(result->legacy_paths->sides[1]))
+        return false;
+    }
+  }
+  return true;
+}
+
+bool bind_override_map(NodeOverrides &overrides, const Model &model) {
+  const auto &map = *overrides.embedded_map;
+  if (map.links.size() != overrides.paths.size() || map.paths.empty() ||
+      model.paths.empty())
+    return false;
+  const auto targets = embedded_targets(model, map.kind, map.paths);
   bool complete = true;
   for (size_t i = 0; i < map.links.size(); ++i) {
     auto &record = overrides.paths[i];

@@ -369,33 +369,188 @@ void issue_view(Cursor &r, SavedItem &s, uint32_t version,
   for (uint32_t n = 0; n < s.redline_count; ++n)
     s.redlines.push_back(redline(r, version, options));
 }
+void read_ignore_plugins(Cursor &r, SavedItems &v, const Options &options) {
+  for (auto n = count(r, options.max_objects); n; --n) {
+    auto name = r.string();
+    auto value = r.read<int32_t>();
+    v.ignore_plugins.emplace_back(std::move(name), value);
+  }
+}
+// NW3 stores two counted sections per selection. Preserve empty
+// descriptors and keep the private namespace separate from PathLinks.
+LegacyClashPath early_path(Cursor &r, const LegacyClashMap *map,
+                           uint64_t &budget, bool result_side) {
+  require(budget != 0, "legacy clash path limit");
+  --budget;
+  LegacyClashPath out;
+  if (map) {
+    const auto id = r.read<int32_t>();
+    require(id < 0 || size_t(id) < map->paths.size(),
+            "legacy clash path outside map");
+    require(!result_side || id >= -1, "legacy clash result path ID");
+    out.map_id = static_cast<Id>(id);
+    return out;
+  }
+  if (result_side)
+    for (auto &x : out.fragment_bounds.emplace())
+      x = r.read<double>();
+  out.inline_size = r.read<int32_t>();
+  require(out.inline_size >= -1, "legacy clash inline path size");
+  if (out.inline_size <= 0)
+    return out;
+  const auto size = static_cast<uint32_t>(out.inline_size);
+  require(size <= 512 && size <= budget, "legacy clash inline path limit");
+  budget -= size;
+  out.nodes.emplace_back();
+  if (size > 1) {
+    out.flags = r.u32();
+    require(!(out.flags & ~0x3ffu), "unknown inline clash path fields");
+    // Inline descriptors put terminal bounds before the node identities.
+    read_path_bounds(r, out.nodes.front(), out.flags);
+    for (Id i = 1; i < size; ++i) {
+      auto &node = out.nodes.emplace_back();
+      node.parent = i - 1;
+      read_path_identity(r, node, out.flags, budget);
+    }
+  }
+  return out;
+}
+void early_selection(Cursor &r, LegacyClashSelection &out,
+                     const LegacyClashMap *map, uint64_t &budget) {
+  out.flag = boolean(r);
+  for (auto n = count(r, budget); n; --n)
+    out.paths.push_back(early_path(r, map, budget, false));
+  for (auto n = count(r, budget); n; --n)
+    out.node_paths.push_back(early_path(r, map, budget, false));
+}
+
+// A StreamBlockStore consists of 4064-byte pages followed by a sized tail.
+// The nested stream has its own alignment origin and no extension table.
+SelectionLocator early_locator(Cursor &outer, std::string &root,
+                               uint64_t &budget, uint64_t &root_bytes) {
+  auto r = outer;
+  constexpr size_t page = 0xfe0;
+  auto pages = r.u32();
+  require(pages <= (r.data.size() - r.pos) / page,
+          "legacy locator page count");
+  auto body = r.raw(size_t(pages) * page);
+  auto length = r.u32();
+  require(length < page, "legacy locator tail size");
+  auto tail = r.raw(length);
+  SelectionLocator out;
+  if (body.empty() && tail.empty()) {
+    outer.pos = r.pos;
+    return out;
+  }
+  std::vector<uint8_t> storage;
+  if (body.empty())
+    body = tail;
+  else if (!tail.empty()) {
+    storage.reserve(body.size() + tail.size());
+    storage.insert(storage.end(), body.begin(), body.end());
+    storage.insert(storage.end(), tail.begin(), tail.end());
+    body = storage;
+  }
+  const std::string_view bytes(reinterpret_cast<const char *>(body.data()),
+                               body.size());
+  auto end = bytes.find('\n');
+  require(end != bytes.npos, "missing legacy locator stream header");
+  auto header = bytes.substr(0, end);
+  if (header.ends_with('\r'))
+    header.remove_suffix(1);
+  constexpr std::string_view prefix = "#LcUStream-V1.1 binary ";
+  if (!header.starts_with(prefix))
+    throw Unsupported("legacy clash locator stream encoding");
+  header.remove_prefix(prefix.size());
+  if (header.starts_with("double ") || header.starts_with("single "))
+    header.remove_prefix(7);
+  if (header != "release utf8 linull" && header != "release C linull")
+    throw Unsupported("legacy clash locator stream configuration");
+  Cursor input(body, "legacy clash locator");
+  input.pos = end + 1;
+  // ReadSync at the end of the binary stream header.
+  input.align(8);
+  if (input.u32() != 0)
+    throw Unsupported("legacy clash locator version");
+  root = input.string();
+  require(!root.empty(), "empty legacy locator root");
+  if (input.u32() != 0)
+    throw Unsupported("legacy clash locator path version");
+  // The wire root is stored once. Bound amplification when materializing
+  // paths for the shared selection-set resolver.
+  auto n = count(input, budget);
+  require(!n || root.size() <= root_bytes / n,
+          "legacy locator repeated root limit");
+  root_bytes -= uint64_t(root.size()) * n;
+  budget -= n;
+  for (; n; --n) {
+    if (input.u32() != 0)
+      throw Unsupported("legacy clash locator component version");
+    auto &path = out.paths.emplace_back();
+    path.root = root;
+    auto parts = count(input, budget);
+    budget -= parts;
+    for (; parts; --parts)
+      path.parts.push_back(input.string());
+  }
+  input.exact();
+  outer.pos = r.pos;
+  return out;
+}
 uint32_t clash(Cursor &r, SavedItem &s, uint32_t version, ObjectReader &objects,
-               const Options &options, bool legacy = false) {
+               const Options &options, SavedItems *legacy = nullptr,
+               LegacyClashOptions *early = nullptr, uint64_t *budget = nullptr) {
+  const bool nw3 = legacy && version < 36;
   if (s.type == 50) {
     auto &v = s.clash.emplace<ClashTest>();
-    v.type = r.u32();
+    if (!early)
+      v.type = r.u32();
     if (v.type == 4)
       v.custom_test = r.string();
     else {
       for (size_t i = 0; i < 2; ++i) {
-        find_selection(r, v.selections[i], options);
+        if (nw3)
+          early_selection(r, early->selections[i],
+                          legacy->legacy_clash_map.get(), *budget);
+        else
+          read_find_selection(r, v.selections[i], options.max_objects,
+                              !legacy || version >= 60);
         v.self_intersect[i] = boolean(r);
       }
-      for (auto &x : v.primitive_flags)
-        x = r.u32();
+      if (early)
+        for (auto &x : early->leading)
+          x = r.u32();
+      if (!legacy || version >= 76)
+        for (auto &x : v.primitive_flags)
+          x = r.u32();
+      else
+        v.primitive_flags.fill(1);
       v.tolerance = r.read<double>();
-      v.simulation_step = r.read<double>();
-      v.simulation_type = r.u32();
-      if (v.simulation_type > 2)
-        throw Unsupported("clash simulation type");
-      if (v.simulation_type == 2)
-        v.animation_path = string_pair(r);
-      for (auto n = count(r, options.max_objects); n; --n)
-        v.rules.push_back(rule(r, objects, options));
-      if (v.type == 1) {
+      if (early) {
+        early->ignore_flags = r.u32();
+      } else {
+        if (!legacy || version >= 94)
+          v.simulation_step = r.read<double>();
+        if (!legacy || version >= 93)
+          v.simulation_type = r.u32();
+        else if (version >= 87)
+          v.simulation_type = boolean(r);
+        if (v.simulation_type > 2)
+          throw Unsupported("clash simulation type");
+        if (v.simulation_type == 2)
+          v.animation_path = string_pair(r);
+        for (auto n = count(r, options.max_objects); n; --n)
+          v.rules.push_back(rule(r, objects, options));
+      }
+      if (early || v.type == 1) {
         v.relative_touch = boolean(r);
         v.relative_tolerance = r.read<double>();
         v.absolute_tolerance = r.read<double>();
+      }
+      if (early) {
+        for (auto &x : early->trailing)
+          x = r.u32();
+        v.type = early->trailing[2] == 1 ? 2u : uint32_t(early->trailing[0] != 0);
       }
     }
     v.status = r.u32();
@@ -421,12 +576,21 @@ uint32_t clash(Cursor &r, SavedItem &s, uint32_t version, ObjectReader &objects,
     return count(r, options.max_objects);
   }
   auto &v = s.clash.emplace<ClashResult>();
-  v.test_name = r.string();
+  if (!legacy || version >= 68)
+    v.test_name = r.string();
   if (version >= 450)
     v.priority = r.read<int32_t>();
   v.distance = r.read<double>();
-  for (auto &x : v.path_links)
-    x = r.u32();
+  std::shared_ptr<LegacyClashResult> paths;
+  if (nw3) {
+    paths = std::make_shared<LegacyClashResult>();
+    for (auto &side : paths->sides)
+      side = early_path(r, legacy->legacy_clash_map.get(), *budget, true);
+    v.legacy_paths = paths;
+  } else {
+    for (auto &x : v.path_links)
+      x = r.u32();
+  }
   if (version >= 423)
     for (auto &x : v.fallback_path_links.emplace())
       x = r.u32();
@@ -436,28 +600,43 @@ uint32_t clash(Cursor &r, SavedItem &s, uint32_t version, ObjectReader &objects,
   for (auto &p : v.bounds)
     for (auto &x : p)
       x = r.read<double>();
-  v.created_time = r.read<int64_t>();
+  auto timestamp = [&]() -> int64_t {
+    return nw3 && version < 5 ? r.read<int32_t>() : r.read<int64_t>();
+  };
+  v.created_time = timestamp();
   v.status = r.u32();
-  auto approval_status = legacy && version < 113 ? 2u : 3u;
-  if (version >= 450 || v.status == approval_status) {
-    v.approved_time = r.read<int64_t>();
+  if (legacy)
+    require(v.status <= (version < 113 ? 3u : 4u), "legacy clash result status");
+  if (version >= 450 || (legacy ? v.normalized_status(version) : v.status) == 3) {
+    v.approved_time = timestamp();
     v.approved_by = assignee(r, version);
     if (version >= 450) {
       v.resolved_time = r.read<int64_t>();
       v.resolved_by = assignee(r, version);
     }
   }
+  if (nw3 && version < 3) {
+    bool null = false;
+    auto text = r.string(&null);
+    if (!null)
+      paths->comment = std::move(text);
+    return 0;
+  }
   issue_view(r, s, version, options);
   if (legacy)
-    comments(r, s.comments, options);
+    legacy_comments(r, s.comments, options, version);
   auto &e = v.simulation;
-  e.type = r.u32();
+  if (!legacy || version >= 93)
+    e.type = r.u32();
+  else if (version >= 87)
+    e.type = boolean(r);
   if (e.type) {
     if (e.type > 2)
       throw Unsupported("clash result simulation event");
     for (auto &x : e.times)
       x = r.read<int64_t>();
-    e.time = r.read<double>();
+    if (!legacy || version >= 97)
+      e.time = r.read<double>();
     e.name = r.string();
     if (e.type == 1)
       for (auto &x : e.task_names)
@@ -476,7 +655,8 @@ uint32_t clash(Cursor &r, SavedItem &s, uint32_t version, ObjectReader &objects,
 }
 void legacy_clash_items(Cursor &r, SavedItems &out, Id parent, uint32_t n,
                         uint32_t version, ObjectReader &objects,
-                        const Options &options, unsigned depth = 0) {
+                        const Options &options, uint64_t &budget,
+                        uint64_t &root_bytes, unsigned depth = 0) {
   require(depth < 128, "legacy clash nesting limit");
   for (uint32_t i = 0; i < n; ++i) {
     require(out.items.size() < options.max_objects && out.items.size() < none,
@@ -495,10 +675,20 @@ void legacy_clash_items(Cursor &r, SavedItems &out, Id parent, uint32_t n,
       s.type = type == 0 ? 51 : 52;
     }
     s.name = r.string(&s.name_is_null);
-    auto children = clash(r, s, version, objects, options, true);
+    std::shared_ptr<LegacyClashOptions> early;
+    if (version < 68 && parent == none)
+      early = std::make_shared<LegacyClashOptions>();
+    auto children = clash(r, s, version, objects, options, &out, early.get(),
+                          &budget);
+    if (early)
+      std::get<ClashTest>(s.clash).legacy_options = early;
     if (children)
       legacy_clash_items(r, out, id, children, version, objects, options,
-                         depth + 1);
+                         budget, root_bytes, depth + 1);
+    if (early && version >= 8 && version < 60)
+      for (size_t side = 0; side < 2; ++side)
+        early->locators[side] =
+            early_locator(r, early->locator_roots[side], budget, root_bytes);
     out.items[id].complete = true;
     out.items[id].end_offset = r.pos;
   }
@@ -857,10 +1047,10 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     return;
   }
   if (version < 82 && version != 72 && kind != "LcOpShadOverridesElement" &&
+      kind != "LcOpClashElement" &&
       !(kind == "LcOpNwdSpatialHierarchy" && version >= 28))
     throw Unsupported("product version not validated below 82");
-  if (kind == "LcOpClashElement" &&
-      ((version < 301 && version != 103 && version != 112) || version > 450))
+  if (kind == "LcOpClashElement" && version > 450)
     throw Unsupported("clash container version not yet validated");
   if (kind == "LcOwPresenterElement") {
     read_presenter(b.value.emplace<PresenterData>(), r, version,
@@ -878,16 +1068,28 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     return;
   } else if (kind == "LcOpClashElement" && version < 301) {
     auto &v = b.value.emplace<SavedItems>();
-    ObjectReader objects(r.data, v.objects, version, options);
-    for (auto n = count(r, options.max_objects); n; --n) {
-      auto name = r.string();
-      auto value = r.read<int32_t>();
-      v.ignore_plugins.emplace_back(std::move(name), value);
-    }
-    read_source_references(r, v.source_references, objects, version, options);
     v.legacy_clash = true;
+    if (version >= 200 && version <= 222) {
+      if (!r.data.empty())
+        throw Unsupported("nonempty clash payload in skipped versions 200..222");
+      return;
+    }
+    ObjectReader objects(r.data, v.objects, version, options);
+    if (version >= 17)
+      read_ignore_plugins(r, v, options);
+    if (version >= 3)
+      read_source_references(r, v.source_references, objects, version, options);
+    if (version >= 3 && version < 36) {
+      auto map = std::make_shared<LegacyClashMap>();
+      read_implicit_path_map(r, map->kind, map->flags, map->paths,
+                             options.max_objects);
+      v.legacy_clash_map = std::move(map);
+    }
     v.root_count = count(r, options.max_objects);
-    legacy_clash_items(r, v, none, v.root_count, version, objects, options);
+    uint64_t budget = options.max_objects;
+    uint64_t root_bytes = std::min<uint64_t>(options.max_decoded_chunk, 1u << 26);
+    legacy_clash_items(r, v, none, v.root_count, version, objects, options,
+                       budget, root_bytes);
     return;
   }
   if (kind == "LcOpSelectionSetsElement" && version == 72) {
@@ -1325,11 +1527,7 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
           : kind == "LcOpOdyFileInfoChunk"      ? 70
                                                 : none);
     if (kind == "LcOpClashElement") {
-      for (auto n = count(r, options.max_objects); n; --n) {
-        auto name = r.string();
-        auto value = r.read<int32_t>();
-        v.ignore_plugins.emplace_back(std::move(name), value);
-      }
+      read_ignore_plugins(r, v, options);
       read_source_references(r, v.source_references, objects, version, options);
     }
   }
@@ -1363,7 +1561,8 @@ void detail::bind_product_paths(ProductBlock &block, std::string_view chunk,
           v.model = none;
           v.associations_verified = false;
           if constexpr (std::is_same_v<T, SavedItems>) {
-            bool have_paths = false;
+            v.legacy_clash_targets.clear();
+            bool have_paths = v.legacy_clash_map && !v.items.empty();
             auto valid = saved_path_links(v, [&](Id id) {
               have_paths |= id != none;
               return true;
@@ -1386,6 +1585,17 @@ void detail::bind_product_paths(ProductBlock &block, std::string_view chunk,
               return;
             }
             v.model = static_cast<Id>(i);
+          }
+          if constexpr (std::is_same_v<T, SavedItems>) {
+            if (v.legacy_clash_map) {
+              if (v.model != none && !v.implicit_node_map)
+                v.associations_verified = bind_clash_map(v, models[v.model]);
+              if (!v.associations_verified) {
+                block.status = ProductStatus::partial;
+                block.diagnostic = "unresolved embedded clash path";
+              }
+              return;
+            }
           }
           if constexpr (std::is_same_v<T, NodeOverrides>) {
             if (v.embedded_map) {

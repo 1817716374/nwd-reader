@@ -983,6 +983,14 @@ for (std::size_t i = 0; i < data.blocks.size(); ++i) {
 
 碰撞数据通过 `SavedItem.clash` 访问：`ClashTest` 返回选择、容差、规则与运行配置；`ClashResult` 返回距离、两侧位置、包围盒、状态、审批信息和模拟事件；`ClashResultGroup` 保留结果分组。组的子项使用 `SavedItem.parent` 关联。`SavedItems.source_references` 提供保存的模型来源，缓存属性与规则参数共用 `SavedItems.objects`。`legacy_clash` 标识旧容器，旧状态枚举保持源值；结果中的 `test_name` 是测试类型或自定义标签，与保存项的 `name` 分开使用。PathLink 和备用 PathLink 保留原始编号，调用方不能直接把它们当作模型路径索引。
 
+旧版碰撞块按文件版本读取。版本 68 前的测试选项保存在 `ClashTest::legacy_options`，包括未命名的原始枚举、忽略规则和两侧选择。版本 8–59 的独立定位信息可交给 `SelectionSetIndex::resolve()`。版本 76 起 `primitive_flags` 保留原始位，`effective_primitives(side)` 返回有效的低三位掩码。通过 `ClashResult::normalized_status(version)` 可将版本 113 前的结果状态映射到后续枚举，同时保留 `status` 原值。
+
+版本 3–35 的选择和结果使用块内路径表。用 `map_id` 查 `SavedItems::legacy_clash_map->paths`。启用 `Options::products` 后，`read_scene()` 会为可确认的模型生成平行的 `legacy_clash_targets`。先检查块状态、`associations_verified`、索引范围和 `none`。版本 3 前的内联描述保存在 `LegacyClashPath::nodes`，没有模型路径绑定。版本 200–222 的非空碰撞块和未知定位流配置会返回 `partial`。
+
+For clash tests before file version 68, `legacy_options` preserves the original option words, ignore flags and selection data. The separate locators in versions 8–59 work with `SelectionSetIndex::resolve()`. Use `effective_primitives(side)` for the effective mask and `normalized_status(version)` for the later result status numbering. The serialized fields remain available.
+
+In versions 3–35, use `map_id` with the block-local `legacy_clash_map`. With product loading enabled, `read_scene()` supplies the parallel `legacy_clash_targets` for identified models. Check block status, `associations_verified`, bounds and `none` before indexing. Earlier inline paths retain their descriptors without a model binding. Nonempty clash payloads in versions 200–222 and unknown locator stream configurations return `partial`.
+
 当前动画返回一个隐含类型为 1 的保存项根及其子项。`TimeLinerClock` 提供模拟时钟。`TimeLinerSimulation` 的 `times`、`integers`、`booleans` 和 `strings` 分别按类型保留原值；`ordered_fields` 中每个 `{kind, index}` 指向对应数组的位置，可据此还原不同类型字段的原始交错顺序。`animation_path` 对应的 `animation_path` 项使用索引 0。枚举 `TimeLinerFieldKind` 标识字段类型。时间与枚举保留源值，模拟设置中的部分字段语义仍需解释。
 
 ```cpp
