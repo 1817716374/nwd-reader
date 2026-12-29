@@ -250,14 +250,18 @@ void decode_nwf_path_map(NwfData &out, std::span<const uint8_t> bytes) {
   Cursor r(bytes, "NWF path map");
   out.path_map_kind = r.u32();
   require(out.path_map_kind <= 2, "unknown NWF path map kind");
-  out.paths.resize(out.path_map_kind ? 2 : 1);
+  // The table has one initial slot. It holds the aggregate root for
+  // kinds 1/2, and a null pointer for an explicitly empty kind 0 map.
+  out.path_map_flags = 0;
+  out.paths.clear();
+  out.paths.emplace_back();
   if (out.path_map_kind < 2) {
     r.exact();
     return;
   }
   out.path_map_flags = r.u32();
   require((out.path_map_flags & ~0x3ffu) == 0, "unknown path map fields");
-  std::vector<Id> stack{1};
+  std::vector<Id> stack{0};
   for (;;) {
     auto signed_depth = r.read<int32_t>();
     if (!signed_depth)
@@ -449,7 +453,7 @@ void validate_nwf_context(const NwfData &context) {
       require(p == none || p < context.paths.size(),
               "appearance override outside NWF path map");
   for (const auto &t : context.transform_overrides)
-    require(t.path == 0 || t.path < context.paths.size(),
+    require(t.path == none || t.path < context.paths.size(),
             "transform override outside NWF path map");
 }
 } // namespace
@@ -543,7 +547,19 @@ NwfData Document::read_nwf_context(std::string_view requested_namespace) const {
       data.appearance_chunks.push_back(static_cast<Id>(i));
     }
     for (const auto i : scoped.transforms) {
-      decode_nwf_transforms(data, read_chunk(i));
+      NwfData snapshot;
+      decode_nwf_transforms(snapshot, read_chunk(i));
+      const auto count = snapshot.transform_overrides.size();
+      require(count <= options().max_objects &&
+                  data.transform_overrides.size() <= options().max_objects - count,
+              "NWF transform context resource limit");
+      for (auto &t : snapshot.transform_overrides)
+        t.chunk = static_cast<Id>(i);
+      if (data.transform_chunks.empty())
+        data.transform_overrides = std::move(snapshot.transform_overrides);
+      else
+        for (auto &t : snapshot.transform_overrides)
+          data.transform_overrides.push_back(std::move(t));
       data.transform_chunks.push_back(static_cast<Id>(i));
     }
     for (const auto i : scoped.texture_spaces) {

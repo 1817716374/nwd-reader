@@ -3782,9 +3782,9 @@ struct NwfTransformOverride {
   Id path = none; // NWF path-map ID
   uint32_t flags = 0;
   // Native row-vector order: identity=0 values, linear=9, translation=3,
-  // affine=12, projective=16. Project applies validated direct-source
-  // overrides.
+  // affine=12, projective=16. Records retain their original order.
   std::vector<double> values;
+  Id chunk = none; // Document directory index, none for standalone decoding
 };
 // One sheet-scoped NWF payload context. Chunk IDs index the owning
 // Document::chunks() directory; selector IDs remain local to this context.
@@ -3797,7 +3797,7 @@ struct NwfContext {
   uint32_t linear_units = 0, angular_units = 0, path_map_kind = 0,
            path_map_flags = 0;
   std::array<double, 3> up{}, front{}, north{};
-  std::vector<NwfPath> paths;
+  std::vector<NwfPath> paths; // indexed by wire ID, same as NwfData
   Model appearance_values;
   std::vector<AppearanceSelection> appearance_overrides;
   std::vector<NwfTransformOverride> transform_overrides;
@@ -3817,7 +3817,7 @@ struct NwfData {
            path_map_flags = 0;
   std::array<double, 3> up{}, front{}, north{};
   std::vector<NwfPath>
-      paths;               // 0 null, 1 implicit root, 2+ serialized selectors
+      paths;               // implicit map: 0 root, 1+ selectors, none null
   Model appearance_values; // shared appearances/materials/assets only
   std::vector<AppearanceSelection> appearance_overrides;
   std::vector<NwfTransformOverride> transform_overrides;
@@ -3919,6 +3919,7 @@ struct TextureSpaceAssignment {
   Id owner = none, node = none, path = none, record = none;
   // record indexes the owning NWF's texture_spaces. A node-scope record also
   // addresses other occurrences of the same source graph/object identity.
+  // The implicit project root uses node == owner and path == none.
 };
 enum class ProductBindingKind {
   presenter_material,
@@ -3935,7 +3936,7 @@ struct ProductBinding {
   bool node_scope = false;
   ProductBindingStatus status = ProductBindingStatus::unresolved;
   Id node = none, path = none; // target ProjectNode and source Model.paths
-  // A selector for NWF PathMap root ID 1 addresses the owning project node
+  // A selector for NWF PathMap root ID 0 addresses the owning project node
   // and all of its reference occurrences, rather than one source model path.
   bool project_root = false;
 };

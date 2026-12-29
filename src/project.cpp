@@ -127,9 +127,9 @@ Matrix legacy_path_frame(const Model &m, Id leaf, Id path, PathFrames &frames,
   }
   return frame;
 }
-Matrix legacy_snapshot(const Model &m, Id leaf, Id path,
-                       std::span<const Id> instances, const Matrix &saved,
-                       PathFrames &frames, uint64_t limit) {
+Matrix legacy_snapshot_correction(const Model &m, Id leaf, Id path,
+                                  std::span<const Id> instances,
+                                  PathFrames &frames, uint64_t limit) {
   const auto &first = m.instances[instances.front()];
   const auto run = world_matrix(m, first);
   require(run[3] == 0 && run[7] == 0 && run[11] == 0 && run[15] == 1,
@@ -153,7 +153,7 @@ Matrix legacy_snapshot(const Model &m, Id leaf, Id path,
   for (unsigned row = 0; row < 3; ++row)
     for (unsigned col = 0; col < 3; ++col)
       frame[12 + row] += frame[col * 4 + row] * origin[col];
-  auto result = multiply(multiply(saved, frame), inverse(run));
+  auto result = multiply(frame, inverse(run));
   for (double x : result)
     require(std::isfinite(x), "nonfinite legacy snapshot correction");
   return result;
@@ -1025,11 +1025,13 @@ class Loader {
         binding.owner = owner;
         binding.block = block;
         binding.path_link = id;
-        if (id == 0 || id == none) {
+        if (id == none || (context && id == 0 &&
+                           source.nwf->path_map_kind == 0 &&
+                           source.nwf->path_map_chunk != none)) {
           binding.status = ProductBindingStatus::empty;
           continue;
         }
-        if (context && id == 1 && source.nwf->path_map_kind != 0) {
+        if (context && id == 0 && source.nwf->path_map_kind != 0) {
           binding.status = ProductBindingStatus::resolved;
           binding.node = owner;
           binding.project_root = true;
@@ -1052,14 +1054,26 @@ class Loader {
     auto data = out.sources[source_id].nwf;
     const auto products = out.sources[source_id].products;
     const auto &inactive = inactive_products[source_id];
-    auto empty_selector = [](std::span<const Id> paths) {
-      return std::all_of(paths.begin(), paths.end(),
-                         [](Id id) { return id == 0 || id == none; });
+    // A missing map cannot classify link zero. A present kind-zero map
+    // explicitly maps it to null. Other maps put the owning root there.
+    const bool null_root = data->path_map_kind == 0 && data->path_map_chunk != none;
+    auto empty_link = [null_root](Id id) {
+      return id == none || (id == 0 && null_root);
+    };
+    auto empty_selector = [&](std::span<const Id> paths) {
+      return std::all_of(paths.begin(), paths.end(), empty_link);
+    };
+    auto empty_product = [&](Id block, std::span<const Id> paths) {
+      if (null_root && product_namespace(products->chunks[block].name) !=
+                           data->path_map_namespace)
+        return std::all_of(paths.begin(), paths.end(),
+                           [](Id id) { return id == none; });
+      return empty_selector(paths);
     };
     bool have_product_selectors = false;
     if (products)
-      product_selectors(*products, inactive, [&](Id, Id, auto, bool, auto paths) {
-        have_product_selectors |= !empty_selector(paths);
+      product_selectors(*products, inactive, [&](Id block, Id, auto, bool, auto paths) {
+        have_product_selectors |= !empty_product(block, paths);
       });
     bool have_saved_paths = false;
     if (products)
@@ -1071,8 +1085,7 @@ class Loader {
           if (const auto *saved = std::get_if<SavedItems>(&b.value))
             require(saved_path_links(*saved,
                                      [&](Id id) {
-                                       have_saved_paths |=
-                                           id != 0 && id != none;
+                                       have_saved_paths |= !empty_link(id);
                                        return true;
                                      }),
                     "malformed saved path fields");
@@ -1091,7 +1104,7 @@ class Loader {
                             b.record = record;
                             b.kind = kind;
                             b.node_scope = node_scope;
-                            if (empty_selector(paths))
+                            if (empty_product(block, paths))
                               b.status = ProductBindingStatus::empty;
                             out.product_bindings.push_back(b);
                           });
@@ -1106,9 +1119,9 @@ class Loader {
       binding.owner = owner;
       binding.record = record;
       const auto link = data->transform_overrides[record].path;
-      if (!link || link == none)
+      if (empty_link(link))
         binding.status = ProductBindingStatus::empty;
-      else if (link == 1 && data->path_map_kind != 0) {
+      else if (link == 0 && data->path_map_kind != 0) {
         binding.status = ProductBindingStatus::resolved;
         binding.node = owner;
         binding.project_root = true;
@@ -1120,9 +1133,17 @@ class Loader {
     for (size_t i = owner + 1; i < end; ++i)
       if (out.nodes[i].model != none)
         leaves.push_back(static_cast<Id>(i));
-    if (data->appearance_overrides.empty() &&
-        data->transform_overrides.empty() && data->texture_spaces.empty() &&
-        !have_product_selectors && !have_saved_paths) {
+    auto has_targets = [&](const auto &records) {
+      return std::any_of(records.begin(), records.end(), [&](const auto &r) {
+        return !empty_selector(r.paths);
+      });
+    };
+    const bool have_transforms = std::any_of(
+        data->transform_overrides.begin(), data->transform_overrides.end(),
+        [&](const auto &t) { return !empty_link(t.path); });
+    if (!have_transforms && !have_product_selectors && !have_saved_paths &&
+        !has_targets(data->appearance_overrides) &&
+        !has_targets(data->texture_spaces)) {
       unresolved_products();
       bind_saved_paths(owner, no_saved_target);
       return;
@@ -1141,11 +1162,11 @@ class Loader {
       // but must not prevent the rest of the NWF from loading.
     }
     for (auto node : leaves) {
-      if (mapping.size() < 2) {
+      if (mapping.empty()) {
         missing("NWF overrides lack path root");
         unresolved_products();
         bind_saved_paths(owner, no_saved_target);
-        if (!data->transform_overrides.empty())
+        if (have_transforms)
           for (Id leaf : leaves)
             out.nodes[leaf].placement_supported = false;
         return;
@@ -1154,7 +1175,8 @@ class Loader {
       auto it = model_indices.try_emplace(std::pair{leaf.source, leaf.model},
                                           model(node)).first;
       indices.emplace(node, &it->second);
-      mapping[1].emplace_back(node, 0);
+      if (!null_root)
+        mapping[0].emplace_back(node, 0);
     }
     auto nonzero_guid = [](const std::array<uint8_t, 16> &guid) {
       return std::any_of(guid.begin(), guid.end(),
@@ -1198,7 +1220,7 @@ class Loader {
         index_key(guids, ref.source_guid, i);
     }
     auto reference_root = [&](const NwfPath &path) -> std::optional<Id> {
-      if (path.parent != 1 || path.type != 32)
+      if (path.parent != 0 || path.type != 32)
         return {};
       const bool by_guid = nonzero_guid(path.guid);
       Id index;
@@ -1223,7 +1245,7 @@ class Loader {
       }
       return index;
     };
-    for (size_t i = 2; i < data->paths.size(); ++i) {
+    for (size_t i = 1; i < data->paths.size(); ++i) {
       const auto &p = data->paths[i];
       const auto reference = reference_root(p);
       if (reference) {
@@ -1259,7 +1281,7 @@ class Loader {
           continue;
         const auto &m = model(node);
         auto children = indices.at(node)->children(parent);
-        if (p.parent == 1 && p.type == 32 &&
+        if (p.parent == 0 && p.type == 32 &&
             match(p, m, 0, node, *indices.at(node), false))
           found.emplace_back(node, 0);
         for (size_t j = 0; j < children.size(); ++j) {
@@ -1298,7 +1320,7 @@ class Loader {
         require(selection.appearance <
                     data->appearance_values.appearances.size(),
                 "NWF appearance override identity");
-        if (id == none || id == 0)
+        if (empty_link(id))
           continue;
         require(id < mapping.size(), "NWF selection ID bounds");
         if (mapping[id].empty()) {
@@ -1323,8 +1345,17 @@ class Loader {
       std::vector<std::pair<Location, size_t>> candidates;
       std::map<std::tuple<Id, Id, Id>, size_t> candidate_indices;
       for (auto id : paths) {
-        if (id == none || id == 0)
+        if (empty_link(id))
           continue;
+        if (id == 0 && data->path_map_kind != 0) {
+          auto [same, inserted] = candidate_indices.emplace(
+              std::tuple{owner, none, none}, candidates.size());
+          if (inserted)
+            candidates.push_back({{owner, none}, 1});
+          else
+            ++candidates[same->second].second;
+          continue;
+        }
         if (id >= mapping.size() || mapping[id].size() != 1) {
           return {};
         }
@@ -1370,40 +1401,20 @@ class Loader {
         binding.record = record;
         binding.kind = kind;
         binding.node_scope = node_scope;
-        if (empty_selector(paths)) {
+        if (empty_product(block, paths)) {
           binding.status = ProductBindingStatus::empty;
           return;
         }
         const auto &name = products->chunks[block].name;
         auto prefix = product_namespace(name);
-        bool project_root = false;
-        if (prefix == data->path_map_namespace && data->path_map_kind != 0) {
-          Id only = none;
-          bool multiple = false;
-          for (Id id : paths) {
-            if (id == 0 || id == none)
-              continue;
-            if (only != none && only != id) {
-              multiple = true;
-              break;
-            }
-            only = id;
-          }
-          project_root = only == 1 && !multiple;
-        }
-        auto selected = project_root
-                            ? std::optional<Location>{}
-                            : prefix == data->path_map_namespace
-                                  ? select_node(paths)
-                                  : std::optional<Location>{};
-        if (project_root) {
-          binding.status = ProductBindingStatus::resolved;
-          binding.node = owner;
-          binding.project_root = true;
-        } else if (selected) {
+        auto selected = prefix == data->path_map_namespace
+                            ? select_node(paths)
+                            : std::optional<Location>{};
+        if (selected) {
           binding.status = ProductBindingStatus::resolved;
           binding.node = selected->first;
           binding.path = selected->second;
+          binding.project_root = binding.node == owner && binding.path == none;
         } else
           missing("unresolved NWF product assignment " + name + " record " +
                   std::to_string(record));
@@ -1413,30 +1424,23 @@ class Loader {
         return mapping[id].front();
       return {};
     });
-    if (!data->transform_overrides.empty()) {
+    if (have_transforms) {
       PathFrames frames;
       const auto version = out.sources[source_id].version;
-      for (Id leaf : leaves) {
-        const auto &m = model(leaf);
-        auto &node = out.nodes[leaf];
-        const auto ref = node.parent;
-        if (ref == none || out.nodes[ref].parent != owner ||
-            m.linear_units != static_cast<int>(data->linear_units)) {
-          missing("NWF object transforms require a direct same-unit source");
-          node.placement_supported = false;
-        }
-      }
+      struct Snapshot {
+        Matrix matrix;
+        std::optional<Matrix> correction;
+      };
+      std::map<Location, Snapshot> snapshots;
+      const auto active_chunk = data->transform_chunks.back();
       for (Id record = 0; record < count; ++record) {
         const auto &t = data->transform_overrides[record];
         auto &binding = out.transform_bindings[binding_start + record];
         if (binding.status == ProductBindingStatus::empty)
           continue;
-        if (binding.project_root) {
-          missing("NWF project-root transform application unsupported");
-          for (Id leaf : leaves)
-            out.nodes[leaf].placement_supported = false;
+        // The aggregate root has no geometry fragments.
+        if (binding.project_root)
           continue;
-        }
         require(t.path < mapping.size(), "transform path bounds");
         if (mapping[t.path].size() != 1) {
           missing("unresolved NWF object transform assignment " +
@@ -1449,6 +1453,10 @@ class Loader {
         binding.status = ProductBindingStatus::resolved;
         binding.node = leaf;
         binding.path = path;
+        // Apply resets the scope once per snapshot. Earlier chunks still
+        // own their records and bindings, including when the last is empty.
+        if (t.chunk != active_chunk)
+          continue;
         const auto &m = model(leaf);
         const auto type = path_object(m, path).type;
         // Snapshot readers keep geometry paths only. In particular an
@@ -1464,16 +1472,28 @@ class Loader {
         const auto instances = indices.at(leaf)->instances(path);
         if (instances.empty())
           continue;
-        if (transform_overrides.contains({owner, leaf, instances.front()})) {
-          missing("repeated NWF geometry transform application unsupported");
+        const auto ref = node.parent;
+        if (ref == none || out.nodes[ref].parent != owner ||
+            m.linear_units != static_cast<int>(data->linear_units)) {
+          missing("NWF object transforms require a direct same-unit source");
           node.placement_supported = false;
           continue;
         }
-        require(instances.size() <= options.reader.max_objects &&
-                    transform_overrides.size() <=
-                        options.reader.max_objects - instances.size(),
-                "NWF applied transform resource limit");
         auto matrix = nwf_transform_matrix(t);
+        const auto key = Location{leaf, path};
+        auto previous = snapshots.find(key);
+        if (previous != snapshots.end()) {
+          // Apply iterates in file order. MultRight in row notation is a
+          // left multiply here. Internal frames survive the first override.
+          if (previous->second.correction)
+            matrix = multiply(matrix, *previous->second.correction);
+          auto &accumulated = previous->second.matrix;
+          accumulated = multiply(matrix, accumulated);
+          for (double v : accumulated)
+            require(std::isfinite(v), "nonfinite NWF snapshot product");
+          continue;
+        }
+        std::optional<Matrix> correction;
         // On disk bit 29 becomes item-internal bit 17, not the runtime
         // override bit. Before source version 243 bit 7 is cleared on read.
         const auto source_version = out.sources[node.source].version;
@@ -1489,14 +1509,27 @@ class Loader {
             continue;
           }
           try {
-            matrix = legacy_snapshot(m, leaf, path, instances, matrix, frames,
-                                     options.reader.max_objects);
+            correction = legacy_snapshot_correction(
+                m, leaf, path, instances, frames, options.reader.max_objects);
+            matrix = multiply(matrix, *correction);
+            for (double v : matrix)
+              require(std::isfinite(v), "nonfinite legacy snapshot product");
           } catch (const Error &e) {
             missing(std::string("legacy NWF transform: ") + e.what());
             node.placement_supported = false;
             continue;
           }
         }
+        snapshots.emplace(key, Snapshot{matrix, correction});
+      }
+      for (auto &[location, snapshot] : snapshots) {
+        const auto [leaf, path] = location;
+        const auto instances = indices.at(leaf)->instances(path);
+        require(instances.size() <= options.reader.max_objects &&
+                    transform_overrides.size() <=
+                        options.reader.max_objects - instances.size(),
+                "NWF applied transform resource limit");
+        auto &matrix = snapshot.matrix;
         auto scale = unit(data->linear_units);
         for (unsigned i = 0; i < 3; ++i) {
           matrix[12 + i] *= scale;

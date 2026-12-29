@@ -845,7 +845,9 @@ NWF 引用支持替换源模型的基准变换，包含旋转、平移、缩放�
 
 对于直接、同单位引用，`project_world_matrix()` 会将 NWF 变换快照应用到目标几何路径的直接实例。组和模型分区的快照只保留绑定，不会再作用于子节点。`nwf_transform_matrix()` 提供原始载荷到列主序矩阵的转换，`Project.transform_overrides` 保留每个实例的米制覆盖矩阵。
 
-`Project.transform_bindings` 按每个 NWF 引用出现保留原始变换与目标路径的关联，包括重复、空值和未解析记录。`owner` 是 NWF 项目节点，`record` 索引该来源的 `NwfData::transform_overrides`。状态为 `resolved` 时，`node` 和 `path` 标识目标模型节点和模型路径。若 `project_root` 为真，目标为所属项目根，`path` 为 `nwd::none`。绑定成功后仍需检查 `placement_supported`。项目根、同一几何路径的重复记录或无法判断坐标系的情况会产生诊断。
+`Project.transform_bindings` 按每个 NWF 引用出现保留原始变换与目标路径的关联，包括重复、空值和未解析记录。`owner` 是 NWF 项目节点，`record` 索引该来源的 `NwfData::transform_overrides`。状态为 `resolved` 时，`node` 和 `path` 标识目标模型节点和模型路径。若 `project_root` 为真，目标为所属项目根，`path` 为 `nwd::none`。绑定成功后仍需检查 `placement_supported`。项目根没有直接几何实例。若无法确定坐标系，读取器会报告诊断。
+
+同一快照内指向同一几何路径的变换按文件顺序依次作用。在同一图纸上下文中，后一个快照替换前一个快照，空快照会清除该上下文先前的覆盖。原始记录仍可按 `NwfTransformOverride::chunk` 追溯到 `Document::chunks()` 的目录索引。
 
 版本 72 的 NWF 引用版本 103 的模型时，若引用放置为单位矩阵且目标片段共用同一仿射变换和几何原点，读取器可按结构树路径校正旧版内部变换。此时 `Project.transform_overrides` 返回校正后的矩阵。要获取文件原值，请读取 `NwfData::transform_overrides`。
 
@@ -959,7 +961,7 @@ if (auto op = condition.operation(); op && condition.unknown_options() == 0) {
 
 `SearchValueOptions.text` 设置大小写、重音和字符宽度处理。启用任一标志时，`transform` 必须提供调用方应用的完整 UTF-16 规范化规则；不能确定则返回 `nullopt`。字符宽度处理后的通配符是全角 `＊` / `？`。`max_text_units` 和 `max_match_steps` 限制字符串及匹配工作量，超限抛出异常。未知值类型、无图上下文的名称值、非法 UTF-8 或非标准布尔编码明确返回未支持状态；源值不改写。类别/属性存在等操作需要节点上下文，不属于这个值比较接口。
 
-NWF 中的保存项路径通过 `Project.saved_path_bindings` 关联到引用出现位置。开启 `ProjectOptions.reader.products` 后，用 `saved_path_binding(project, owner, block, source_path_id)` 查询：`resolved` 返回目标 `node/path`；`project_root=true` 表示整个 NWF 出现的子树；`empty` 是空引用，`unresolved` 表示无法唯一匹配。这里的源 0 和 `none` 都为空，源 1 是项目根，不能按 NWD/NWC 的零起始模型路径解释。重复源 ID 共享绑定记录，原字段顺序和模型几何仍保留。缺失引用或歧义会使 `Project.complete=false`。
+NWF 中的保存项路径通过 `Project.saved_path_bindings` 关联到引用出现位置。开启 `ProjectOptions.reader.products` 后，用 `saved_path_binding(project, owner, block, source_path_id)` 查询：`resolved` 返回目标 `node/path`；`project_root=true` 表示整个 NWF 出现的子树；`empty` 是空引用，`unresolved` 表示无法唯一匹配。`NwfData::paths` 直接以文件中的路径 ID 索引。类型 1 和 2 的隐式路径表中，ID 0 是项目根，类型 2 的首条保存路径从 ID 1 开始。类型 0 的空表中，ID 0 为空。`nwd::none` 始终表示空引用。重复源 ID 共享绑定记录，原字段顺序和模型几何仍保留。缺失引用或歧义会使 `Project.complete=false`。
 
 `parse_selection_locator(selection.locator)` 读取名称路径及转义，`SelectionSetIndex(products)` 建立可复用的选择集索引。调用 `index.resolve(owner_chunk_name, locator)`，每个目标返回原 `ProductData.blocks` / `SavedItems.items` 身份或明确的缺失、歧义、不可用、未支持根状态。精确 `/` 返回 `select_all` 标志。索引按源块前缀区分选择树，支持 `lcop_selection_set_tree`；它定位保存项，不执行该项的动态搜索或把组展开为几何。
 
