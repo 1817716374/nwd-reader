@@ -991,6 +991,18 @@ For clash tests before file version 68, `legacy_options` preserves the original 
 
 In versions 3–35, use `map_id` with the block-local `legacy_clash_map`. With product loading enabled, `read_scene()` supplies the parallel `legacy_clash_targets` for identified models. Check block status, `associations_verified`, bounds and `none` before indexing. Earlier inline paths retain their descriptors without a model binding. Nonempty clash payloads in versions 200–222 and unknown locator stream configurations return `partial`.
 
+启用产品数据后，可用 `ClashPathIndex index(project)` 和 `index.resolve(owner, block, item, side)` 查询每侧结果。NWF 的 `owner` 是文件引用节点，NWD/NWC 用模型节点。单独构造 `ClashPathIndex(scene)` 时传 `none`。`block` 和 `item` 分别指向 `ProductData::blocks` 和 `SavedItems::items`，`side` 为 0 或 1。保持源对象存活且不变。索引按需构建，同一模型的多次引用共享索引，默认累计上限为两千万条模型路径。
+
+With product data enabled, construct `ClashPathIndex index(project)` and call `index.resolve(owner, block, item, side)`. Use the NWF occurrence or the NWD/NWC model node as `owner`. For a standalone `ClashPathIndex(scene)`, pass `none`. Supply the indices in `ProductData::blocks` and `SavedItems::items` and side 0 or 1. Keep the source alive and unchanged. Concurrent queries share a lazy index per model with a default aggregate limit of 20 million paths.
+
+`primary` 和 `fallback` 返回引用节点、源模型、模型路径及最外层复合对象路径。无复合对象时 `composite_path` 等于结果路径。可用对应模型的 `ModelIndex::instances(path)` 查询直接实例。仅在主链接明确为空时尝试备用组，按树顺序选取首个几何叶节点。项目根、空链接、未解析链接、组不适用和无几何分别报告。版本 423 起，主路径的 `expected_group` 是根据保存规则推导的模型路径，可能是复合对象的单子项父组。原始 `fallback_path_links` 仍在文件自己的 ID 空间中。
+
+For `primary` or `fallback`, use the returned occurrence, source model and path with the corresponding `ModelIndex::instances(path)`. The outermost composite is in `composite_path`, or the path itself if absent. Only an explicitly empty primary permits a fallback to the first geometry leaf in tree order. Project roots, empty or unresolved links, ineligible groups and missing geometry have distinct statuses. From version 423, `expected_group` predicts the writer’s backup model path from the primary. It can be a single-child parent of the composite. The raw `fallback_path_links` stay in their original ID space.
+
+`clash_rule_settings(test, version)` 返回有效合并选项和旧版规则转换所用的索引，保留原始规则与结果树。对没有显式运行类型的旧结果，可向 `clash_run_test_type(result, version, names)` 提供按枚举顺序排列的五个本地化名称。版本 68 前缺少名称时返回空值。
+
+`clash_rule_settings(test, version)` reports the effective merge option and the indices consumed by legacy rule conversion. Raw rules and the result tree stay intact. For older results without a stored run type, pass five localized names in enum order to `clash_run_test_type(result, version, names)`. It returns no value for versions before 68 that lack a label.
+
 当前动画返回一个隐含类型为 1 的保存项根及其子项。`TimeLinerClock` 提供模拟时钟。`TimeLinerSimulation` 的 `times`、`integers`、`booleans` 和 `strings` 分别按类型保留原值；`ordered_fields` 中每个 `{kind, index}` 指向对应数组的位置，可据此还原不同类型字段的原始交错顺序。`animation_path` 对应的 `animation_path` 项使用索引 0。枚举 `TimeLinerFieldKind` 标识字段类型。时间与枚举保留源值，模拟设置中的部分字段语义仍需解释。
 
 ```cpp

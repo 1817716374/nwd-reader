@@ -4366,6 +4366,43 @@ Project load_project(const std::filesystem::path &, ProjectOptions = {});
 // roots return nullopt. The profile describes the loader, not the file version.
 std::optional<uint8_t> project_root_overrides(const Project &, Id occurrence,
                                                NwfOverrideProfile);
+// Keep the source alive and unchanged. Indexes each queried model once,
+// sharing the hierarchy across occurrences. Const queries may run concurrently.
+enum class ClashPathStatus {
+  unresolved, empty, project_root, primary, fallback, ineligible_group, no_geometry
+};
+struct ClashPathTarget {
+  ClashPathStatus status = ClashPathStatus::unresolved;
+  Id node = none, model = none; // Project.nodes (none for Scene), Scene.models
+  Id path = none, composite_path = none; // outermost composite or path itself
+  Id fallback_group = none; // consulted fallback, including rejected groups
+  Id expected_group = none; // v423+ writer candidate from primary, if any
+};
+class ClashPathIndex {
+  struct Impl;
+  std::shared_ptr<Impl> impl_;
+
+public:
+  explicit ClashPathIndex(const Scene &, uint64_t max_paths = 20000000);
+  explicit ClashPathIndex(const Project &, uint64_t max_paths = 20000000);
+  ClashPathIndex(const Scene &&, uint64_t = 20000000) = delete;
+  ClashPathIndex(const Project &&, uint64_t = 20000000) = delete;
+  // Scene: owner = none. Project: NWF occurrence or NWD/NWC model node.
+  // block and item index ProductData.blocks and SavedItems.items. side = 0/1.
+  ClashPathTarget resolve(Id owner, Id block, Id item, size_t side) const;
+};
+struct ClashRuleSettings {
+  bool merge_composites = false;
+  Id pair_rule = none, same_rule = none; // consumed indices in ClashTest.rules
+  bool consumed(Id rule) const noexcept {
+    return rule != none && (rule == pair_rule || rule == same_rule);
+  }
+};
+ClashRuleSettings clash_rule_settings(const ClashTest &, uint32_t version);
+std::optional<uint32_t>
+clash_run_test_type(const ClashResult &, uint32_t version,
+                    std::span<const std::string_view, 5> localized_names);
+
 struct ReferenceOrientation {
   std::array<double, 3> up{}, north{}, front{};
 };
