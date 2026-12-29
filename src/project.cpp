@@ -840,16 +840,24 @@ class Loader {
       const auto instances = model_index.instances(id);
       if (instances.size() != p.fragment_checksums.size())
         return false;
+      const auto wire = out.sources[out.nodes[project_node].source].version;
+      // Below 5 the runtime computes a checksum from a fresh serialization.
+      // A missing word cannot be used as a zero-valued identity.
+      if (wire < 5 && !instances.empty())
+        return false;
+      const bool reverse = wire < 28 && m.inline_projection;
       bool ordered = true;
       for (size_t i = 0; i < instances.size(); ++i) {
-        const auto instance_id = instances[i];
+        const auto instance_id = instances[reverse ? instances.size() - 1 - i : i];
         if (instance_id >= m.instances.size())
           return false;
         const auto reference = m.instances[instance_id].geometry_reference;
         if (reference >= m.geometry_references.size())
           return false;
-        if (m.geometry_references[reference].checksum !=
-            p.fragment_checksums[i]) {
+        auto checksum = m.geometry_references[reference].checksum;
+        if (wire < 79 && !checksum)
+          checksum = 1;
+        if (checksum != p.fragment_checksums[i]) {
           if (!legacy_fragments)
             return false;
           ordered = false;
@@ -1517,17 +1525,23 @@ class Loader {
             require(std::isfinite(v), "nonfinite NWF snapshot product");
           continue;
         }
-        // GetFragment(0) is the first path occurrence in the separate
-        // fragment stream (version >= 28). It is not the first checksum in
-        // a historical PathMap. Its conversion applies to every fragment.
         const auto source_version = out.sources[node.source].version;
-        const auto &first = m.instances[instances.front()];
+        // Separate tables append. Inline ReadStub inserts the new shape
+        // before its geometry is assigned. Its key is then zero, while each
+        // completed predecessor has a positive key in versions 5..27.
+        // Keep ModelIndex and source instances in their original order.
+        const auto first_id = m.inline_projection ? instances.back()
+                                                  : instances.front();
+        const auto &first = m.instances[first_id];
+        if (version < 240 && source_version < 5 && instances.size() > 1 &&
+            std::any_of(instances.begin(), instances.end(), [&](Id id) {
+              return internal_frame(m.instances[id].flags, source_version);
+            })) {
+          missing("unknown pre-5 inline fragment ordering for NWF transform");
+          node.placement_supported = false;
+          continue;
+        }
         if (version < 240 && internal_frame(first.flags, source_version)) {
-          if (source_version < 28 || m.inline_projection) {
-            missing("unsupported legacy NWF internal transform frame");
-            node.placement_supported = false;
-            continue;
-          }
           try {
             auto it = legacy_frames.find(leaf);
             if (it == legacy_frames.end()) {
