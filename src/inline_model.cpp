@@ -335,6 +335,7 @@ void project_inline_model(Model &model, uint32_t version,
                               : none;
     projection->spatial_instances.push_back(instance);
   }
+  model.fragment_version = version;
   model.inline_projection = std::move(projection);
 }
 } // namespace nwd::detail

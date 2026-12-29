@@ -871,7 +871,7 @@ public:
               "core shape appearance type");
       o.references.push_back({graph_id, value.transform});
       o.references.push_back({graph_id, value.appearance});
-      if (version >= 243 && (value.flags & 0x20000080u) == 0x20000080u) {
+      if (fragment_flags(value.flags, version).has_auxiliary_transform()) {
         auto saved = read_auxiliary_transform_fields(r);
         value.auxiliary_transform =
             static_cast<Id>(arena.auxiliary_transforms.size());

@@ -79,9 +79,7 @@ class Fragments {
       auto a = object();
       require(!a.type || a.type == 55, "shape appearance type");
       x.appearance = a.index;
-      // The native reader translates serialized bit 29 to internal bit 17.
-      // Testing bit 17 in the on-disk flags misses the optional record.
-      if (version >= 243 && (x.flags & 0x20000080u) == 0x20000080u) {
+      if (fragment_flags(x.flags, version).has_auxiliary_transform()) {
         auto saved = read_auxiliary_transform_fields(r);
         x.auxiliary_transform = static_cast<Id>(m.auxiliary_transforms.size());
         m.auxiliary_transforms.push_back(saved);
@@ -182,7 +180,9 @@ class Fragments {
 public:
   Fragments(Model &model, std::span<const uint8_t> bytes, uint32_t v,
             const Options &o)
-      : r(bytes, "fragments"), m(model), version(v), options(o) {}
+      : r(bytes, "fragments"), m(model), version(v), options(o) {
+    m.fragment_version = v;
+  }
   void read_array() {
     const auto count = r.u32();
     const auto start = m.instances.size() + m.null_fragment_positions.size();
@@ -303,7 +303,7 @@ std::array<double, 16> world_matrix(const Model &m, const Instance &instance) {
         out[10] = (1 - 2 * (x * x + y * y)) * s;
       }
     }
-  } else if (instance.flags & 0x40000000) {
+  } else if (fragment_flags(m, instance).origin_fallback()) {
     require(instance.geometry_reference < m.geometry_references.size(),
             "invalid geometry reference");
     for (unsigned j = 0; j < 3; ++j)

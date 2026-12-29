@@ -127,13 +127,6 @@ Matrix legacy_path_frame(const Model &m, Id leaf, Id path, PathFrames &frames,
   }
   return frame;
 }
-// ReadStub remaps wire bit 29 to item-internal bit 17. Fragment-internal
-// bit 7 survives at version 243 and later, and in the pre-69 flag layout.
-bool internal_frame(uint32_t flags, uint32_t version) {
-  if (version < 69)
-    return flags & 0x80u;
-  return flags & (version >= 243 ? 0x20000080u : 0x20000000u);
-}
 Matrix legacy_snapshot_correction(const Model &m, Id leaf, Id path,
                                   const Instance &first, PathFrames &frames,
                                   uint64_t limit) {
@@ -1535,13 +1528,13 @@ class Loader {
         const auto &first = m.instances[first_id];
         if (version < 240 && source_version < 5 && instances.size() > 1 &&
             std::any_of(instances.begin(), instances.end(), [&](Id id) {
-              return internal_frame(m.instances[id].flags, source_version);
+              return fragment_flags(m, m.instances[id]).has_internal_frame();
             })) {
           missing("unknown pre-5 inline fragment ordering for NWF transform");
           node.placement_supported = false;
           continue;
         }
-        if (version < 240 && internal_frame(first.flags, source_version)) {
+        if (version < 240 && fragment_flags(m, first).has_internal_frame()) {
           try {
             auto it = legacy_frames.find(leaf);
             if (it == legacy_frames.end()) {

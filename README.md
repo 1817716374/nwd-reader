@@ -363,6 +363,12 @@ if (target.status == nwd::SavedItemPathStatus::resolved) {
 
 `ModelIndex::children(path)` 返回直接子节点，`instances(path)` 返回直接关联的实例；遍历整棵树时继续访问子节点。实例通过 ID 引用共享几何和外观，应保留这种关联以降低内存占用。
 
+`fragment_flags(model, instance)` 按模型的片段版本解释实体、几何反向、变换反向、内部变换和外观索引等标志。`appearance_index()` 是打包字段，与 `instance.appearance` 的对象编号分开使用。没有显式变换时，`world_matrix()` 仅在版本 27 起且原点标志有效时使用几何原点。原始 `instance.flags` 和 `instance.bits` 均保留。
+
+`primitive_types(model, instance)` 区分面、线、点、捕捉点和文字。用 `index.primitives(model, path)` 可在不展开几何的情况下取得直接实例的图元总数 `count`、类型并集 `types` 和实体判断 `all_surfaces_solid`。重复实例分别计数，子路径不计入。只有存在含面的片段且每个这样的片段都带有效实体标志时，实体判断才为真。版本号指文件内部格式编号，10 以前默认为面，65 以前忽略实体位，96 起识别文字位。
+
+`fragment_flags(model, instance)` decodes the saved flags for the source version. The packed appearance index is separate from the appearance object ID. Use `primitive_types(model, instance)` for one fragment or `index.primitives(model, path)` for the count and combined types of direct instances, including repeats. The solidity result requires at least one surface and uses saved flags without testing mesh topology.
+
 `triangle_indices()` 返回的索引指向顶点槽。位置通过 `geometry.coordinate_indices[slot]` 索引 `geometry.coordinates`，顶点属性通过 `attribute_value(attribute, slot)` 获取，以保留 UV 和法线接缝。
 
 对象属性使用 `(graph, object)` 引用，字符串 ID 只在所属图中有效。`Property.name` 指向同图的名称对象；`Value` 保留字符串、整数、数值、向量或对象引用等源类型。不要跨图直接比较对象 ID。

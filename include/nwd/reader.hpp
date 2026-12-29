@@ -2313,12 +2313,69 @@ struct LegacyAppearanceObject {
   std::array<Id, 2> materials{none, none};
   std::optional<uint32_t> saved_boolean, saved_enum;
 };
+// Decoded shape word at read time. Both instance and shape flags retain
+// the serialized word. Instance::bits is a separate field.
+struct FragmentFlags {
+  uint32_t value = 0;
+  constexpr bool solid() const { return value & 2u; }
+  constexpr bool geometry_unnormalized() const { return value & 4u; }
+  constexpr bool geometry_reversed() const { return value & 0x10u; }
+  constexpr bool transform_reverses() const { return value & 0x20u; }
+  constexpr bool highlighted() const { return value & 0x40u; }
+  constexpr bool fragment_internal() const { return value & 0x80u; }
+  constexpr bool item_internal() const { return value & 0x20000u; }
+  constexpr bool has_internal_frame() const {
+    return fragment_internal() || item_internal();
+  }
+  constexpr bool has_auxiliary_transform() const {
+    return fragment_internal() && item_internal();
+  }
+  // Packed appearance index, distinct from Instance::appearance.
+  constexpr uint32_t appearance_index() const { return (value >> 18) & 1023u; }
+  // Only used when there is no explicit run transform.
+  constexpr bool origin_fallback() const { return value & 0x40000000u; }
+};
+constexpr FragmentFlags fragment_flags(uint32_t raw, uint32_t version) {
+  uint32_t flags;
+  if (version < 88) {
+    // The old four-bit appearance field occupied bits 24..27.
+    flags = raw & (version < 69 ? 0x40043fffu : 0x60003f6fu);
+    flags |= ((raw >> 24) & 15u) << 18;
+    if (version < 27)
+      flags &= ~0x40000000u;
+    if (version < 65)
+      flags &= ~2u;
+  } else {
+    flags = raw & 0x6ffd3fffu;
+    if (version < 243)
+      flags &= ~0x80u;
+  }
+  if (flags & 0x20000000u)
+    flags = (flags & ~0x20000000u) | 0x20000u;
+  return {flags};
+}
 struct Instance {
   Id path = none, geometry_reference = none, transform = none,
      appearance = none, auxiliary_transform = none;
   uint32_t flags = 0, primitive_count = 0, bits = 0;
   double precision = 0;
 };
+// Direct fragment classification. The saved bitfield is independent of
+// the shape flag word and can describe several primitive types at once.
+struct PrimitiveTypes {
+  uint8_t mask = 0;
+  constexpr bool surfaces() const { return mask & 1; }
+  constexpr bool lines() const { return mask & 2; }
+  constexpr bool points() const { return mask & 4; }
+  constexpr bool snap_points() const { return mask & 8; }
+  constexpr bool text() const { return mask & 16; }
+};
+constexpr PrimitiveTypes primitive_types(uint32_t bits, uint32_t version) {
+  if (version < 10)
+    return {1}; // legacy default, not inferred from the geometry object
+  const auto text = version >= 96 ? ((bits >> 3) & 16u) : 0u;
+  return {static_cast<uint8_t>(((bits >> 2) & 15u) | text)};
+}
 struct AuxiliaryTransform {
   uint32_t type =
       0; // 0 affine + orientation, 1 translation, 2 translation + XYZW
@@ -2445,7 +2502,14 @@ struct Model {
   // Separate streams (28+). Sorted zero-based positions in the serialized
   // arrays, concatenated before nulls are skipped for the native slot table.
   std::vector<Id> null_fragment_positions;
+  uint32_t fragment_version = 448; // source format, modern for synthetic models
 };
+constexpr FragmentFlags fragment_flags(const Model &model, const Instance &i) {
+  return fragment_flags(i.flags, model.fragment_version);
+}
+constexpr PrimitiveTypes primitive_types(const Model &model, const Instance &i) {
+  return primitive_types(i.bits, model.fragment_version);
+}
 enum class MetadataProteinMaterialAssetMatchKind {
   graph_object_identity,
   exact_json_content
@@ -4269,6 +4333,13 @@ public:
   explicit ModelIndex(const Model &model);
   std::span<const Id> children(Id path) const;
   std::span<const Id> instances(Id path) const;
+  struct PathPrimitives {
+    uint64_t count = 0;
+    PrimitiveTypes types;
+    bool all_surfaces_solid = false; // false if no fragment has surfaces
+  };
+  // Use the indexed model. Counts direct instances, including repeats.
+  PathPrimitives primitives(const Model &model, Id path) const;
   size_t storage_bytes() const;
 };
 // References point into the model. No string/property materialization occurs.

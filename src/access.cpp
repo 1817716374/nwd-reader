@@ -454,6 +454,23 @@ std::span<const Id> ModelIndex::instances(Id path) const {
       .subspan(instance_offsets_[path],
                instance_offsets_[path + 1] - instance_offsets_[path]);
 }
+ModelIndex::PathPrimitives ModelIndex::primitives(const Model &model,
+                                                 Id path) const {
+  PathPrimitives out;
+  bool solid = true;
+  for (auto id : instances(path)) {
+    detail::require(id < model.instances.size() && model.instances[id].path == path,
+                    "primitive query requires matching model index");
+    const auto &i = model.instances[id];
+    const auto types = primitive_types(model, i);
+    out.count += i.primitive_count;
+    out.types.mask |= types.mask;
+    if (types.surfaces() && !fragment_flags(model, i).solid())
+      solid = false;
+  }
+  out.all_surfaces_solid = solid && out.types.surfaces();
+  return out;
+}
 size_t ModelIndex::storage_bytes() const {
   return (child_offsets_.size() + children_.size() + instance_offsets_.size() +
           instances_.size()) *

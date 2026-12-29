@@ -107,7 +107,7 @@ std::optional<std::array<double, 6>> native_fragment_bounds(
   for (unsigned i = 0; i < bounds.size(); ++i)
     bounds[i] = reference.bounds[i];
   if (instance.transform == none) {
-    if (instance.flags & 0x40000000u)
+    if (fragment_flags(model, instance).origin_fallback())
       for (unsigned i = 0; i < 3; ++i) {
         bounds[i] += reference.origin[i];
         bounds[i + 3] += reference.origin[i];
