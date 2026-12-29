@@ -1003,6 +1003,15 @@ For `primary` or `fallback`, use the returned occurrence, source model and path 
 
 `clash_rule_settings(test, version)` reports the effective merge option and the indices consumed by legacy rule conversion. Raw rules and the result tree stay intact. For older results without a stored run type, pass five localized names in enum order to `clash_run_test_type(result, version, names)`. It returns no value for versions before 68 that lack a label.
 
+对已解码的保存项块，调用 `auto analysis = index.analyze(owner, block);`。返回的所有条目编号都指向原始 `SavedItems::items`。查询按需执行，不改写文件中的分组、评论或几何。可用 `ClashAnalysisOptions::max_items` 限制输入条目数。
+
+For a decoded saved-items block, call `auto analysis = index.analyze(owner, block);`. Item IDs refer to the original `SavedItems::items`. The analysis runs on demand and leaves saved groups, comments and geometry unchanged. Use `ClashAnalysisOptions::max_items` to bound the input size.
+
+- `groups` 记录保存组的直接子项数、递归结果数、最低状态值和有效包围盒的并集。代表结果优先从归一化状态 0–2 中取距离最小者，同距离取树中首项。中心是该结果两点的中点。字段状态 `common` 表示值一致，`varies` 表示值有差异，`missing` 表示缺失，`incomplete` 表示信息不足。负责人和模拟事件名称返回源条目编号。模拟起止编号分别指向最早开始和最晚结束的非零类型事件。
+- `groups` gives direct child and descendant result counts, minimum status and the union of valid bounds. The representative prefers normalized statuses 0–2, then minimum distance, with the first item winning ties. Its two points define the midpoint. Field states distinguish common, varying, missing and incomplete data. Read a field's value only for `common`. Assignees and simulation names reference source items. Simulation start and end IDs identify the earliest start and latest finish among nonzero events.
+- `results` 在每项测试内按类型字符串和无序的复合对象对比较，保留引用出现身份。最小距离相同时取树中末项。合并状态和批准、分配来源是推导值，只有 `legacy_merge` 表示旧规则触发了合并。版本 68–300 的非空旧标签需要 `localized_names`，否则标记 `missing_labels`。缺失或不确定的路径不会参与配对。
+- `results` compares unordered composite pairs within each test using the effective type string and occurrence identity. The last item wins minimum-distance ties. Merged status and approval/assignment sources describe a projected fold. Only `legacy_merge` indicates migration triggered by a legacy rule. Supply `localized_names` for nonempty legacy labels in versions 68–300 or expect `missing_labels`. Missing or ambiguous paths do not participate.
+
 当前动画返回一个隐含类型为 1 的保存项根及其子项。`TimeLinerClock` 提供模拟时钟。`TimeLinerSimulation` 的 `times`、`integers`、`booleans` 和 `strings` 分别按类型保留原值；`ordered_fields` 中每个 `{kind, index}` 指向对应数组的位置，可据此还原不同类型字段的原始交错顺序。`animation_path` 对应的 `animation_path` 项使用索引 0。枚举 `TimeLinerFieldKind` 标识字段类型。时间与枚举保留源值，模拟设置中的部分字段语义仍需解释。
 
 ```cpp

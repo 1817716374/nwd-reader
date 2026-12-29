@@ -4378,6 +4378,46 @@ struct ClashPathTarget {
   Id fallback_group = none; // consulted fallback, including rejected groups
   Id expected_group = none; // v423+ writer candidate from primary, if any
 };
+enum class ClashFieldState { missing, common, varies, incomplete };
+template <class T> struct ClashField {
+  ClashFieldState state = ClashFieldState::missing;
+  T value{}; // meaningful only when common
+};
+struct ClashGroupSummary {
+  Id item = none, representative = none;
+  uint32_t child_count = 0, result_count = 0, status = 0;
+  double distance = 0;
+  std::array<double, 3> center{};
+  std::optional<std::array<std::array<double, 3>, 2>> bounds;
+  ClashField<uint32_t> run_test_type;
+  ClashField<int64_t> created, approved, resolved;
+  // Common identity/name fields point to the first contributing saved item.
+  ClashField<Id> approved_by, assigned_to, resolved_by, simulation_name;
+  ClashField<uint32_t> simulation_type;
+  Id simulation_start = none, simulation_end = none; // earliest/latest items
+};
+enum class ClashPairStatus {
+  unresolved, missing_labels, same_composite, unique, representative, duplicate
+};
+struct ClashPairEntry {
+  Id item = none, test = none, representative = none;
+  ClashPairStatus status = ClashPairStatus::unresolved;
+  // Only true for tests invoking the pre-427 composite migration.
+  bool legacy_merge = false;
+  // Normalized status after folding the identified pair in reverse tree order.
+  std::optional<uint32_t> merged_status;
+  Id approval_source = none, assignment_source = none; // after pair fold
+};
+struct ClashAnalysis {
+  // Ordered by original SavedItems item ID. Groups describe the saved tree.
+  std::vector<ClashGroupSummary> groups;
+  std::vector<ClashPairEntry> results;
+};
+struct ClashAnalysisOptions {
+  // Old NW9 streams retain custom type labels, but clear recognized ones.
+  std::optional<std::array<std::string_view, 5>> localized_names;
+  uint64_t max_items = 20000000;
+};
 class ClashPathIndex {
   struct Impl;
   std::shared_ptr<Impl> impl_;
@@ -4390,6 +4430,9 @@ public:
   // Scene: owner = none. Project: NWF occurrence or NWD/NWC model node.
   // block and item index ProductData.blocks and SavedItems.items. side = 0/1.
   ClashPathTarget resolve(Id owner, Id block, Id item, size_t side) const;
+  // Non-mutating analysis of one decoded SavedItems block. Pair comparisons
+  // are scoped to a test and preserve the identity of project occurrences.
+  ClashAnalysis analyze(Id owner, Id block, ClashAnalysisOptions = {}) const;
 };
 struct ClashRuleSettings {
   bool merge_composites = false;

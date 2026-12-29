@@ -266,4 +266,334 @@ clash_run_test_type(const ClashResult &result, uint32_t version,
       return i;
   return 4;
 }
+
+namespace {
+template <class T>
+ClashField<T> common_field(std::optional<T> value) {
+  if (!value)
+    return {};
+  return {ClashFieldState::common, *value};
+}
+template <class T>
+void combine(ClashField<T> &field, const ClashField<T> &next) {
+  using S = ClashFieldState;
+  if (field.state == S::varies || next.state == S::varies)
+    field = {S::varies};
+  else if (field.state != next.state)
+    field = {S::incomplete};
+  else if (field.state == S::common && field.value != next.value)
+    field = {S::varies};
+}
+
+using ClashBox = std::array<std::array<double, 3>, 2>;
+bool valid_box(const ClashBox &box) {
+  for (size_t i = 0; i < 3; ++i)
+    if (!std::isfinite(box[0][i]) || !std::isfinite(box[1][i]) ||
+        box[0][i] > box[1][i])
+      return false;
+  return true;
+}
+
+using ItemList = std::vector<SavedItem>;
+const ClashResult &result_at(const ItemList &items, Id id) {
+  return std::get<ClashResult>(items[id].clash);
+}
+
+template <class Equal>
+void combine_source(ClashField<Id> &field, const ClashField<Id> &next,
+                    Equal equal) {
+  using S = ClashFieldState;
+  if (field.state == S::common && next.state == S::common) {
+    if (!equal(field.value, next.value))
+      field = {S::varies};
+  } else {
+    combine(field, next);
+  }
+}
+
+bool equal_assignee(const Assignee &a, const Assignee &b) {
+  const bool has_a = a.id && !a.id->empty();
+  const bool has_b = b.id && !b.id->empty();
+  if (has_a || has_b)
+    return has_a && has_b && *a.id == *b.id;
+  return a.name == b.name;
+}
+
+void append_issue(ClashGroupSummary &group, const ClashGroupSummary &child,
+                  const ItemList &items, uint32_t version) {
+  if (!group.child_count++) {
+    group.status = child.status;
+    group.run_test_type = child.run_test_type;
+    group.created = child.created;
+    group.approved = child.approved;
+    group.resolved = child.resolved;
+    group.approved_by = child.approved_by;
+    group.assigned_to = child.assigned_to;
+    group.resolved_by = child.resolved_by;
+    group.simulation_type = child.simulation_type;
+    group.simulation_name = child.simulation_name;
+  } else {
+    group.status = std::min(group.status, child.status);
+    combine(group.run_test_type, child.run_test_type);
+    combine(group.created, child.created);
+    combine(group.approved, child.approved);
+    combine(group.resolved, child.resolved);
+    auto person = [&](ClashField<Id> &field, const ClashField<Id> &next,
+                      std::optional<Assignee> ClashResult::*member) {
+      combine_source(field, next, [&](Id a, Id b) {
+        return equal_assignee(*(result_at(items, a).*member),
+                              *(result_at(items, b).*member));
+      });
+    };
+    person(group.approved_by, child.approved_by, &ClashResult::approved_by);
+    person(group.assigned_to, child.assigned_to, &ClashResult::assigned_to);
+    person(group.resolved_by, child.resolved_by, &ClashResult::resolved_by);
+    combine(group.simulation_type, child.simulation_type);
+    combine_source(group.simulation_name, child.simulation_name, [&](Id a, Id b) {
+      return result_at(items, a).simulation.name ==
+             result_at(items, b).simulation.name;
+    });
+  }
+  auto time = [&](Id id, size_t side) {
+    return result_at(items, id).simulation.times[side];
+  };
+  if (child.simulation_start != none &&
+      (group.simulation_start == none ||
+       time(child.simulation_start, 0) < time(group.simulation_start, 0)))
+    group.simulation_start = child.simulation_start;
+  if (child.simulation_end != none &&
+      (group.simulation_end == none ||
+       time(child.simulation_end, 1) > time(group.simulation_end, 1)))
+    group.simulation_end = child.simulation_end;
+  group.result_count += child.result_count;
+  if (child.bounds) {
+    if (!group.bounds)
+      group.bounds = child.bounds;
+    else
+      for (size_t i = 0; i < 3; ++i) {
+        auto &box = *group.bounds;
+        box[0][i] = std::min(box[0][i], (*child.bounds)[0][i]);
+        box[1][i] = std::max(box[1][i], (*child.bounds)[1][i]);
+      }
+  }
+  if (child.representative == none)
+    return;
+  // A child's aggregate status can differ from its representative's.
+  auto preferred = [&](Id id) {
+    return result_at(items, id).normalized_status(version) <= 2;
+  };
+  if (group.representative == none ||
+      (preferred(child.representative) != preferred(group.representative)
+           ? preferred(child.representative)
+           : child.distance < group.distance)) {
+    group.representative = child.representative;
+    group.distance = child.distance;
+    group.center = child.center;
+  }
+}
+
+struct PairKey {
+  Id test;
+  std::array<Id, 3> a, b; // occurrence, model, composite path
+  std::string_view type;
+  bool operator==(const PairKey &) const = default;
+};
+struct PairHash {
+  size_t operator()(const PairKey &key) const {
+    size_t h = std::hash<std::string_view>{}(key.type);
+    for (Id id : {key.test, key.a[0], key.a[1], key.a[2], key.b[0], key.b[1],
+                  key.b[2]})
+      h ^= size_t(id) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+  }
+};
+struct PairChoice {
+  Id winner;
+  uint32_t status = 0;
+  Id approval = none, assignment = none;
+};
+} // namespace
+
+ClashAnalysis ClashPathIndex::analyze(Id owner, Id block,
+                                      ClashAnalysisOptions options) const {
+  using P = ClashPairStatus;
+  using F = ClashFieldState;
+  require(impl_->project || owner == none, "unexpected clash scene owner");
+  const auto *products = impl_->project ? impl_->source(owner).products.get()
+                                        : impl_->scene->products.get();
+  require(products && block < products->blocks.size(), "missing clash block");
+  const auto &b = products->blocks[block];
+  const auto *saved = std::get_if<SavedItems>(&b.value);
+  require(b.status == ProductStatus::decoded && saved,
+          "expected decoded saved items");
+  const auto &items = saved->items;
+  require(items.size() <= options.max_items && items.size() < none,
+          "clash analysis item limit");
+  const auto version = products->version;
+  ClashAnalysis out;
+  struct Frame {
+    Id item, test, group;
+    bool migration;
+  };
+  std::vector<Frame> stack;
+  auto close = [&] {
+    const auto frame = stack.back();
+    stack.pop_back();
+    if (frame.group != none && !stack.empty() && stack.back().group != none)
+      append_issue(out.groups[stack.back().group], out.groups[frame.group],
+                   items, version);
+  };
+  // SavedItems uses preorder. Finalize each group on leaving its subtree.
+  for (Id i = 0; i < items.size(); ++i) {
+    const auto &item = items[i];
+    while (!stack.empty() && stack.back().item != item.parent)
+      close();
+    require(!stack.empty() || item.parent == none, "invalid clash preorder");
+    const Id parent = stack.empty() ? none : stack.back().group;
+    Frame frame{i, stack.empty() ? none : stack.back().test, none,
+                !stack.empty() && stack.back().migration};
+    if (auto test = std::get_if<ClashTest>(&item.clash)) {
+      require(parent == none, "unexpected test in result group");
+      auto settings = clash_rule_settings(*test, version);
+      frame.test = i;
+      frame.migration = settings.pair_rule != none && settings.merge_composites;
+    } else if (std::holds_alternative<ClashResultGroup>(item.clash)) {
+      frame.group = static_cast<Id>(out.groups.size());
+      out.groups.emplace_back().item = i;
+    } else if (auto result = std::get_if<ClashResult>(&item.clash)) {
+      auto &entry = out.results.emplace_back();
+      entry.item = i;
+      entry.test = frame.test;
+      entry.legacy_merge = frame.migration;
+      if (parent != none) {
+        ClashGroupSummary leaf;
+        leaf.representative = i;
+        leaf.result_count = 1;
+        leaf.status = result->normalized_status(version);
+        leaf.distance = result->distance;
+        for (size_t axis = 0; axis < 3; ++axis)
+          leaf.center[axis] =
+              (result->points[0][axis] + result->points[1][axis]) * 0.5;
+        if (valid_box(result->bounds))
+          leaf.bounds = result->bounds;
+        leaf.created = {F::common, result->created_time};
+        leaf.approved = common_field(result->approved_time);
+        leaf.resolved = common_field(result->resolved_time);
+        if (result->approved_by)
+          leaf.approved_by = {F::common, i};
+        if (result->assigned_to)
+          leaf.assigned_to = {F::common, i};
+        if (result->resolved_by)
+          leaf.resolved_by = {F::common, i};
+        leaf.simulation_type = {F::common, result->simulation.type};
+        leaf.simulation_name = {F::common, i};
+        if (result->simulation.type)
+          leaf.simulation_start = leaf.simulation_end = i;
+        if (result->run_test_type)
+          leaf.run_test_type = common_field(result->run_test_type);
+        else if (version >= 68 && options.localized_names)
+          leaf.run_test_type = common_field(clash_run_test_type(
+              *result, version, *options.localized_names));
+        else if (version >= 68)
+          leaf.run_test_type.state = F::incomplete;
+        append_issue(out.groups[parent], leaf, items, version);
+      }
+      continue; // results cannot own children
+    } else {
+      require(parent == none, "unexpected child of clash result group");
+      frame.test = none;
+      frame.migration = false;
+    }
+    stack.push_back(frame);
+  }
+  while (!stack.empty())
+    close();
+
+  // Native visitors run through siblings backwards on both passes. Do not
+  // use a result group's ID as part of the key: pairs can span groups.
+  std::unordered_map<PairKey, Id, PairHash> pairs;
+  std::vector<PairChoice> choices;
+  auto &rows = out.results;
+  for (size_t pos = rows.size(); pos-- > 0;) {
+    auto &row = rows[pos];
+    if (row.test == none)
+      continue;
+    auto a = resolve(owner, block, row.item, 0);
+    auto bside = resolve(owner, block, row.item, 1);
+    if (a.composite_path == none || bside.composite_path == none)
+      continue;
+    const auto &result = result_at(items, row.item);
+    if (result.normalized_status(version) > 4)
+      continue;
+    PairKey key{row.test, {a.node, a.model, a.composite_path},
+                {bside.node, bside.model, bside.composite_path}, {}};
+    if (key.a == key.b) {
+      row.status = P::same_composite;
+      continue;
+    }
+    if (key.b < key.a)
+      std::swap(key.a, key.b);
+    if (version >= 412) {
+      key.type = result.test_name;
+    } else if (version >= 68 && version < 301 && !result.test_name.empty()) {
+      if (!options.localized_names) {
+        row.status = P::missing_labels;
+        continue;
+      }
+      if (clash_run_test_type(result, version, *options.localized_names) == 4)
+        key.type = result.test_name;
+    }
+    auto [it, inserted] = pairs.try_emplace(key, static_cast<Id>(choices.size()));
+    const Id index = it->second;
+    row.representative = index; // temporary choice index until second pass
+    if (inserted) {
+      choices.push_back({static_cast<Id>(pos)});
+      row.status = P::unique;
+    } else {
+      auto &winner = choices[index].winner;
+      rows[winner].status = P::duplicate;
+      row.status = P::duplicate;
+      if (result.distance < result_at(items, rows[winner].item).distance)
+        winner = static_cast<Id>(pos);
+    }
+  }
+  for (auto &choice : choices) {
+    auto &winner = rows[choice.winner];
+    if (winner.status == P::duplicate)
+      winner.status = P::representative;
+    const auto &source = result_at(items, winner.item);
+    choice.status = source.normalized_status(version);
+    if (source.approved_time || source.approved_by)
+      choice.approval = winner.item;
+    if (source.assigned_to && !source.assigned_to->name.empty())
+      choice.assignment = winner.item;
+  }
+  for (size_t pos = rows.size(); pos-- > 0;) {
+    const auto &row = rows[pos];
+    if (row.status != P::duplicate)
+      continue;
+    auto &choice = choices[row.representative];
+    auto &status = choice.status;
+    const auto &source = result_at(items, row.item);
+    const auto incoming = source.normalized_status(version);
+    if (incoming == 3 && (status != 3 || choice.approval == none ||
+        source.approved_time.value_or(0) >
+            result_at(items, choice.approval).approved_time.value_or(0)))
+      choice.approval = row.item;
+    if (source.assigned_to && !source.assigned_to->name.empty())
+      choice.assignment = row.item;
+    if (incoming == 4 || status > incoming)
+      status = incoming;
+  }
+  for (auto &row : rows) {
+    if (row.representative == none)
+      continue;
+    const auto &choice = choices[row.representative];
+    row.representative = rows[choice.winner].item;
+    row.merged_status = choice.status;
+    row.approval_source = choice.approval;
+    row.assignment_source = choice.assignment;
+  }
+  return out;
+}
 } // namespace nwd
