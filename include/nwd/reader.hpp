@@ -2768,13 +2768,24 @@ struct NavigationSpeed {
 };
 struct CommentIds {
   uint64_t next = 0;
-  std::optional<uint64_t> second_counter;
+  std::optional<uint64_t> second_counter; // separate tag counter from version 86
+  uint64_t next_comment_id() const noexcept { return next; }
+  uint64_t next_tag_id() const noexcept { return second_counter.value_or(next); }
+};
+enum class SavedCommentStatus : int32_t {
+  new_comment = 0, active = 1, approved = 2, resolved = 3
 };
 struct SavedComment {
   std::string author, text;
   int64_t timestamp = 0; // source stream time, without timezone conversion
   uint64_t id = 0;
   int32_t status = 0;
+  // This field uses a different enumeration from ClashResult::status.
+  std::optional<SavedCommentStatus> named_status(uint32_t version) const noexcept {
+    if (version < 52 || status < 0 || status > 3)
+      return std::nullopt;
+    return static_cast<SavedCommentStatus>(status);
+  }
 };
 struct SchemaInstance {
   Id schema = none;
@@ -2953,8 +2964,19 @@ struct Redline {
   int32_t width = 0;
   std::array<double, 3> color{};
   std::optional<uint16_t> style; // source pattern, version >=409
+  // Raw [comment ID, tag ID]. Before version 86 only the first is stored.
   std::array<uint64_t, 2> tag_ids{};
-  uint32_t tag_extra = 0;
+  std::optional<uint64_t> comment_id() const noexcept {
+    if (type != RedlineType::tag)
+      return std::nullopt;
+    return tag_ids[0];
+  }
+  std::optional<uint64_t> tag_id(uint32_t version) const noexcept {
+    if (type != RedlineType::tag)
+      return std::nullopt;
+    return tag_ids[version >= 86 ? 1 : 0];
+  }
+  uint32_t tag_extra = 0; // reserved wire word, ignored in tag equality
   bool tag_position_flag = false, tag_bounds_flag = false;
   std::array<double, 3> tag_position{};
   std::array<double, 6> tag_bounds{};
@@ -3894,6 +3916,33 @@ struct ProductData {
   std::vector<SchemaDefinition> schemas;
   std::vector<ProductBlock> blocks; // one per Document::chunks() entry
 };
+struct AnnotationRef {
+  Id item = none, index = none; // original SavedItems item and list offset
+  bool operator==(const AnnotationRef &) const = default;
+};
+enum class AnnotationKind { comment, task_comment, tag };
+struct AnnotationLocation {
+  Id block = none;
+  AnnotationRef source;
+  AnnotationKind kind = AnnotationKind::comment;
+};
+// One ProductData only. Spans expose every occurrence, not a guessed target.
+// Only decoded blocks participate. Zero and absent IDs have no lookup entries.
+class SavedAnnotationIndex {
+  struct Impl;
+  std::shared_ptr<const Impl> impl_;
+
+public:
+  explicit SavedAnnotationIndex(const ProductData &,
+                                uint64_t max_records = 20000000);
+  std::span<const AnnotationLocation> comments(uint64_t comment_id) const;
+  std::span<const AnnotationLocation> tags_for_comment(uint64_t comment_id) const;
+  std::span<const AnnotationLocation> tags(uint64_t tag_id) const;
+  // Restrict to ordinary comments of the indicated item. A span of size
+  // greater than one is ambiguous, even when the text is identical.
+  std::span<const AnnotationLocation> local_comments(Id block, Id item,
+                                                     uint64_t comment_id) const;
+};
 struct EmbeddedResource {
   std::string name;
   uint32_t block_size_hint = 0;
@@ -4399,6 +4448,14 @@ struct ClashGroupSummary {
 enum class ClashPairStatus {
   unresolved, missing_labels, same_composite, unique, representative, duplicate
 };
+struct ClashAnnotations {
+  Id representative = none;
+  // Sources index the original SavedItems. Each list preserves order.
+  std::vector<AnnotationRef> comments, redlines;
+  // Duplicate items whose status transition requests a runtime comment.
+  // No synthetic comment, author, localized message or time is inserted.
+  std::vector<Id> reopened, auto_resolved;
+};
 struct ClashPairEntry {
   Id item = none, test = none, representative = none;
   ClashPairStatus status = ClashPairStatus::unresolved;
@@ -4407,16 +4464,21 @@ struct ClashPairEntry {
   // Normalized status after folding the identified pair in reverse tree order.
   std::optional<uint32_t> merged_status;
   Id approval_source = none, assignment_source = none; // after pair fold
+  Id viewpoint_source = none; // saved item, including a camera-less final view
+  Id annotations = none; // ClashAnalysis::annotations, shared by the pair
 };
 struct ClashAnalysis {
   // Ordered by original SavedItems item ID. Groups describe the saved tree.
   std::vector<ClashGroupSummary> groups;
   std::vector<ClashPairEntry> results;
+  std::vector<ClashAnnotations> annotations;
 };
 struct ClashAnalysisOptions {
   // Old NW9 streams retain custom type labels, but clear recognized ones.
   std::optional<std::array<std::string_view, 5>> localized_names;
   uint64_t max_items = 20000000;
+  bool include_annotations = false; // project duplicate pairs only
+  uint64_t max_annotations = 20000000; // input comments, redlines and transitions
 };
 class ClashPathIndex {
   struct Impl;

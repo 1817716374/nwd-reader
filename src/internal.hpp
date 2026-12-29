@@ -289,6 +289,8 @@ bool match_path_fields(const NwfPath &, const Model &, Id path,
 std::vector<Id> first_source_paths(const Model &);
 bool bind_override_map(NodeOverrides &, const Model &);
 bool bind_clash_map(SavedItems &, const Model &);
+void clash_annotations(const SavedItems &, uint32_t version,
+                       ClashAnalysis &, uint64_t budget);
 void bind_product_paths(ProductBlock &, std::string_view,
                         const std::vector<Model> &);
 Inflated inflate_one(std::span<const uint8_t> input, uint64_t limit,

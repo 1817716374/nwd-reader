@@ -410,7 +410,7 @@ struct PairHash {
 struct PairChoice {
   Id winner;
   uint32_t status = 0;
-  Id approval = none, assignment = none;
+  Id approval = none, assignment = none, view = none;
 };
 } // namespace
 
@@ -563,6 +563,8 @@ ClashAnalysis ClashPathIndex::analyze(Id owner, Id block,
       winner.status = P::representative;
     const auto &source = result_at(items, winner.item);
     choice.status = source.normalized_status(version);
+    if (items[winner.item].view)
+      choice.view = winner.item;
     if (source.approved_time || source.approved_by)
       choice.approval = winner.item;
     if (source.assigned_to && !source.assigned_to->name.empty())
@@ -575,15 +577,25 @@ ClashAnalysis ClashPathIndex::analyze(Id owner, Id block,
     auto &choice = choices[row.representative];
     auto &status = choice.status;
     const auto &source = result_at(items, row.item);
-    const auto incoming = source.normalized_status(version);
-    if (incoming == 3 && (status != 3 || choice.approval == none ||
-        source.approved_time.value_or(0) >
-            result_at(items, choice.approval).approved_time.value_or(0)))
-      choice.approval = row.item;
-    if (source.assigned_to && !source.assigned_to->name.empty())
+    // Each duplicate receives the running representative, then the merged
+    // duplicate is assigned back to the representative. Operand order matters.
+    const auto destination = source.normalized_status(version);
+    const bool copy_approval =
+        status == 3 &&
+        (destination != 3 ||
+         (choice.approval != none &&
+          result_at(items, choice.approval).approved_time.value_or(0) >
+              source.approved_time.value_or(0)));
+    if (!copy_approval)
+      choice.approval =
+          source.approved_time || source.approved_by ? row.item : none;
+    if (choice.assignment == none && source.assigned_to &&
+        !source.assigned_to->name.empty())
       choice.assignment = row.item;
-    if (incoming == 4 || status > incoming)
-      status = incoming;
+    if (choice.view == none || !(items[choice.view].view->parts & 1))
+      choice.view = items[row.item].view ? row.item : none;
+    if (destination != 4 && destination > status)
+      status = destination;
   }
   for (auto &row : rows) {
     if (row.representative == none)
@@ -593,7 +605,12 @@ ClashAnalysis ClashPathIndex::analyze(Id owner, Id block,
     row.merged_status = choice.status;
     row.approval_source = choice.approval;
     row.assignment_source = choice.assignment;
+    row.viewpoint_source = choice.view;
+    if (options.include_annotations && row.status == P::duplicate)
+      row.annotations = choice.winner; // temporary row index for projection
   }
+  if (options.include_annotations)
+    detail::clash_annotations(*saved, version, out, options.max_annotations);
   return out;
 }
 } // namespace nwd

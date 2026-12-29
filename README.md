@@ -1012,6 +1012,20 @@ For a decoded saved-items block, call `auto analysis = index.analyze(owner, bloc
 - `results` 在每项测试内按类型字符串和无序的复合对象对比较，保留引用出现身份。最小距离相同时取树中末项。合并状态和批准、分配来源是推导值，只有 `legacy_merge` 表示旧规则触发了合并。版本 68–300 的非空旧标签需要 `localized_names`，否则标记 `missing_labels`。缺失或不确定的路径不会参与配对。
 - `results` compares unordered composite pairs within each test using the effective type string and occurrence identity. The last item wins minimum-distance ties. Merged status and approval/assignment sources describe a projected fold. Only `legacy_merge` indicates migration triggered by a legacy rule. Supply `localized_names` for nonempty legacy labels in versions 68–300 or expect `missing_labels`. Missing or ambiguous paths do not participate.
 
+**评论与红线 / Comments and redlines**
+
+`SavedAnnotationIndex annotations(products)` 索引一个文件中已解码的保存项块。用 `comments(id)`、`tags_for_comment(id)`、`tags(tag_id)` 查询所有出现位置。返回的范围由索引持有。每条位置包含块、保存项、列表类型及列表下标。普通评论和 TimeLiner 任务评论分开记录。用 `local_comments(block, item, id)` 限定到同一保存项的普通评论。空结果或多个候选都不能确定唯一关联。零编号的记录仍保存在源列表中。评论状态请用 `SavedComment::named_status(version)`，其枚举与碰撞状态不同。
+
+Build `SavedAnnotationIndex annotations(products)` for one file. Use `comments(id)`, `tags_for_comment(id)` and `tags(tag_id)` to get index-owned spans of all occurrences in decoded saved-item blocks. Locations identify the block, item, list kind and offset. TimeLiner task comments have a separate kind. Use `local_comments(block, item, id)` for ordinary comments on one item. Only a single candidate identifies a unique local match. Zero IDs remain in the source lists and are excluded from lookup. `SavedComment::named_status(version)` uses the comment-specific enum.
+
+标签的 `comment_id()` 和 `tag_id(version)` 分别对应评论编号和标签编号。版本 86 前二者共用一个字段，`CommentIds::next_comment_id()` 与 `next_tag_id()` 也共用一个计数器。标签三维包围盒从版本 51 开始保存。原始字段仍可分别检查。
+
+A tag's `comment_id()` and `tag_id(version)` share a stored ID before version 86. The same version boundary applies to `CommentIds::next_comment_id()` and `next_tag_id()`. Tag bounds are stored from version 51. The raw fields remain available.
+
+重复碰撞结果可通过 `viewpoint_source` 追溯视点。打开 `ClashAnalysisOptions::include_annotations` 后，检查每行的 `annotations != none`，再读取 `analysis.annotations[row.annotations]`。同一对结果共享一份评论和红线来源列表。列表保留首个来源内的重复项，跨来源按字段比较。标签比较检查包围盒有效标记，忽略坐标和保留字。`reopened` 和 `auto_resolved` 分别列出重新打开和自动解决时会请求生成运行时评论的条目。文件中没有的文字、时间和作者不会被补写。
+
+For duplicate pairs, `viewpoint_source` identifies the selected view. With `ClashAnalysisOptions::include_annotations` enabled, check `row.annotations != none` before reading `analysis.annotations[row.annotations]`. Each pair shares one projection of comment and redline sources. Equal records from the first contributing list retain their separate indices. Later lists are compared by value. Tag equality uses the bounds validity flag and ignores the bounds coordinates and reserved word. `reopened` and `auto_resolved` identify items whose transitions request a runtime comment. Generated text, timestamps and authors are omitted.
+
 当前动画返回一个隐含类型为 1 的保存项根及其子项。`TimeLinerClock` 提供模拟时钟。`TimeLinerSimulation` 的 `times`、`integers`、`booleans` 和 `strings` 分别按类型保留原值；`ordered_fields` 中每个 `{kind, index}` 指向对应数组的位置，可据此还原不同类型字段的原始交错顺序。`animation_path` 对应的 `animation_path` 项使用索引 0。枚举 `TimeLinerFieldKind` 标识字段类型。时间与枚举保留源值，模拟设置中的部分字段语义仍需解释。
 
 ```cpp

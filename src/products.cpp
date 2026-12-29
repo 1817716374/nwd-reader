@@ -328,9 +328,11 @@ Redline redline(Cursor &r, uint32_t version, const Options &options) {
   for (auto &x : v.color)
     x = r.read<double>();
   if (v.type == RedlineType::tag) {
-    v.tag_bounds_flag = boolean();
-    for (auto &x : v.tag_bounds)
-      x = r.read<double>();
+    if (version >= 51) {
+      v.tag_bounds_flag = boolean();
+      for (auto &x : v.tag_bounds)
+        x = r.read<double>();
+    }
     if (version >= 86)
       v.tag_ids[1] = r.u64();
   }
@@ -1047,7 +1049,7 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     return;
   }
   if (version < 82 && version != 72 && kind != "LcOpShadOverridesElement" &&
-      kind != "LcOpClashElement" &&
+      kind != "LcOpClashElement" && kind != "LcOpNextCommentIdElement" &&
       !(kind == "LcOpNwdSpatialHierarchy" && version >= 28))
     throw Unsupported("product version not validated below 82");
   if (kind == "LcOpClashElement" && version > 450)
