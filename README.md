@@ -338,7 +338,21 @@ if (identity.status == nwd::NodeGuidStatus::resolved) {
 
 状态区分 `no_index`（源值为0）、`missing_store`（缺少仓库或未启用产品读取）、`unavailable_store`（仓库未完整解码）、`ambiguous_store`（重复命名空间或仓库块）和 `index_out_of_range`。全零GUID仍是有效保存记录。相同GUID不代表同一个路径出现，不能据此合并实例。
 
-`node_guid_index(object)` 返回原始索引；`guid_attribute(object)` 返回type180属性中的GUID，其他类型返回空optional。GUID保留小端源布局：前4、2、2字节为三个整数域，最后8字节保持顺序。接口不执行应用运行时的模型重挂接、GUID重生成或独立对象属性回退；跨模块业务身份仍须分别核对。
+`node_guid_index(object)` 返回原始索引；`guid_attribute(object)` 返回type180属性中的GUID，其他类型返回空optional。GUID保留小端源布局：前4、2、2字节为三个整数域，最后8字节保持顺序。查询保留文件内的身份，不执行运行时的模型重挂接或 GUID 重生成。
+
+`NodePathIndex` 可按图号和对象号反查节点的所有路径，结果按模型路径编号升序排列。独立层级图中的分区根引用由 `canonical()` 映射到分区图的根对象。模型必须已加载结构树，使用期间应保持不变。返回的路径视图借用索引存储。
+
+```cpp
+const auto& model = scene.models.at(model_id);
+nwd::NodePathIndex occurrences(model);
+auto ref = nwd::path_reference(model, path_id);
+auto paths = occurrences.paths(ref);
+auto node = identities.resolve_node(model_id, ref, occurrences);
+```
+
+`resolve_node()` 也接受从对象图取得的 `Reference`。仅当节点没有逻辑路径且索引为零时，才读取首个类型 180 属性，`attribute` 保留其图号和对象号。独立节点有正索引时返回 `detached_index`。对象查询按值返回可选的 GUID，路径查询仍借用仓库记录。
+
+Use `NodePathIndex::paths(ref)` to list every logical occurrence in ascending path ID order. Keep the model and index alive and unchanged while using a returned span. `NodeGuidIndex::resolve_node()` returns a value and retains the source store block or attribute reference. Only an unindexed node with no logical occurrence can use its first GUID attribute. A detached node with a positive index returns `detached_index`. Equal GUIDs do not imply a shared occurrence.
 
 ### 保存对象之间的名称引用
 

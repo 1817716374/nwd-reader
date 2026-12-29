@@ -1566,6 +1566,8 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
   bool run_paths = false;
   auto counts = GraphReader(hierarchy, model.graphs[1], 1, version, options)
                     .hierarchy(legacy, run_paths);
+  // GraphReader::hierarchy reserves slot zero for the partition wire ID.
+  model.hierarchy_root_alias = 0;
   require(run_paths || model.instances.empty(),
           "fragments require a populated run path table");
   if (!counts.empty()) {
@@ -2069,21 +2071,30 @@ metadata_protein_material_asset_candidates(const Model &model) {
     }
   }
 
-  if (model.hierarchy_graph < model.graphs.size()) {
+  if (!model.paths.empty() && model.hierarchy_graph < model.graphs.size()) {
+    // The partition owns path zero even when the separate hierarchy uses
+    // the same number for its placeholder. Inline layouts share one graph.
+    const auto root = !model.graphs[0].roots.empty()
+                          ? path_reference(model, 0)
+                          : Reference{model.hierarchy_graph, model.paths[0].object};
     std::unordered_map<Id, std::vector<std::pair<size_t, size_t>>> owner_paths;
     for (size_t candidate = 0; candidate < result.size(); ++candidate)
       for (size_t owner = 0; owner < result[candidate].owners.size(); ++owner) {
-        const auto &reference = result[candidate].owners[owner].object;
-        if (reference.graph == model.hierarchy_graph)
-          owner_paths[reference.object].emplace_back(candidate, owner);
+        auto &binding = result[candidate].owners[owner];
+        const auto &ref = binding.object;
+        if (ref.graph == root.graph && ref.object == root.object)
+          binding.paths.push_back(0);
+        if (ref.graph == model.hierarchy_graph)
+          owner_paths[ref.object].emplace_back(candidate, owner);
       }
-    for (Id path = 0; path < model.paths.size(); ++path) {
-      const auto found = owner_paths.find(model.paths[path].object);
-      if (found == owner_paths.end())
-        continue;
-      for (const auto &[candidate, owner] : found->second)
-        result[candidate].owners[owner].paths.push_back(path);
-    }
+    if (!owner_paths.empty())
+      for (Id path = 1; path < model.paths.size(); ++path) {
+        const auto found = owner_paths.find(model.paths[path].object);
+        if (found == owner_paths.end())
+          continue;
+        for (const auto &[candidate, owner] : found->second)
+          result[candidate].owners[owner].paths.push_back(path);
+      }
   }
   return result;
 }

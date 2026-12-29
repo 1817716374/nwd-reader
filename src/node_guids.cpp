@@ -25,6 +25,57 @@ std::optional<std::array<uint8_t, 16>> guid_attribute(const Object &object) {
   std::memcpy(guid.data(), object.bytes.data(), guid.size());
   return guid;
 }
+NodePathIndex::NodePathIndex(const Model &model) : model_(&model) {
+  using detail::require;
+  require(!model.paths.empty() && model.paths.size() < none &&
+              model.paths.front().parent == none,
+          "node path index requires a loaded hierarchy");
+  root_ = path_reference(model, 0);
+  require(resolve_object(model, root_).type == 32, "invalid partition root");
+  require(model.hierarchy_graph < model.graphs.size(), "missing hierarchy graph");
+  const auto n = model.graphs[model.hierarchy_graph].objects.size();
+  require(n < none, "node path index object limit");
+  if (model.hierarchy_root_alias != none) {
+    const Reference alias{model.hierarchy_graph, model.hierarchy_root_alias};
+    require(alias.graph != root_.graph && resolve_object(model, alias).type == 32,
+            "invalid hierarchy root alias");
+  }
+  // Keep the one partition root out of the child table. Count, prefix sum
+  // and fill backwards, reusing the end offsets as insertion cursors.
+  offsets_.resize(n + 1);
+  for (size_t i = 1; i < model.paths.size(); ++i) {
+    const auto &p = model.paths[i];
+    require(p.parent < i && p.object < n &&
+                p.object != model.hierarchy_root_alias &&
+                (model.hierarchy_graph != root_.graph || p.object != root_.object),
+            "invalid node path");
+    ++offsets_[p.object];
+  }
+  for (size_t i = 1; i <= n; ++i)
+    offsets_[i] += offsets_[i - 1];
+  paths_.resize(model.paths.size() - 1);
+  for (size_t i = model.paths.size(); i-- > 1;)
+    paths_[--offsets_[model.paths[i].object]] = static_cast<Id>(i);
+}
+Reference NodePathIndex::canonical(Reference object) const {
+  (void)resolve_object(*model_, object);
+  if (object.graph == model_->hierarchy_graph &&
+      object.object == model_->hierarchy_root_alias)
+    return root_;
+  return object;
+}
+std::span<const Id> NodePathIndex::paths(Reference object) const {
+  object = canonical(object);
+  if (object.graph == root_.graph && object.object == root_.object)
+    return {&root_path_, 1};
+  if (object.graph != model_->hierarchy_graph)
+    return {};
+  const auto id = object.object;
+  return std::span(paths_).subspan(offsets_[id], offsets_[id + 1] - offsets_[id]);
+}
+size_t NodePathIndex::storage_bytes() const {
+  return (offsets_.size() + paths_.size()) * sizeof(Id);
+}
 struct NodeGuidIndex::Impl {
   struct Binding {
     NodeGuidStatus status = NodeGuidStatus::missing_store;
@@ -103,6 +154,43 @@ NodeGuidResult NodeGuidIndex::resolve(Id model, Id path) const {
       result.status = NodeGuidStatus::index_out_of_range;
     else
       result.guid = &binding.store->guids[*index - 1];
+  }
+  return result;
+}
+ObjectGuidResult NodeGuidIndex::resolve_node(Id model, Reference object,
+                                              const NodePathIndex &paths) const {
+  using detail::require;
+  require(impl_ && model < impl_->bindings.size(), "GUID model outside scene");
+  const auto &m = impl_->scene->models[model];
+  require(paths.model_ == &m, "node path index belongs to another model");
+  const auto occurrences = paths.paths(object);
+  ObjectGuidResult result;
+  if (!occurrences.empty()) {
+    const auto bound = resolve(model, occurrences.front());
+    result.status = bound.status;
+    result.index = bound.index;
+    result.block = bound.block;
+    if (bound.guid)
+      result.guid = *bound.guid;
+    return result;
+  }
+  const auto &node = resolve_object(m, object);
+  const auto index = node_guid_index(node);
+  require(index.has_value(), "GUID object does not name a node");
+  result.index = *index;
+  if (*index) {
+    result.status = NodeGuidStatus::detached_index;
+    return result;
+  }
+  for (auto ref : node.attributes) {
+    if (ref.object == none)
+      continue;
+    if (auto guid = guid_attribute(resolve_object(m, ref))) {
+      result.guid = guid;
+      result.attribute = ref;
+      result.status = NodeGuidStatus::resolved;
+      break;
+    }
   }
   return result;
 }

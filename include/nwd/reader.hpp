@@ -2503,6 +2503,8 @@ struct Model {
   // arrays, concatenated before nulls are skipped for the native slot table.
   std::vector<Id> null_fragment_positions;
   uint32_t fragment_version = 448; // source format, modern for synthetic models
+  // Object in the separate hierarchy graph referencing the partition root.
+  Id hierarchy_root_alias = none;
 };
 constexpr FragmentFlags fragment_flags(const Model &model, const Instance &i) {
   return fragment_flags(i.flags, model.fragment_version);
@@ -4365,13 +4367,31 @@ std::optional<uint32_t> node_guid_index(const Object &object);
 // on disk). Non-GUID attributes return nullopt; malformed payloads throw.
 std::optional<std::array<uint8_t, 16>> guid_attribute(const Object &object);
 
+// Reverse lookup for a loaded logical hierarchy. The model must remain alive
+// and unchanged. The returned span borrows storage from this index.
+class NodePathIndex {
+  const Model *model_;
+  Reference root_;
+  Id root_path_ = 0;
+  std::vector<Id> offsets_, paths_;
+  friend class NodeGuidIndex;
+
+public:
+  explicit NodePathIndex(const Model &model);
+  NodePathIndex(Model &&) = delete;
+  Reference canonical(Reference object) const;
+  std::span<const Id> paths(Reference object) const;
+  size_t storage_bytes() const;
+};
+
 enum class NodeGuidStatus {
   resolved,
   no_index,
   missing_store,
   unavailable_store,
   ambiguous_store,
-  index_out_of_range
+  index_out_of_range,
+  detached_index // positive index but no logical path to a store
 };
 struct NodeGuidResult {
   NodeGuidStatus status = NodeGuidStatus::no_index;
@@ -4379,12 +4399,20 @@ struct NodeGuidResult {
   Id block = none;    // Scene.products block, when uniquely identified
   const std::array<uint8_t, 16> *guid = nullptr; // borrowed, only if resolved
 };
+// A value result for object queries. A resolved GUID comes from either a
+// store block or the first GUID attribute on an unindexed detached node.
+struct ObjectGuidResult {
+  NodeGuidStatus status = NodeGuidStatus::no_index;
+  uint32_t index = 0;
+  Id block = none;
+  Reference attribute;
+  std::optional<std::array<uint8_t, 16>> guid;
+};
 // Binds serialized node indices to the same model namespace's GuidStore.
 // The Scene, its products and models must stay alive and unchanged. Duplicate
 // namespaces are ambiguous. Inline partitions share the outer serialized
-// model's store, including indexed roots. No GUID copies or deduplication.
-// This does not execute the application's detached-node attribute fallback,
-// generate GUIDs, or equate node identity with a unique path occurrence.
+// model's store, including indexed roots. Path queries borrow GUIDs and
+// never fall back to attributes. Equal GUIDs do not merge occurrences.
 class NodeGuidIndex {
   struct Impl;
   std::shared_ptr<const Impl> impl_;
@@ -4393,5 +4421,7 @@ public:
   explicit NodeGuidIndex(const Scene &scene);
   NodeGuidIndex(Scene &&) = delete;
   NodeGuidResult resolve(Id model, Id path) const;
+  ObjectGuidResult resolve_node(Id model, Reference object,
+                                const NodePathIndex &paths) const;
 };
 } // namespace nwd
