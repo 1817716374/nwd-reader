@@ -981,6 +981,20 @@ for (std::size_t i = 0; i < data.blocks.size(); ++i) {
 
 `SavedItems.objects` 保留共享名称和视点覆盖对象；选择记录的 `path_links` 是源PathLink标识，必须结合下述模型绑定或项目绑定接口使用，不能当成ObjectGraph或NWF路径索引。`SavedItem.complete` 表示该保存项布局及子项已读完，部分块中仍可能有成功读取的前序项。旋转、时间、枚举和未命名字段保留文件值，不自动执行搜索、动画或施工仿真。
 
+**动画与视点动画 / Animator and viewpoint animations**
+
+对于已解码的 `LcAnSavedAnimationsElement`，调用 `auto rows = nwd::analyze_animation(saved, products.version);`。结果和 `saved.items` 一一对应。类型 33、35 的目录会写两次子项列表，加载时第二份取代第一份，即使第二份为空。原始记录保留在 `child_list` 0 和 1 中。按 `rows[i].loaded` 筛选有效项，`SavedItemPathIndex` 按相同规则查找脚本、TimeLiner 等保存的名称路径。
+
+For a decoded `LcAnSavedAnimationsElement`, call `auto rows = nwd::analyze_animation(saved, products.version);`. Each entry maps to the same index in `saved.items`. Folder types 33 and 35 serialize their children twice. Loading the second list replaces the first even if the second is empty. Both copies retain their original `child_list` (0 or 1). Filter by `rows[i].loaded`. `SavedItemPathIndex` uses the same rule for names referenced by scripts, TimeLiner and other saved paths.
+
+`scene`、`track`、`final_keyframe` 和 `center_source` 均为本块内下标，缺失为 `nwd::none`。末帧取时间严格大于零的最大值，同值取保存顺序中的第一项。缺少中心时，选择轨道可用保存顺序中首个有效中心作为传播来源。可选的 `duration` 考虑往返播放和场景指定的有限结束时间，无限播放标志 `infinite` 单独保留。该查询只读取记录，不执行动画。
+
+`scene`, `track`, `final_keyframe` and `center_source` are block-local item indices or `nwd::none`. The final key has the greatest strictly positive time, with ties going to the first saved occurrence. Missing selection centers can inherit the first loaded center in saved order. Optional `duration` accounts for ping-pong and a finite scene end time. Inspect `infinite` separately. Analysis does not play the animation.
+
+`SavedItem::animator_flags()` 返回启用、循环、往返和其他位。选择关键帧的 `elements_used(version)` 返回加载后的通道，`ignored_flags(version)` 返回布局未使用的位。版本 115 前的单位旋转与零中心占位值、非有限透明度仍可从原字段读取。类型 1 的视点动画请用 `view_animation()`，它提供平滑模式、原生循环位和 COM 对整个标志字的判断。未识别的平滑模式仍保留在 `animation_mode` 中。
+
+`SavedItem::animator_flags()` reports active, looped, ping-pong and remaining bits. On selection frames, `elements_used(version)` reports the loaded channels and `ignored_flags(version)` reports bits unused by that layout. Raw values retain pre-115 identity rotations and zero centers as well as nonfinite opacity. For type 1 viewpoint animations, use `view_animation()` for smoothing, the native loop bit and the COM whole-word comparison. Unknown smoothing values remain in `animation_mode`.
+
 碰撞数据通过 `SavedItem.clash` 访问：`ClashTest` 返回选择、容差、规则与运行配置；`ClashResult` 返回距离、两侧位置、包围盒、状态、审批信息和模拟事件；`ClashResultGroup` 保留结果分组。组的子项使用 `SavedItem.parent` 关联。`SavedItems.source_references` 提供保存的模型来源，缓存属性与规则参数共用 `SavedItems.objects`。`legacy_clash` 标识旧容器，旧状态枚举保持源值；结果中的 `test_name` 是测试类型或自定义标签，与保存项的 `name` 分开使用。PathLink 和备用 PathLink 保留原始编号，调用方不能直接把它们当作模型路径索引。
 
 旧版碰撞块按文件版本读取。版本 68 前的测试选项保存在 `ClashTest::legacy_options`，包括未命名的原始枚举、忽略规则和两侧选择。版本 8–59 的独立定位信息可交给 `SelectionSetIndex::resolve()`。版本 76 起 `primitive_flags` 保留原始位，`effective_primitives(side)` 返回有效的低三位掩码。通过 `ClashResult::normalized_status(version)` 可将版本 113 前的结果状态映射到后续枚举，同时保留 `status` 原值。

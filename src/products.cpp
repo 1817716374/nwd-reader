@@ -255,8 +255,9 @@ AnimationKeyFrame keyframe(Cursor &r, uint32_t type, uint32_t version) {
         read_clip_planes(r, v.clip_planes, v.clip_set, version);
   else {
     v.flags = r.u32();
-    if (v.flags & ~127u)
-      throw Unsupported("animation keyframe flags");
+    // Known readers consume only the defined channels. Keep every raw bit.
+    if (version > 450 && v.ignored_flags(version))
+      throw Unsupported("animation keyframe flags in future version");
     auto read = [&](auto &field) {
       for (auto &x : field.emplace())
         x = r.read<double>();

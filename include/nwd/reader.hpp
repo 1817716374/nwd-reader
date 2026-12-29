@@ -2994,6 +2994,12 @@ struct AnimationKeyFrame {
   std::vector<ViewFields> clip_planes;
   ViewFields clip_set;
   std::optional<uint32_t> clip_declared_plane_count;
+  // Selection frames only. The raw flags and optional fields stay unchanged.
+  uint32_t ignored_flags(uint32_t wire_version) const noexcept {
+    return flags & ~(wire_version < 115 ? 0x1fu : 0x7fu);
+  }
+  // Bit mask after loading, before any track-level center propagation.
+  uint32_t elements_used(uint32_t wire_version) const noexcept;
   // Uses the containing document's wire version; absent clipping stays absent.
   std::optional<LoadedClipSet> loaded_clipping(uint32_t wire_version,
                                                ClipLoadProfile) const;
@@ -3196,6 +3202,17 @@ struct SavedLight {
       none; // SavedItems.objects, type 27; asset reference in that object
   std::array<double, 3> position{}, target{};
 };
+enum class ViewAnimationSmoothing : uint32_t { linear = 0, sync = 1, spline = 2 };
+struct ViewAnimationSettings {
+  bool looped = false; // native flag bit 0
+  bool com_looped = false; // the COM getter tests the entire word against 1
+  uint32_t other_bits = 0;
+  std::optional<ViewAnimationSmoothing> smoothing;
+};
+struct AnimationGroupFlags {
+  bool active = false, looped = false, ping_pong = false;
+  uint32_t other_bits = 0;
+};
 struct SavedItem {
   // Saved item80: SavedItems.objects, type182 before wire443, type185 from443.
   Id material_asset = none;
@@ -3226,6 +3243,30 @@ struct SavedItem {
   uint32_t redline_count = 0, element_record_count = 0;
   std::vector<Id> element_records; // SavedItems.objects, type 89
   std::vector<Redline> redlines;
+  // Saved viewpoint animations and the current view animation use type 1.
+  std::optional<ViewAnimationSettings> view_animation() const noexcept {
+    if (type != 1)
+      return std::nullopt;
+    ViewAnimationSettings settings;
+    settings.looped = (animation_flags & 1) != 0;
+    settings.com_looped = animation_flags == 1;
+    settings.other_bits = animation_flags & ~1u;
+    if (animation_mode <= 2)
+      settings.smoothing = static_cast<ViewAnimationSmoothing>(animation_mode);
+    return settings;
+  }
+  // Folders serialize the same child collection twice. The last read wins
+  // even when its count is zero. Both copies remain in SavedItems::items.
+  uint32_t loaded_child_list() const noexcept {
+    return type == 33 || type == 35 ? 1u : 0u;
+  }
+  std::optional<AnimationGroupFlags> animator_flags() const noexcept {
+    if (type < 32 || type > 38 || type == 34)
+      return std::nullopt;
+    return AnimationGroupFlags{bool(animation_flags & 1),
+                               bool(animation_flags & 2),
+                               bool(animation_flags & 4), animation_flags & ~7u};
+  }
 };
 struct CachedReference {
   std::string name, path;
@@ -3306,7 +3347,28 @@ struct SavedItems {
   // Parallel to legacy_clash_map->paths after scene binding. The wire
   // IDs never change. Missing, null and ambiguous targets stay none.
   std::vector<Id> legacy_clash_targets;
+  // Direct membership only. The parent itself may have been superseded.
+  bool in_loaded_list(const SavedItem &item) const {
+    return item.child_list ==
+           (item.parent == none ? 0u : items.at(item.parent).loaded_child_list());
+  }
 };
+// One entry per SavedItems::items slot. All IDs refer to the original block.
+struct AnimationItemInfo {
+  bool loaded = false; // not superseded by a later folder list
+  Id scene = none; // closest loaded scene, including self
+  Id track = none; // track itself or the direct owner of a compatible frame
+  Id final_keyframe = none; // first greatest strictly positive time in subtree
+  // Selection track: first explicit loaded center in saved order.
+  // Selection frame: own center or the source for implicit propagation.
+  Id center_source = none;
+  // Tracks and groups, ignoring infinite playback. A finite scene end time
+  // takes precedence. Invalid children or times can leave this unavailable.
+  std::optional<double> duration;
+};
+// Analyze a decoded Animator block without sorting or copying frame payloads.
+std::vector<AnimationItemInfo> analyze_animation(
+    const SavedItems &, uint32_t wire_version, uint64_t max_items = 20000000);
 // ElementItemPath separates names with LF, not slash. Empty components are
 // significant; an entirely empty path denotes the element's implicit root.
 std::vector<std::string> split_saved_item_path(std::string_view,

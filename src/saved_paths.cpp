@@ -124,7 +124,7 @@ SavedItemPathIndex::SavedItemPathIndex(const ProductData &products,
       detail::require(item.name.find('\0') == item.name.npos &&
                           (!item.name_is_null || item.name.empty()),
                       "saved path index invalid name");
-      if (item.child_list != 0 ||
+      if (!saved->in_loaded_list(item) ||
           (item.parent != none && !visible[item.parent]))
         continue;
       visible[id] = true;
