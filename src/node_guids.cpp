@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "guid_store.hpp"
 #include <map>
 namespace nwd {
 std::optional<uint32_t> node_guid_index(const Object &object) {
@@ -76,56 +77,59 @@ std::span<const Id> NodePathIndex::paths(Reference object) const {
 size_t NodePathIndex::storage_bytes() const {
   return (offsets_.size() + paths_.size()) * sizeof(Id);
 }
-struct NodeGuidIndex::Impl {
-  struct Binding {
-    NodeGuidStatus status = NodeGuidStatus::missing_store;
-    Id block = none;
-    const GuidStore *store = nullptr;
-  };
-  const Scene *scene = nullptr;
-  std::vector<Binding> bindings;
-};
-NodeGuidIndex::NodeGuidIndex(const Scene &scene) {
-  using detail::require;
-  auto out = std::make_shared<Impl>();
-  out->scene = &scene;
+std::vector<detail::GuidScope>
+detail::guid_scopes(const Scene &scene, std::span<const Chunk> chunks) {
   require(scene.models.size() < none, "GUID model limit");
-  out->bindings.resize(scene.models.size());
+  std::vector<GuidScope> bindings(scene.models.size());
   std::map<std::string_view, Id, std::less<>> models;
   for (Id m = 0; m < scene.models.size(); ++m) {
     const auto &model = scene.models[m];
-    auto &binding = out->bindings[m];
+    auto &binding = bindings[m];
     auto [it, inserted] = models.try_emplace(model.name, m);
     if (!inserted) {
       binding.status = NodeGuidStatus::ambiguous_store;
-      out->bindings[it->second].status = NodeGuidStatus::ambiguous_store;
+      bindings[it->second].status = NodeGuidStatus::ambiguous_store;
     }
   }
+  require(chunks.size() < none, "GUID block limit");
+  for (Id b = 0; b < chunks.size(); ++b) {
+    const auto chunk = std::string_view(chunks[b].name);
+    const auto split = chunk.rfind('\\');
+    const auto kind = split == chunk.npos ? chunk : chunk.substr(split + 1);
+    if (kind != "LcOpGuidStore")
+      continue;
+    const auto scope =
+        split == chunk.npos ? std::string_view{} : chunk.substr(0, split);
+    const auto it = models.find(scope);
+    if (it == models.end())
+      continue;
+    auto &binding = bindings[it->second];
+    if (binding.status == NodeGuidStatus::ambiguous_store)
+      continue;
+    if (binding.block != none) {
+      binding = {NodeGuidStatus::ambiguous_store, none};
+      continue;
+    }
+    binding.block = b;
+  }
+  return bindings;
+}
+struct NodeGuidIndex::Impl {
+  const Scene *scene = nullptr;
+  std::vector<detail::GuidScope> bindings;
+};
+NodeGuidIndex::NodeGuidIndex(const Scene &scene) {
+  auto out = std::make_shared<Impl>();
+  out->scene = &scene;
   if (scene.products) {
     const auto &products = *scene.products;
-    require(products.chunks.size() == products.blocks.size(),
-            "GUID product chunk table mismatch");
-    require(products.blocks.size() < none, "GUID block limit");
-    for (Id b = 0; b < products.blocks.size(); ++b) {
-      const auto chunk = std::string_view(products.chunks[b].name);
-      const auto split = chunk.rfind('\\');
-      const auto kind = split == chunk.npos ? chunk : chunk.substr(split + 1);
-      if (kind != "LcOpGuidStore")
+    detail::require(products.chunks.size() == products.blocks.size(),
+                    "GUID product chunk table mismatch");
+    out->bindings = detail::guid_scopes(scene, products.chunks);
+    for (auto &binding : out->bindings) {
+      if (binding.block == none)
         continue;
-      const auto scope =
-          split == chunk.npos ? std::string_view{} : chunk.substr(0, split);
-      const auto it = models.find(scope);
-      if (it == models.end())
-        continue;
-      auto &binding = out->bindings[it->second];
-      if (binding.status == NodeGuidStatus::ambiguous_store)
-        continue;
-      if (binding.block != none) {
-        binding = {NodeGuidStatus::ambiguous_store, none, nullptr};
-        continue;
-      }
-      binding.block = b;
-      const auto &block = products.blocks[b];
+      const auto &block = products.blocks[binding.block];
       binding.store = std::get_if<GuidStore>(&block.value);
       binding.status =
           block.status == ProductStatus::decoded && binding.store
@@ -133,7 +137,8 @@ NodeGuidIndex::NodeGuidIndex(const Scene &scene) {
                                         : NodeGuidStatus::missing_store)
               : NodeGuidStatus::unavailable_store;
     }
-  }
+  } else
+    out->bindings = detail::guid_scopes(scene, {});
   impl_ = std::move(out);
 }
 NodeGuidResult NodeGuidIndex::resolve(Id model, Id path) const {

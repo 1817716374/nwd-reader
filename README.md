@@ -320,6 +320,10 @@ for (const auto& item : saved.items) { // saved 是 nwd::SavedItems
 
 ### 节点 GUID
 
+当 NWF 的变换、材质等路径带有节点 GUID 时，`load_project()` 默认按需读取并复用所引用模型的 GUID 仓库。此时 `ProjectSource.products` 和 `Scene.products` 仍为空。如需在导入后查询仓库和其他产品块，请启用 `ProjectOptions.reader.products`。
+
+For NWF core overrides with a node GUID, `load_project()` reads and caches the required store on demand. With the default settings this cache is local to the import. Enable `ProjectOptions.reader.products` to retain product blocks for subsequent queries.
+
 开启 `Options.products` 后，`NodeGuidIndex` 可按模型编号和路径编号查询节点的 GUID：
 
 ```cpp

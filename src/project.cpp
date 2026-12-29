@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "guid_store.hpp"
 #include "xref_string.hpp"
 #include <cctype>
 #include <fstream>
@@ -284,6 +285,13 @@ class Loader {
   // sibling sheet: keep its selectors visible as unresolved.
   std::vector<std::vector<bool>> inactive_products;
   std::map<Id, std::unique_ptr<NodeGuidIndex>> node_guid_indices;
+  // NWF core transforms and materials can reference GUIDs even when
+  // optional product decoding is disabled. Decode each needed scope once.
+  struct CoreGuids {
+    std::vector<GuidScope> scopes;
+    std::map<Id, GuidStore> stores;
+  };
+  std::map<Id, CoreGuids> core_guids;
   std::set<Id> active;
   std::map<std::pair<Id, Id>, ModelIndex> model_indices;
   std::unordered_multimap<size_t, size_t> warning_indices;
@@ -798,6 +806,53 @@ class Loader {
     const auto &n = out.nodes.at(node);
     return out.sources.at(n.source).scene->models.at(n.model);
   }
+  bool match_core_guid(const ProjectNode &node, uint32_t index,
+                       const std::array<uint8_t, 16> &guid) {
+    const auto &source = out.sources.at(node.source);
+    const auto &scene = *source.scene;
+    auto [it, fresh] = core_guids.try_emplace(node.source);
+    auto &cache = it->second;
+    if (fresh)
+      cache.scopes = guid_scopes(scene, scene.chunks);
+    auto &scope = cache.scopes.at(node.model);
+    if (scope.block == none)
+      return false;
+    if (!scope.store && scope.status != NodeGuidStatus::unavailable_store) {
+      const auto &chunk = scene.chunks.at(scope.block);
+      try {
+        require(scene.version >= 215 && chunk.flags <= 1 &&
+                    !chunk.prefix_bytes && !chunk.index_bytes,
+                "unsupported GUID store envelope");
+        require(chunk.flags || chunk.size <= options.reader.max_decoded_chunk,
+                "GUID store size limit");
+        const auto &doc = file_context(source.path).document;
+        require(doc.version() == scene.version &&
+                    scope.block < doc.chunks().size(),
+                "changed GUID source directory");
+        const auto &current = doc.chunks()[scope.block];
+        require(current.name == chunk.name && current.flags == chunk.flags &&
+                    current.offset == chunk.offset && current.size == chunk.size &&
+                    !current.prefix_bytes && !current.index_bytes,
+                "changed GUID store entry");
+        const auto bytes = doc.read_chunk(scope.block);
+        Cursor cursor(bytes, chunk.name);
+        GuidStore store;
+        read_guid_store(store, cursor, options.reader);
+        cursor.exact();
+        const auto stored = cache.stores.emplace(scope.block, std::move(store));
+        scope.store = &stored.first->second;
+        scope.status = scope.store->present ? NodeGuidStatus::resolved
+                                            : NodeGuidStatus::missing_store;
+      } catch (const Error &e) {
+        scope.status = NodeGuidStatus::unavailable_store;
+        out.warnings.push_back(utf8(source.path) + ": " + chunk.name + ": " +
+                               e.what());
+      }
+    }
+    return scope.status == NodeGuidStatus::resolved &&
+           index > 0 && index <= scope.store->guids.size() &&
+           scope.store->guids[index - 1] == guid;
+  }
   bool matches_node_guid(const NwfPath &p, Id project_node, Id path_id) {
     if (!(p.flags & 512))
       return true;
@@ -806,8 +861,11 @@ class Loader {
     if (!source.scene)
       return false;
     const auto &candidate_model = source.scene->models.at(node.model);
-    if (!node_guid_index(path_object(candidate_model, path_id)))
+    const auto slot = node_guid_index(path_object(candidate_model, path_id));
+    if (!slot || !*slot)
       return false;
+    if (!source.scene->products)
+      return match_core_guid(node, *slot, p.guid);
     auto &index = node_guid_indices[node.source];
     if (!index)
       index = std::make_unique<NodeGuidIndex>(*source.scene);

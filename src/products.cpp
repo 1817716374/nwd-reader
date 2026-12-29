@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "guid_store.hpp"
 #include "geometry_stream.hpp"
 #include "blowfish.hpp"
 #include <cctype>
@@ -1233,18 +1234,7 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
   } else if (kind == "LcOpNwdStats") {
     b.value.emplace<SceneStatistics>().text = r.string();
   } else if (kind == "LcOpGuidStore") {
-    auto &v = b.value.emplace<GuidStore>();
-    v.present = boolean(r);
-    if (v.present) {
-      auto n = count(r, options.max_objects);
-      // GUIDs have a fixed 16-byte layout with no inter-entry padding.
-      // Validate before allocating and copy the complete array once.
-      require(n <= (r.data.size() - r.pos) / 16, "truncated GUID store");
-      auto bytes = r.raw(size_t(n) * 16);
-      v.guids.resize(n);
-      if (n)
-        std::memcpy(v.guids.data(), bytes.data(), bytes.size());
-    }
+    read_guid_store(b.value.emplace<GuidStore>(), r, options);
   } else if (kind == "LcOpGridElement") {
     auto &v = b.value.emplace<Grids>();
     uint64_t remaining = options.max_objects;
@@ -1354,6 +1344,19 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
   }
 }
 } // namespace
+void detail::read_guid_store(GuidStore &v, Cursor &r, const Options &options) {
+  v.present = boolean(r);
+  if (v.present) {
+    auto n = count(r, options.max_objects);
+    // GUIDs have a fixed 16-byte layout with no inter-entry padding.
+    // Validate before allocating and copy the complete array once.
+    require(n <= (r.data.size() - r.pos) / 16, "truncated GUID store");
+    auto bytes = r.raw(size_t(n) * 16);
+    v.guids.resize(n);
+    if (n)
+      std::memcpy(v.guids.data(), bytes.data(), bytes.size());
+  }
+}
 void detail::bind_product_paths(ProductBlock &block, std::string_view chunk,
                                 const std::vector<Model> &models) {
   if (block.status != ProductStatus::decoded)
