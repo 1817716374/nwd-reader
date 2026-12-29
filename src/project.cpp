@@ -78,13 +78,85 @@ Matrix inverse(const Matrix &m) {
     }
   return out;
 }
-const Object *base_attribute(const Model &m) {
-  for (auto ref : path_object(m, 0).attributes) {
+const Object *base_attribute(const Model &m, Id path = 0) {
+  for (auto ref : path_object(m, path).attributes) {
     const auto &o = resolve_object(m, ref);
     if (o.type >= 38 && o.type <= 41)
       return &o;
   }
   return nullptr;
+}
+Matrix attribute_matrix(const Object *o) {
+  if (!o || o->type == 38)
+    return identity();
+  if (o->type == 39)
+    return affine(o->numbers);
+  detail::require(o->numbers.size() == (o->type == 40 ? 3u : 7u),
+                  "invalid source base transform");
+  Model temporary;
+  Transform t;
+  t.type = o->type == 40 ? 14 : 15;
+  std::copy(o->numbers.begin(), o->numbers.end(), t.values.begin());
+  for (double v : o->numbers)
+    detail::require(std::isfinite(v), "nonfinite source base transform");
+  temporary.transforms.push_back(t);
+  Instance i;
+  i.transform = 0;
+  return world_matrix(temporary, i);
+}
+// Cache only the ancestry visited by legacy snapshot targets. ModelIndex has
+// validated the parent order. The key includes the occurrence, not an object ID.
+using PathFrames = std::map<std::pair<Id, Id>, Matrix>;
+Matrix legacy_path_frame(const Model &m, Id leaf, Id path, PathFrames &frames,
+                         uint64_t limit) {
+  std::vector<Id> pending;
+  auto frame = identity();
+  for (Id id = path; id != none; id = m.paths[id].parent) {
+    if (auto it = frames.find({leaf, id}); it != frames.end()) {
+      frame = it->second;
+      break;
+    }
+    require(pending.size() < limit && frames.size() < limit - pending.size(),
+            "legacy NWF path frame limit");
+    pending.push_back(id);
+  }
+  for (auto it = pending.rbegin(); it != pending.rend(); ++it) {
+    if (auto o = base_attribute(m, *it))
+      frame = multiply(frame, attribute_matrix(o));
+    frames.emplace(std::pair{leaf, *it}, frame);
+  }
+  return frame;
+}
+Matrix legacy_snapshot(const Model &m, Id leaf, Id path,
+                       std::span<const Id> instances, const Matrix &saved,
+                       PathFrames &frames, uint64_t limit) {
+  const auto &first = m.instances[instances.front()];
+  const auto run = world_matrix(m, first);
+  require(run[3] == 0 && run[7] == 0 && run[11] == 0 && run[15] == 1,
+          "projective legacy fragment frame");
+  require(first.geometry_reference < m.geometry_references.size(),
+          "missing legacy geometry origin");
+  const auto &origin = m.geometry_references[first.geometry_reference].origin;
+  // A snapshot converts once using fragment zero. Do not guess the first
+  // fragment in a different stream order if local frames disagree.
+  for (Id id : instances) {
+    const auto &f = m.instances[id];
+    require((f.flags & 0x20000000u) && f.auxiliary_transform == none &&
+                f.geometry_reference < m.geometry_references.size() &&
+                m.geometry_references[f.geometry_reference].origin == origin &&
+                world_matrix(m, f) == run,
+            "inconsistent legacy fragment frames");
+  }
+  auto frame = legacy_path_frame(m, leaf, path, frames, limit);
+  // In column notation, T = P * internal * origin. The pre-240 correction
+  // O * P * inverse(internal) * inverse(P) reduces to O * P * origin * inv(T).
+  for (unsigned row = 0; row < 3; ++row)
+    for (unsigned col = 0; col < 3; ++col)
+      frame[12 + row] += frame[col * 4 + row] * origin[col];
+  auto result = multiply(multiply(saved, frame), inverse(run));
+  for (double x : result)
+    require(std::isfinite(x), "nonfinite legacy snapshot correction");
+  return result;
 }
 std::string utf8(const std::filesystem::path &p) {
   auto u = p.u8string();
@@ -1342,17 +1414,16 @@ class Loader {
       return {};
     });
     if (!data->transform_overrides.empty()) {
+      PathFrames frames;
+      const auto version = out.sources[source_id].version;
       for (Id leaf : leaves) {
         const auto &m = model(leaf);
-        const auto ref = out.nodes[leaf].parent;
+        auto &node = out.nodes[leaf];
+        const auto ref = node.parent;
         if (ref == none || out.nodes[ref].parent != owner ||
-            m.linear_units != static_cast<int>(data->linear_units) ||
-            std::any_of(
-                m.instances.begin(), m.instances.end(),
-                [](const auto &i) { return (i.flags & 0x20000000) != 0; })) {
-          missing("NWF object transforms require a direct same-unit source "
-                  "without baked overrides");
-          out.nodes[leaf].placement_supported = false;
+            m.linear_units != static_cast<int>(data->linear_units)) {
+          missing("NWF object transforms require a direct same-unit source");
+          node.placement_supported = false;
         }
       }
       for (Id record = 0; record < count; ++record) {
@@ -1378,21 +1449,64 @@ class Loader {
         binding.status = ProductBindingStatus::resolved;
         binding.node = leaf;
         binding.path = path;
-        // A group can carry its own record alongside descendant records.
-        // Keep its identity without applying a second transform to children.
-        if (path_object(model(leaf), path).type != 22) {
-          missing("NWF group transform application unsupported");
-          out.nodes[leaf].placement_supported = false;
+        const auto &m = model(leaf);
+        const auto type = path_object(m, path).type;
+        // Snapshot readers keep geometry paths only. In particular an
+        // ExGroup entry does not propagate to its geometry descendants.
+        if (type == 25 || type == 32 || type == 53)
+          continue;
+        auto &node = out.nodes[leaf];
+        if (type != 22) {
+          missing("unknown NWF transform target type");
+          node.placement_supported = false;
           continue;
         }
+        const auto instances = indices.at(leaf)->instances(path);
+        if (instances.empty())
+          continue;
+        if (transform_overrides.contains({owner, leaf, instances.front()})) {
+          missing("repeated NWF geometry transform application unsupported");
+          node.placement_supported = false;
+          continue;
+        }
+        require(instances.size() <= options.reader.max_objects &&
+                    transform_overrides.size() <=
+                        options.reader.max_objects - instances.size(),
+                "NWF applied transform resource limit");
         auto matrix = nwf_transform_matrix(t);
+        // On disk bit 29 becomes item-internal bit 17, not the runtime
+        // override bit. Before source version 243 bit 7 is cleared on read.
+        const auto source_version = out.sources[node.source].version;
+        if (version < 240 &&
+            std::any_of(instances.begin(), instances.end(), [&](Id id) {
+              return m.instances[id].flags &
+                     (source_version >= 243 ? 0x20000080u : 0x20000000u);
+            })) {
+          if (version != 72 || source_version != 103 ||
+              !node.placement_supported || node.to_parent != identity()) {
+            missing("unsupported legacy NWF internal transform frame");
+            node.placement_supported = false;
+            continue;
+          }
+          try {
+            matrix = legacy_snapshot(m, leaf, path, instances, matrix, frames,
+                                     options.reader.max_objects);
+          } catch (const Error &e) {
+            missing(std::string("legacy NWF transform: ") + e.what());
+            node.placement_supported = false;
+            continue;
+          }
+        }
         auto scale = unit(data->linear_units);
         for (unsigned i = 0; i < 3; ++i) {
           matrix[12 + i] *= scale;
           matrix[i * 4 + 3] /= scale;
+          require(std::isfinite(matrix[12 + i]) &&
+                      std::isfinite(matrix[i * 4 + 3]),
+                  "nonfinite metric NWF transform");
         }
-        for (Id instance : indices.at(leaf)->instances(path))
-          transform_overrides[{owner, leaf, instance}] = matrix;
+        for (Id instance : instances)
+          transform_overrides.emplace(std::tuple{owner, leaf, instance}, matrix);
       }
     }
   }
@@ -1973,23 +2087,7 @@ Matrix nwf_transform_matrix(const NwfTransformOverride &t) {
   return matrix;
 }
 Matrix model_base_matrix(const Model &m) {
-  auto o = base_attribute(m);
-  if (!o || o->type == 38)
-    return identity();
-  if (o->type == 39)
-    return affine(o->numbers);
-  detail::require(o->numbers.size() == (o->type == 40 ? 3u : 7u),
-                  "invalid source base transform");
-  Model temporary;
-  Transform t;
-  t.type = o->type == 40 ? 14 : 15;
-  std::copy(o->numbers.begin(), o->numbers.end(), t.values.begin());
-  for (double v : o->numbers)
-    detail::require(std::isfinite(v), "nonfinite source base transform");
-  temporary.transforms.push_back(t);
-  Instance i;
-  i.transform = 0;
-  return world_matrix(temporary, i);
+  return attribute_matrix(base_attribute(m));
 }
 Matrix reference_placement_matrix(const Model &m, const NwfReference &r,
                                   uint32_t parent_units) {

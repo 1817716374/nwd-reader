@@ -843,9 +843,11 @@ NWF 引用支持替换源模型的基准变换，包含旋转、平移、缩放�
 
 `NwfReference` 和 `NwfData` 的 `up`、`north`、`front` 分别返回保存的上向、北向和前向向量，不自动归一化或推算缺失方向。来源记录在格式版本109之前没有前向字段，`front` 返回零向量。
 
-直接、同单位引用且源模型没有已保存的对象覆盖时，`project_world_matrix()` 还会应用 NWF 对象变换。`nwf_transform_matrix()` 提供原始载荷到列主序矩阵的转换，`Project.transform_overrides` 保留每个实例的米制覆盖矩阵。
+对于直接、同单位引用，`project_world_matrix()` 会将 NWF 变换快照应用到目标几何路径的直接实例。组和模型分区的快照只保留绑定，不会再作用于子节点。`nwf_transform_matrix()` 提供原始载荷到列主序矩阵的转换，`Project.transform_overrides` 保留每个实例的米制覆盖矩阵。
 
-`Project.transform_bindings` 按每个 NWF 引用出现保留原始变换与目标路径的关联，包括重复、空值和未解析记录。`owner` 是 NWF 项目节点，`record` 索引该来源的 `NwfData::transform_overrides`。状态为 `resolved` 时，`node` 和 `path` 标识目标模型节点和模型路径。若 `project_root` 为真，目标为所属项目根，`path` 为 `nwd::none`。组节点和已烘焙变换的记录也能返回目标，计算最终世界矩阵仍需检查 `placement_supported`。
+`Project.transform_bindings` 按每个 NWF 引用出现保留原始变换与目标路径的关联，包括重复、空值和未解析记录。`owner` 是 NWF 项目节点，`record` 索引该来源的 `NwfData::transform_overrides`。状态为 `resolved` 时，`node` 和 `path` 标识目标模型节点和模型路径。若 `project_root` 为真，目标为所属项目根，`path` 为 `nwd::none`。绑定成功后仍需检查 `placement_supported`。项目根、同一几何路径的重复记录或无法判断坐标系的情况会产生诊断。
+
+版本 72 的 NWF 引用版本 103 的模型时，若引用放置为单位矩阵且目标片段共用同一仿射变换和几何原点，读取器可按结构树路径校正旧版内部变换。此时 `Project.transform_overrides` 返回校正后的矩阵。要获取文件原值，请读取 `NwfData::transform_overrides`。
 
 `Instance.auxiliary_transform` 引用 `Model.auxiliary_transforms` 中的辅助仿射、平移或平移＋旋转记录。这些数据保持源值，与当前实例矩阵分开返回。
 
