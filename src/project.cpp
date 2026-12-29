@@ -1777,6 +1777,15 @@ class Loader {
       }
     }
   }
+  static void set_root(ProjectNode &target, NwfRootState state,
+                       const std::optional<NwfLegacyOverridePatch> &patch) {
+    if (patch) {
+      const auto merged = patch->apply_to_original(state.applied_2013);
+      target.legacy_effective_root_original_overrides = merged;
+      state.applied_2013 = static_cast<uint8_t>(merged);
+    }
+    target.root_overrides = state;
+  }
   void visit(const std::filesystem::path &file, Id node, unsigned depth,
              const std::string &partition = {},
              std::string_view nwf_context_namespace = {},
@@ -1813,12 +1822,11 @@ class Loader {
                    "coordinates not decoded from external descriptors") ==
             std::string::npos)
           out.warnings.push_back(utf8(file) + ": " + w);
-      bool found = false;
+      const auto first_model = out.nodes.size();
       for (size_t i = 0; i < scene->models.size(); ++i) {
         const auto &m = scene->models[i];
         if (!partition.empty() && m.name != partition)
           continue;
-        found = true;
         require(out.nodes.size() <
                     std::min<uint64_t>(none, options.reader.max_objects),
                 "project occurrence limit");
@@ -1828,6 +1836,16 @@ class Loader {
         n.model = static_cast<Id>(i);
         n.name = m.name;
         n.status = "loaded";
+        if (!m.paths.empty() && !m.graphs.empty() && !m.graphs[0].roots.empty()) {
+          const auto &root = path_object(m, 0);
+          if (root.type == 32) {
+            const auto original = partition_original_overrides(root, scene->version);
+            if (original)
+              set_root(n, {static_cast<Id>(out.nodes.size()), *original,
+                           *original, false},
+                       out.nodes[node].legacy_override_patch);
+          }
+        }
         out.nodes.push_back(std::move(n));
         if (!options.resolve_external_geometry)
           for (const auto &g : m.geometries)
@@ -1837,9 +1855,15 @@ class Loader {
               break;
             }
       }
-      if (!found)
+      if (out.nodes.size() == first_model)
         missing("referenced partition not found: " + partition + " in " +
                 utf8(file));
+      else if (out.nodes.size() - first_model == 1) {
+        const auto &model = out.nodes[first_model];
+        out.nodes[node].root_overrides = model.root_overrides;
+        out.nodes[node].legacy_effective_root_original_overrides =
+            model.legacy_effective_root_original_overrides;
+      }
       return;
     }
     active.insert(sid);
@@ -1853,6 +1877,8 @@ class Loader {
     // matrices. This flag belongs to this occurrence, never the source.
     const bool reset_children =
         ancestor_snapshot || !nwf->transform_chunks.empty();
+    bool roots_available = true;
+    NwfRootState root{node, 0, 0, true};
     for (size_t i = 0; i < nwf->references.size(); ++i) {
       const auto &r = nwf->references[i];
       require(out.nodes.size() <
@@ -1869,6 +1895,7 @@ class Loader {
       n.status = resolved.status;
       out.nodes.push_back(std::move(n));
       if (resolved.status != "resolved") {
+        roots_available = false;
         missing("reference " + resolved.status + ": " + r.original_path);
         continue;
       }
@@ -1888,37 +1915,22 @@ class Loader {
                                      utf8(resolved.file));
           }
       visit(resolved.file, child, depth + 1, r.partition, {}, reset_children);
+      const auto &child_root = out.nodes[child].root_overrides;
+      roots_available &= child_root.partition_node != none;
+      if (nwf->references.size() == 1)
+        root = child_root;
       auto csid = out.nodes[child].source;
       if (csid != none) {
         const auto &cs = out.sources[csid];
         try {
           if (cs.scene) {
             size_t placed_models = 0;
-            std::optional<uint32_t> single_model_effective;
-            out.nodes[child].legacy_effective_root_original_overrides.reset();
             for (Id j = child + 1; j < out.nodes.size(); ++j)
               if (out.nodes[j].parent == child && out.nodes[j].model != none) {
                 const auto model_id = out.nodes[j].model;
                 require(model_id < cs.scene->models.size(),
                         "reference model outside source scene");
                 const auto &m = cs.scene->models[model_id];
-                out.nodes[j].legacy_effective_root_original_overrides.reset();
-                if (out.nodes[child].legacy_override_patch) {
-                  const auto &root = path_object(m, 0);
-                  if (root.type == 32)
-                    if (const auto original =
-                            partition_original_overrides(root,
-                                                         cs.scene->version)) {
-                      const auto effective =
-                          out.nodes[child]
-                              .legacy_override_patch->apply_to_original(
-                                  *original);
-                      out.nodes[j].legacy_effective_root_original_overrides =
-                          effective;
-                      if (placed_models == 0)
-                        single_model_effective = effective;
-                    }
-                }
                 out.nodes[j].to_parent =
                     reference_placement_matrix(m, r, nwf->linear_units);
                 auto base = base_attribute(m);
@@ -1930,13 +1942,8 @@ class Loader {
                 ++placed_models;
               }
             require(placed_models != 0, "reference has no model partition");
-            if (placed_models == 1)
-              out.nodes[child].legacy_effective_root_original_overrides =
-                  single_model_effective;
           } else {
             require(bool(cs.nwf), "referenced file has no parsed scene");
-            require(!r.legacy_override_patch,
-                    "nested NWF legacy root override not supported");
             // Saved directions are a model-only override. The transform hint
             // does not apply a second rotation to the metric geometry.
             out.nodes[child].to_parent =
@@ -1950,6 +1957,11 @@ class Loader {
         }
       }
     }
+    // An incomplete list must not silently become a single-child alias.
+    if (roots_available)
+      set_root(out.nodes[node], root, out.nodes[node].legacy_override_patch);
+    else if (out.nodes[node].legacy_override_patch)
+      missing("unresolved nested NWF override target: " + utf8(file));
     bind(node, out.nodes.size(), ancestor_snapshot);
   }
   void presenter_resources() {
@@ -2321,6 +2333,30 @@ public:
   }
 };
 } // namespace
+std::optional<uint8_t> project_root_overrides(const Project &p, Id occurrence,
+                                               NwfOverrideProfile profile) {
+  detail::require(occurrence < p.nodes.size(), "root occurrence outside project");
+  detail::require(profile == NwfOverrideProfile::native2013 ||
+                      profile == NwfOverrideProfile::native2017 ||
+                      profile == NwfOverrideProfile::native2026,
+                  "unknown NWF override profile");
+  const auto partition = p.nodes[occurrence].root_overrides.partition_node;
+  if (partition == none)
+    return {};
+  detail::require(partition < p.nodes.size(), "root partition outside project");
+  for (;;) {
+    const auto parent = p.nodes[occurrence].parent;
+    if (parent == none)
+      break;
+    detail::require(parent < occurrence, "invalid root occurrence parent");
+    if (p.nodes[parent].root_overrides.partition_node != partition)
+      break;
+    occurrence = parent;
+  }
+  const auto &state = p.nodes[occurrence].root_overrides;
+  return profile == NwfOverrideProfile::native2013 ? state.applied_2013
+                                                   : state.original;
+}
 Project load_project(const std::filesystem::path &path,
                      ProjectOptions options) {
   return Loader(std::move(options)).run(path);

@@ -12,7 +12,7 @@
 - **共享字段定义**：读取 common schema、分区引用及外部几何描述中的有类型字段、GUID和包围盒。
 - **材质**：读取环境色、漫反射、高光、自发光、光泽度和透明度，以及资产节点、参数和贴图连接。
 - **纹理**：保留内嵌文件的原始字节，支持外部纹理查找、路径重映射和可用状态查询。
-- **引用加载**：递归加载 NWF 引用，复用同一源文件，同时保留各次引用的独立节点、分层材质覆盖、对象变换和纹理映射记录；被引用场景包含多个模型分区时，分别按各模型的基准变换应用引用放置。嵌套 NWF 也支持引用节点上的受支持 affine/单位放置，并与子树变换组合；方向覆盖按引用节点独立查询，旧式根覆盖仍会报告为不支持。产品选择器可关联到模型路径或显式标记为 NWF 项目根，避免把项目级范围误认成某个引用模型的根路径；旧式引用覆盖按引用出现保留，SceneSet 缓存按版本分流读取。NWF 内多个图纸命名空间分别解析，`NwfData::additional_contexts` 保留各自的选择器、外观和变换数据；`ProjectOptions::nwf_context_namespace` 可显式选择根 NWF 的图纸上下文。
+- **引用加载**：递归加载 NWF 引用，复用同一源文件，同时保留各次引用的独立节点、分层材质覆盖、对象变换和纹理映射记录；被引用场景包含多个模型分区时，分别按各模型的基准变换应用引用放置。嵌套 NWF 也支持引用节点上的受支持 affine/单位放置，并与子树变换组合；方向覆盖按引用节点独立查询，旧式根覆盖可按读取版本查询。产品选择器可关联到模型路径或显式标记为 NWF 项目根，避免把项目级范围误认成某个引用模型的根路径；旧式引用覆盖按引用出现保留，SceneSet 缓存按版本分流读取。NWF 内多个图纸命名空间分别解析，`NwfData::additional_contexts` 保留各自的选择器、外观和变换数据；`ProjectOptions::nwf_context_namespace` 可显式选择根 NWF 的图纸上下文。
 - **视点与选择集**：读取视点目录、相机与裁剪设置、批注、外观覆盖、静态选择和有类型的搜索条件。
 - **动画**：读取场景、轨道、关键帧、时间和插值开关，以及平移、旋转、缩放、颜色、不透明度和相机参数。
 - **脚本**：读取脚本启用状态、条件的取反/括号/AND/OR、动作顺序，以及键盘、定时器、变量、碰撞、动画、脚本和热点事件；保留消息、模型加载、变量设置、属性提取、视点和动画动作的数据与共享引用。
@@ -1114,7 +1114,13 @@ NWD/NWC 支持 `lichunk-007/008` 容器及内部格式版本 `103/112/431/448`�
 
 `appearance_stack(project, node, instance)` 返回模型保存的基础 Appearance，以及按内层到外层顺序排列的原始 NWF 覆盖记录。跨文件覆盖保留各自的 `source/model/appearance` 身份和 `Appearance.flags`；调用方可据 flags 解释哪些字段由该层提供。兼容字段 `appearance_overrides` 和 `effective_appearance()` 只投影最外层显式选择材质（flags bit 1）的覆盖；其它字段从分层接口读取。项目纹理活动性按最外层显式 asset 字段处理；未显式写入 asset 时沿用前一层。
 
-对于版本64之前的 NWF 引用，`NwfReference::legacy_override_patch` 保留原始 values/mask。`load_project()` 会按引用出现保留该 patch；当引用已解析到单一场景模型且根对象为 type32 分区时，`ProjectNode::legacy_effective_root_original_overrides` 提供合并后的根节点值。目标未解析或根状态不可用时该字段为空；解析器不会修改共享模型或把根覆盖扩展到后代。各 bit 的业务含义仍由调用方按目标版本解释。
+对于文件版本 64 之前的 NWF 引用，`NwfReference::legacy_override_patch` 保留原始 values/mask。`ProjectNode::legacy_effective_root_original_overrides` 提供该次引用的 32 位合并计算结果。要查询加载后的分区字节，使用 `project_root_overrides(project, occurrence, NwfOverrideProfile::native2013)`。读取规则与文件版本分别选择。`native2013` 每层合并后只写入低字节，`native2017` 和 `native2026` 在该步骤保留原值。
+
+`ProjectNode::root_overrides.partition_node` 指向项目中的分区出现节点。单引用 NWF 沿用子分区，空集合和含多个引用的集合使用独立汇总根。查询会沿共享同一分区的外层引用计算最终值。引用缺失或无法确定唯一根时返回 `std::nullopt`。汇总根覆盖不会传播给子模型，也不会修改共享源模型。
+
+For NWF file versions below 64, `legacy_override_patch` preserves the wire values and mask. `legacy_effective_root_original_overrides` is the full 32-bit merge preview at that occurrence. Use `project_root_overrides(project, occurrence, profile)` for the resulting partition byte. Select the loader profile separately from the file version. `NwfOverrideProfile::native2013` stores the low byte after each merge. `native2017` and `native2026` preserve the original byte at this step.
+
+A single-reference NWF reuses the child partition. Empty and multi-reference sets have their own aggregate root. The query follows enclosing aliases of the same `root_overrides.partition_node` and returns `std::nullopt` for unresolved or ambiguous roots. Aggregate overrides stay on the aggregate. Shared source models remain unchanged.
 
 `metadata_material_fields()` 返回 `LcOaExMaterial` 的四组颜色、shininess 和 transparency 原始值。Freedom 2013 与 Manage 2026 的原生材质路径会将颜色转为 float；shininess 在运行时夹取至 `[1e-5, 1.0]`，transparency 不高于 `0.1` 时运行时值为零。解析器仍保留文件中的原始数值；颜色空间和最终显示行为由调用方按目标环境处理。
 

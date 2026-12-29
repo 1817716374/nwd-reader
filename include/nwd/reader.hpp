@@ -3159,8 +3159,8 @@ enum class NwfCacheFormat : uint8_t {
 };
 struct NwfLegacyOverridePatch {
   uint32_t values = 0, mask = 0; // exact serialized words, in wire order
-  // Apply the 2017 SceneRef rule to a target node's native original-overrides
-  // word. That reader clears bit2 from both serialized words first.
+  // Full merge expression after clearing bit 2 in both words. Actual
+  // partition writeback depends on the reader profile.
   constexpr uint32_t apply_to_original(uint32_t original) const noexcept {
     const auto native_mask = mask & ~uint32_t{4};
     const auto native_values = values & ~uint32_t{4};
@@ -3999,14 +3999,21 @@ struct ProjectSource {
   std::shared_ptr<const NwfData> nwf;
   std::shared_ptr<const ProductData> products;
 };
+enum class NwfOverrideProfile { native2013, native2017, native2026 };
+struct NwfRootState {
+  // Project node ID of the partition occurrence. A single-reference NWF
+  // reuses its child's partition, even through multiple nested wrappers.
+  Id partition_node = none;
+  uint8_t original = 0, applied_2013 = 0;
+  bool generated = false; // empty or multi-reference SceneSet
+};
 struct ProjectNode {
   Id parent = none, source = none, model = none, reference = none;
   // Legacy values/mask patch serialized on the owning NWF reference (before
   // version64); retained per occurrence and never applied to shared models.
   std::optional<NwfLegacyOverridePatch> legacy_override_patch;
-  // Resolved patch result for this model's root node. On a reference node,
-  // this is also populated as a compatibility summary when exactly one direct
-  // model is referenced. Shared source Models remain unchanged.
+  // Full 32-bit merge preview at this occurrence, using the incoming
+  // 2013 byte. Only populated for a local patch and an identified target.
   std::optional<uint32_t> legacy_effective_root_original_overrides;
   std::string name, requested_path, status;
   std::array<double, 16> to_parent{1, 0, 0, 0, 0, 1, 0, 0,
@@ -4017,6 +4024,7 @@ struct ProjectNode {
   bool orientation_changed = false;
   // requested_path remains the original source. ProjectSource holds the NWC.
   bool used_nwc_companion = false;
+  NwfRootState root_overrides; // after this stage, before enclosing aliases
 };
 struct ProjectAppearance {
   Id source = none, model = none,
@@ -4299,6 +4307,10 @@ struct Project {
 const SavedPathBinding *saved_path_binding(const Project &, Id owner, Id block,
                                            Id path_link);
 Project load_project(const std::filesystem::path &, ProjectOptions = {});
+// Follow enclosing references to the same partition. Unresolved or ambiguous
+// roots return nullopt. The profile describes the loader, not the file version.
+std::optional<uint8_t> project_root_overrides(const Project &, Id occurrence,
+                                               NwfOverrideProfile);
 struct ReferenceOrientation {
   std::array<double, 3> up{}, north{}, front{};
 };
