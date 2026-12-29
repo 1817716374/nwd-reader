@@ -3061,6 +3061,8 @@ struct NwfLegacyOverridePatch {
   }
 };
 struct NwfReference {
+  // partition (version 217+) selects the target model partition or, for a
+  // nested NWF, its exact SceneSet namespace. Empty uses the target default.
   std::string name, original_path, partition, display_name, plugin, extra;
   std::array<uint8_t, 16> source_guid{}, reference_guid{};
   // Legacy reference override patch, serialized only before version64.
@@ -3849,7 +3851,7 @@ public:
   Scene read_scene() const;
   NwfData read_nwf() const;
   // Select one exact NWF namespace for downstream project import. An empty
-  // namespace selects the native cache/default context.
+  // namespace selects cache if present, otherwise the first context.
   NwfData read_nwf_context(std::string_view name_space) const;
   ProductData
   read_products() const; // also works for NWF without embedded geometry
@@ -3857,8 +3859,8 @@ public:
 };
 struct ProjectOptions {
   Options reader;
-  // Optional exact namespace to expand in the root NWF. Empty preserves the
-  // cache/default behavior; nested NWF references use their own default.
+  // Exact root NWF namespace. Nested references use their own partition
+  // field independently. Empty selects cache or the first context.
   std::string nwf_context_namespace;
   std::vector<std::filesystem::path> search_paths;
   std::vector<std::pair<std::string, std::filesystem::path>> remaps;

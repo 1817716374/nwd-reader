@@ -4,6 +4,7 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 namespace nwd {
 namespace {
@@ -183,12 +184,22 @@ void product_selectors(const ProductData &products,
 class Loader {
   ProjectOptions options;
   Project out;
-  std::map<std::string, Id> cache;
+  struct CachedFile {
+    Id first = none;
+    std::string default_context;
+    std::map<std::string, Id, std::less<>> contexts;
+    // Retain the mapped directory only when other sheets may be requested.
+    std::optional<Document> multisheet;
+  };
+  std::map<std::string, CachedFile> cache;
   // Indexed by source, then directory block. An unknown prefix is not a
   // sibling sheet: keep its selectors visible as unresolved.
   std::vector<std::vector<bool>> inactive_products;
   std::map<Id, std::unique_ptr<NodeGuidIndex>> node_guid_indices;
-  std::set<std::string> active;
+  std::set<Id> active;
+  std::map<std::pair<Id, Id>, ModelIndex> model_indices;
+  std::unordered_multimap<size_t, size_t> warning_indices;
+  size_t indexed_warnings = 0;
   std::map<std::pair<Id, Id>, std::vector<ProjectAppearance>> overrides;
   std::map<std::tuple<Id, Id, Id>, Matrix> transform_overrides;
   std::map<std::string, std::shared_ptr<const std::vector<uint8_t>>>
@@ -256,9 +267,23 @@ class Loader {
   }
   void missing(std::string s) {
     out.complete = false;
-    if (std::find(out.warnings.begin(), out.warnings.end(), s) ==
-        out.warnings.end())
-      out.warnings.push_back(std::move(s));
+    // Keep insertion order and exact equality without rescanning every
+    // previous diagnostic for each path of a missing reference.
+    if (out.warnings.size() < 32) {
+      if (std::find(out.warnings.begin(), out.warnings.end(), s) ==
+          out.warnings.end())
+        out.warnings.push_back(std::move(s));
+      return;
+    }
+    std::hash<std::string> hash;
+    for (; indexed_warnings < out.warnings.size(); ++indexed_warnings)
+      warning_indices.emplace(hash(out.warnings[indexed_warnings]),
+                              indexed_warnings);
+    auto [it, end] = warning_indices.equal_range(hash(s));
+    for (; it != end; ++it)
+      if (out.warnings[it->second] == s)
+        return;
+    out.warnings.push_back(std::move(s));
   }
   Resolution choose(const std::vector<std::filesystem::path> &candidates) {
     std::map<std::string, std::filesystem::path> found;
@@ -590,35 +615,51 @@ class Loader {
       }
     }
   }
-  Id source(const std::filesystem::path &file,
-            std::string_view nwf_context_namespace = {}) {
-    auto k = key(file);
-    auto cache_key = k;
-    if (!nwf_context_namespace.empty()) {
-      cache_key.push_back('\x1f');
-      cache_key.append(nwf_context_namespace);
+  Id source(const std::filesystem::path &file, std::string_view selector) {
+    const auto k = key(file);
+    auto &entry = cache[k];
+    if (entry.first != none) {
+      // A scene stores every model partition in one shared source.
+      if (out.sources[entry.first].scene)
+        return entry.first;
+      auto context = selector.empty() ? std::string_view(entry.default_context)
+                                      : selector;
+      if (auto it = entry.contexts.find(context); it != entry.contexts.end())
+        return it->second;
+      require(entry.multisheet.has_value(),
+              "NWF context namespace not found: " + std::string(context));
     }
-    auto found = cache.find(cache_key);
-    if (found != cache.end())
-      return found->second;
-    Document d(file, options.reader);
+    require(out.sources.size() <
+                std::min<uint64_t>(none, options.reader.max_objects),
+            "project source limit");
+    Document d = entry.multisheet ? *entry.multisheet
+                                  : Document(file, options.reader);
     ProjectSource s;
     s.path = file;
     s.version = d.version();
     std::set<std::string_view> nwf_context_namespaces;
     for (const auto &chunk : d.chunks())
       if (chunk.name == "LcOpNwfSceneSet" ||
-          chunk.name.ends_with("\\LcOpNwfSceneSet"))
-        nwf_context_namespaces.insert(product_namespace(chunk.name));
+          chunk.name.ends_with("\\LcOpNwfSceneSet")) {
+        const auto name = product_namespace(chunk.name);
+        if (nwf_context_namespaces.empty() || name == "cache")
+          entry.default_context = name;
+        nwf_context_namespaces.insert(name);
+      }
     const bool nwf = !nwf_context_namespaces.empty();
-    if (nwf)
-      s.nwf = std::make_shared<NwfData>(
-          d.read_nwf_context(nwf_context_namespace));
-    else
+    if (nwf) {
+      if (nwf_context_namespaces.size() > 1 && !entry.multisheet)
+        entry.multisheet = d;
+      s.nwf = std::make_shared<NwfData>(d.read_nwf_context(selector));
+    } else
       s.scene = std::make_shared<Scene>(d.read_scene());
-    if (options.reader.products)
-      s.products = s.scene ? s.scene->products
-                           : std::make_shared<ProductData>(d.read_products());
+    if (options.reader.products) {
+      if (entry.first != none)
+        s.products = out.sources[entry.first].products;
+      else
+        s.products = s.scene ? s.scene->products
+                             : std::make_shared<ProductData>(d.read_products());
+    }
     std::vector<bool> inactive;
     if (s.products) {
       if (s.nwf) {
@@ -648,7 +689,10 @@ class Loader {
     auto id = static_cast<Id>(out.sources.size());
     out.sources.push_back(std::move(s));
     inactive_products.push_back(std::move(inactive));
-    cache.emplace(std::move(cache_key), id);
+    if (entry.first == none)
+      entry.first = id;
+    if (nwf)
+      entry.contexts.emplace(out.sources[id].nwf->path_map_namespace, id);
     // Reuse eager Scene resource buffers, retaining file directory identity.
     if (auto scene = out.sources[id].scene; scene && options.reader.resources) {
       size_t resource = 0;
@@ -951,7 +995,9 @@ class Loader {
     }
     using Location = std::pair<Id, Id>;
     std::vector<std::vector<Location>> mapping(data->paths.size());
-    std::map<Id, ModelIndex> indices;
+    // Only topology is shared. Bounds, paths and transforms stay local to
+    // each occurrence, including references from distinct NWF sheets.
+    std::map<Id, const ModelIndex *> indices;
     std::map<Id, std::vector<PathBoundsCacheEntry>> path_bounds_cache;
     double path_unit_scale = 0;
     try {
@@ -961,7 +1007,6 @@ class Loader {
       // but must not prevent the rest of the NWF from loading.
     }
     for (auto node : leaves) {
-      indices.emplace(node, ModelIndex(model(node)));
       if (mapping.size() < 2) {
         missing("NWF overrides lack path root");
         unresolved_products();
@@ -971,100 +1016,111 @@ class Loader {
             out.nodes[leaf].placement_supported = false;
         return;
       }
+      const auto &leaf = out.nodes[node];
+      auto it = model_indices.try_emplace(std::pair{leaf.source, leaf.model},
+                                          model(node)).first;
+      indices.emplace(node, &it->second);
       mapping[1].emplace_back(node, 0);
     }
     auto nonzero_guid = [](const std::array<uint8_t, 16> &guid) {
       return std::any_of(guid.begin(), guid.end(),
                          [](uint8_t byte) { return byte != 0; });
     };
-    auto reference_root = [&](const NwfPath &path)
-        -> std::optional<Location> {
+    // The same source and display name can occur under several references.
+    // Index each leaf by its direct occurrence, independent of the model name.
+    struct ReferenceModels {
+      Id only = none;
+      bool multiple = false;
+    };
+    std::vector<ReferenceModels> reference_models(data->references.size());
+    std::map<Id, Id> leaf_references;
+    for (Id leaf : leaves) {
+      Id occurrence = leaf;
+      while (out.nodes[occurrence].parent != owner)
+        occurrence = out.nodes[occurrence].parent;
+      const auto index = out.nodes[occurrence].reference;
+      require(index < reference_models.size(), "NWF reference occurrence");
+      leaf_references.emplace(leaf, index);
+      auto &models = reference_models[index];
+      models.multiple = models.only != none;
+      models.only = leaf;
+    }
+    // Store one ID per key, or none for a duplicate. A sibling ordinal can
+    // disambiguate a duplicate only when its reference has the same key.
+    std::map<std::string_view, Id> names;
+    std::map<std::array<uint8_t, 16>, Id> guids;
+    auto index_key = [](auto &table, const auto &key, Id id) {
+      auto [it, fresh] = table.try_emplace(key, id);
+      if (!fresh && it->second != id)
+        it->second = none;
+    };
+    for (Id i = 0; i < data->references.size(); ++i) {
+      const auto &ref = data->references[i];
+      if (!ref.name.empty())
+        index_key(names, ref.name, i);
+      if (nonzero_guid(ref.reference_guid))
+        index_key(guids, ref.reference_guid, i);
+      if (nonzero_guid(ref.source_guid))
+        index_key(guids, ref.source_guid, i);
+    }
+    auto reference_root = [&](const NwfPath &path) -> std::optional<Id> {
       if (path.parent != 1 || path.type != 32)
         return {};
-      std::vector<Id> references;
-      const bool has_path_guid = nonzero_guid(path.guid);
-      if (has_path_guid)
-        for (Id i = 0; i < data->references.size(); ++i) {
-          const auto &reference = data->references[i];
-          if ((nonzero_guid(reference.reference_guid) &&
-               path.guid == reference.reference_guid) ||
-              (nonzero_guid(reference.source_guid) &&
-               path.guid == reference.source_guid))
-            references.push_back(i);
-        }
-      if (!has_path_guid)
-        for (Id i = 0; i < data->references.size(); ++i)
-          if (data->references[i].name == path.name)
-            references.push_back(i);
-      if (references.size() > 1 && path.sibling >= 0 &&
-          static_cast<size_t>(path.sibling) < data->references.size() &&
-          std::find(references.begin(), references.end(),
-                    static_cast<Id>(path.sibling)) != references.end())
-        references = {static_cast<Id>(path.sibling)};
-      if (references.size() != 1)
-        return {};
-      const auto &reference = data->references[references.front()];
-      std::vector<Location> locations;
-      std::vector<Id> location_references;
-      for (Id ref_node = owner + 1; ref_node < end; ++ref_node) {
-        const auto &candidate = out.nodes[ref_node];
-        if (candidate.parent != owner || candidate.source == none ||
-            candidate.name != reference.name ||
-            (!reference.original_path.empty() &&
-             candidate.requested_path != reference.original_path))
-          continue;
-        for (Id leaf : leaves) {
-          const auto &model_node = out.nodes[leaf];
-          bool inside_reference = false;
-          for (Id parent = leaf; parent != none;
-               parent = out.nodes[parent].parent)
-            if (parent == ref_node) {
-              inside_reference = true;
-              break;
-            }
-          if (!inside_reference ||
-              (!reference.partition.empty() &&
-               model_node.name != reference.partition))
-            continue;
-          locations.emplace_back(leaf, 0);
-          location_references.push_back(ref_node);
-        }
+      const bool by_guid = nonzero_guid(path.guid);
+      Id index;
+      if (by_guid) {
+        auto it = guids.find(path.guid);
+        if (it == guids.end())
+          return {};
+        index = it->second;
+      } else {
+        auto it = names.find(path.name);
+        if (it == names.end())
+          return {};
+        index = it->second;
       }
-      if (locations.size() > 1 && path.sibling >= 0) {
-        std::vector<Id> reference_nodes;
-        for (Id id = owner + 1; id < end; ++id)
-          if (out.nodes[id].parent == owner)
-            reference_nodes.push_back(id);
-        if (static_cast<size_t>(path.sibling) < reference_nodes.size()) {
-          const auto selected = reference_nodes[path.sibling];
-          for (size_t i = locations.size(); i-- > 0;)
-            if (location_references[i] != selected) {
-              locations.erase(locations.begin() + static_cast<ptrdiff_t>(i));
-              location_references.erase(location_references.begin() +
-                                        static_cast<ptrdiff_t>(i));
-            }
-        }
+      if (index == none && path.sibling >= 0 &&
+          static_cast<size_t>(path.sibling) < data->references.size()) {
+        const auto &r = data->references[path.sibling];
+        if (by_guid ? (r.reference_guid == path.guid ||
+                       r.source_guid == path.guid)
+                    : r.name == path.name)
+          index = static_cast<Id>(path.sibling);
       }
-      if (locations.size() != 1)
-        return {};
-      return locations.front();
+      return index;
     };
     for (size_t i = 2; i < data->paths.size(); ++i) {
       const auto &p = data->paths[i];
-      if (auto root = reference_root(p)) {
-        mapping[i].push_back(*root);
-        continue;
+      const auto reference = reference_root(p);
+      if (reference) {
+        if (*reference == none) {
+          missing("NWF path " + std::to_string(i) + " " + p.name +
+                  ": ambiguous reference");
+          continue;
+        }
+        const auto &models = reference_models[*reference];
+        if (models.only == none) {
+          missing("NWF path " + std::to_string(i) + " " + p.name +
+                  ": unmatched");
+          continue;
+        }
+        if (!models.multiple) {
+          mapping[i].emplace_back(models.only, 0);
+          continue;
+        }
       }
       std::vector<Location> found;
       for (auto [node, parent] : mapping.at(p.parent)) {
+        if (reference && leaf_references.at(node) != *reference)
+          continue;
         const auto &m = model(node);
-        auto children = indices.at(node).children(parent);
+        auto children = indices.at(node)->children(parent);
         if (p.parent == 1 && p.type == 32 &&
-            match(p, m, 0, node, indices.at(node)))
+            match(p, m, 0, node, *indices.at(node)))
           found.emplace_back(node, 0);
         for (size_t j = 0; j < children.size(); ++j) {
           auto child = children[j];
-          if (match(p, m, child, node, indices.at(node)) &&
+          if (match(p, m, child, node, *indices.at(node)) &&
               (!(p.flags & 64) || p.sibling < 0 ||
                static_cast<size_t>(p.sibling) == j))
             found.emplace_back(node, child);
@@ -1081,7 +1137,7 @@ class Loader {
         std::erase_if(found, [&](const Location &candidate) {
           return !matches_path_bounds(
               p, candidate.first, candidate.second,
-              indices.at(candidate.first), path_unit_scale,
+              *indices.at(candidate.first), path_unit_scale,
               include_descendants, path_bounds_cache);
         });
       }
@@ -1108,10 +1164,10 @@ class Loader {
           while (!paths.empty()) {
             auto p = paths.back();
             paths.pop_back();
-            for (auto instance : indices.at(node).instances(p))
+            for (auto instance : indices.at(node)->instances(p))
               overrides[{node, instance}].push_back(
                   {source_id, none, selection.appearance});
-            auto children = indices.at(node).children(p);
+            auto children = indices.at(node)->children(p);
             paths.insert(paths.end(), children.begin(), children.end());
           }
         }
@@ -1249,7 +1305,7 @@ class Loader {
           matrix[12 + i] *= scale;
           matrix[i * 4 + 3] /= scale;
         }
-        for (Id instance : indices.at(leaf).instances(path))
+        for (Id instance : indices.at(leaf)->instances(path))
           transform_overrides[{owner, leaf, instance}] = matrix;
       }
     }
@@ -1262,30 +1318,27 @@ class Loader {
       missing("reference depth exceeded: " + utf8(file));
       return;
     }
-    auto k = key(file);
-    if (active.contains(k)) {
-      out.nodes[node].status = "cycle";
-      missing("cyclic reference: " + utf8(file));
-      return;
-    }
-    active.insert(k);
-    struct End {
-      std::set<std::string> &a;
-      std::string k;
-      ~End() { a.erase(k); }
-    } end{active, k};
     Id sid;
     try {
-      sid = source(file, nwf_context_namespace);
+      sid = source(file, depth ? std::string_view(partition)
+                               : nwf_context_namespace);
     } catch (const std::exception &e) {
       out.nodes[node].status = "parse_error";
       missing(utf8(file) + ": " + e.what());
       return;
     }
-    out.nodes[node].source = sid;
-    out.nodes[node].status = "loaded";
+    // Resolve the context first so implicit and explicit defaults alias, but
+    // a reference to another sheet of this same file is not a cycle.
     auto scene = out.sources[sid].scene;
     auto nwf = out.sources[sid].nwf;
+    if (nwf && active.contains(sid)) {
+      out.nodes[node].status = "cycle";
+      missing("cyclic reference: " + utf8(file) + " [" +
+              nwf->path_map_namespace + "]");
+      return;
+    }
+    out.nodes[node].source = sid;
+    out.nodes[node].status = "loaded";
     if (scene) {
       for (const auto &w : scene->warnings)
         if (w.find("external geometry descriptors retained; point/mesh "
@@ -1298,6 +1351,9 @@ class Loader {
         if (!partition.empty() && m.name != partition)
           continue;
         found = true;
+        require(out.nodes.size() <
+                    std::min<uint64_t>(none, options.reader.max_objects),
+                "project occurrence limit");
         ProjectNode n;
         n.parent = node;
         n.source = sid;
@@ -1318,8 +1374,17 @@ class Loader {
                 utf8(file));
       return;
     }
+    active.insert(sid);
+    struct End {
+      std::set<Id> &active;
+      Id id;
+      ~End() { active.erase(id); }
+    } end{active, sid};
     for (size_t i = 0; i < nwf->references.size(); ++i) {
       const auto &r = nwf->references[i];
+      require(out.nodes.size() <
+                  std::min<uint64_t>(none, options.reader.max_objects),
+              "project occurrence limit");
       ProjectNode n;
       n.parent = node;
       n.reference = static_cast<Id>(i);

@@ -231,7 +231,11 @@ options.nwf_context_namespace = "com.autodesk.dwf.ePlot_<sheet-id>";
 auto project = nwd::load_project("drawing.nwf", options);
 ```
 
-该选择只作用于根 NWF；嵌套 NWF 使用自身默认上下文。`Document::read_nwf_context(namespace)` 可单独读取精确命名空间；空字符串保持 `read_nwf()` 的默认行为。启用 `reader.products` 时，产品目录仍覆盖整个文件。项目绑定和 Presenter 资源只排除已确认属于其他 SceneSet 的块。缺少对应 SceneSet 的非空路径引用会报告为未解析，避免误用当前图纸的 PathMap。
+`nwf_context_namespace` 只指定根 NWF。`Document::read_nwf_context(namespace)` 可以单独读取指定的图纸。空字符串优先选择 `cache`，没有 `cache` 时选择首个上下文。
+
+嵌套引用按 `NwfReference::partition` 选择目标。引用 NWF 时，非空值精确匹配目标 SceneSet 的命名空间，找不到时该引用节点会报告 `parse_error`。空值采用目标文件自身的默认上下文。引用 NWD/NWC 时，该字段筛选模型分区，空值保留全部分区。
+
+同一个 NWF 的不同图纸各有独立的 `ProjectSource`，共享文件级产品数据。重复引用同一图纸会复用来源，保留每次引用各自的 `ProjectNode` 和变换。同一条引用链回到已加载的同文件同图纸时会报告 `cycle`。启用 `reader.products` 时，产品目录仍覆盖整个文件。项目绑定和 Presenter 资源只排除已确认属于其他 SceneSet 的块。缺少对应 SceneSet 的非空路径引用会报告为未解析，避免误用当前图纸的 PathMap。
 
 ```sh
 cmake -S examples -B build-examples -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/path/to/install
