@@ -61,6 +61,7 @@ class Fragments {
       references.resize(id + 1);
     require(references[id].type == 0, "duplicate object ID");
     uint32_t type = r.u32();
+    require(type != 0, "invalid fragment object class");
     Ref ref{type, none};
     if (type != 182)
       references[id] = ref; // reserve before children can redefine this wire ID
@@ -182,21 +183,57 @@ public:
   Fragments(Model &model, std::span<const uint8_t> bytes, uint32_t v,
             const Options &o)
       : r(bytes, "fragments"), m(model), version(v), options(o) {}
-  void read() {
-    uint32_t count = r.u32();
-    require(count <= options.max_objects, "fragment count resource limit");
-    m.instances.reserve(count);
-    references.reserve(
-        std::min<uint64_t>(options.max_objects, uint64_t(count) * 2 + 100));
+  void read_array() {
+    const auto count = r.u32();
+    const auto start = m.instances.size() + m.null_fragment_positions.size();
+    const auto total = start + count;
+    require(total <= options.max_objects && total < none,
+            "fragment count resource limit");
+    require(count <= (r.data.size() - r.pos) / 4, "truncated fragment array");
+    // A null header occupies only four bytes. Bound initial allocation by
+    // the number of complete shapes or back-references that could fit.
+    const auto capacity = std::min<size_t>(count, (r.data.size() - r.pos) / 8);
+    m.instances.reserve(m.instances.size() + capacity);
+    if (references.empty())
+      references.reserve(
+          std::min<uint64_t>(options.max_objects, uint64_t(capacity) * 2 + 100));
     for (uint32_t i = 0; i < count; ++i) {
       size_t before = m.instances.size();
       auto ref = object();
-      require(ref.type == 13, "expected shape object");
+      if (!ref.type) {
+        m.null_fragment_positions.push_back(static_cast<Id>(start + i));
+        continue;
+      }
+      require(ref.type == 13 && ref.index < m.instances.size(),
+              "expected completed shape object");
       if (before == m.instances.size())
         m.instances.push_back(m.instances[ref.index]);
     }
+    require(m.instances.size() + m.null_fragment_positions.size() == total,
+            "fragment output count mismatch");
+  }
+  std::shared_ptr<LegacyFragmentTable> read() {
+    read_array();
+    std::shared_ptr<LegacyFragmentTable> table;
+    if (version >= 28 && version < 32) {
+      table = std::make_shared<LegacyFragmentTable>();
+      table->first_array_size = static_cast<uint32_t>(
+          m.instances.size() + m.null_fragment_positions.size());
+      if (version == 28) {
+        table->compact_frags_once_word = r.u32();
+        // Both arrays share the wire dictionary. A zero tail word is
+        // indistinguishable from four alignment bytes in a single-array file.
+        if (r.data.size() - r.pos >= 4) {
+          table->has_second_array = true;
+          read_array();
+        }
+      }
+      table->instance_ordinals.reserve(m.instances.size());
+      for (const auto &instance : m.instances)
+        table->instance_ordinals.push_back(instance.path);
+    }
     r.exact();
-    require(m.instances.size() == count, "fragment output count mismatch");
+    return table;
   }
   void read_overrides(NwfData &data) {
     auto n = r.u32();
@@ -221,9 +258,10 @@ public:
     r.exact();
   }
 };
-void read_instances(Model &m, std::span<const uint8_t> data, uint32_t version,
-                    const Options &o) {
-  Fragments(m, data, version, o).read();
+std::shared_ptr<LegacyFragmentTable>
+read_instances(Model &m, std::span<const uint8_t> data, uint32_t version,
+               const Options &o) {
+  return Fragments(m, data, version, o).read();
 }
 void read_nwf_appearances(NwfData &n, std::span<const uint8_t> data,
                           uint32_t version, const Options &o) {

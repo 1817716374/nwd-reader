@@ -305,6 +305,36 @@ void project_inline_model(Model &model, uint32_t version,
     }
     projection->instances.push_back(source);
   }
+  // The saved compact fragment array and the spatial tree are independent.
+  // Both point to shape objects. Neither order is the instance table order.
+  budget(graph.legacy_partitions.size() + 1, sizeof(uint32_t));
+  projection->fragment_offsets.push_back(0);
+  for (const auto &partition : graph.legacy_partitions) {
+    for (size_t i = 0; i < partition.shapes.size(); ++i) {
+      const auto shape = partition.shapes[i];
+      if (shape.object == none)
+        continue;
+      require(shape.graph == 0 && i < none &&
+                  projection->fragment_slots.size() < options.max_objects &&
+                  projection->fragment_slots.size() < none - 1,
+              "inline compact fragment slot limit or graph");
+      budget(1, sizeof(InlineFragmentSlot));
+      projection->fragment_slots.push_back(
+          {static_cast<Id>(i), mapped(projection->instances, shape.object)});
+    }
+    projection->fragment_offsets.push_back(
+        static_cast<uint32_t>(projection->fragment_slots.size()));
+  }
+  const auto &spatial = model.inline_partition->spatial_occurrences;
+  budget(spatial.size(), sizeof(Id));
+  projection->spatial_instances.reserve(spatial.size());
+  for (const auto &occurrence : spatial) {
+    const auto id = occurrence.object;
+    const auto instance = graph.objects[id].type == 13
+                              ? mapped(projection->instances, id)
+                              : none;
+    projection->spatial_instances.push_back(instance);
+  }
   model.inline_projection = std::move(projection);
 }
 } // namespace nwd::detail

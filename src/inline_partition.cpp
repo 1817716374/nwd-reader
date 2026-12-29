@@ -1,5 +1,86 @@
 #include "internal.hpp"
 namespace nwd::detail {
+namespace {
+// Group complete root-to-node identities once. Equal sequences share a
+// candidate range, without conflating the occurrences or expanding Cartesian
+// products for a repeated subtree.
+struct PathSequences {
+  std::vector<Id> canonical;
+  std::vector<FragmentOrdinal> groups;
+  std::unordered_map<uint64_t, Id> sequences;
+  static uint64_t key(Id parent, Id object) {
+    return (uint64_t(parent) << 32) | object;
+  }
+  Id find(Id parent, Id object) const {
+    auto it = sequences.find(key(parent, object));
+    return it == sequences.end() ? none : it->second;
+  }
+  PathSequences(std::span<const Path> paths, std::vector<Id> &candidates,
+                bool reverse = false) {
+    canonical.reserve(paths.size());
+    for (const auto &path : paths) {
+      Id parent = path.parent == none ? none : canonical[path.parent];
+      auto [it, inserted] = sequences.emplace(
+          key(parent, path.object), static_cast<Id>(groups.size()));
+      if (inserted)
+        groups.emplace_back();
+      canonical.push_back(it->second);
+      ++groups[it->second].count;
+    }
+    uint32_t offset = 0;
+    for (auto &group : groups) {
+      group.offset = offset;
+      offset += group.count;
+    }
+    candidates.resize(paths.size());
+    auto next = groups;
+    for (Id i = 0; i < paths.size(); ++i) {
+      const auto path = reverse ? static_cast<Id>(paths.size() - 1 - i) : i;
+      candidates[next[canonical[path]].offset++] = path;
+    }
+  }
+};
+} // namespace
+
+void bind_fragment_ordinals(Model &model, LegacyFragmentTable &table,
+                            uint32_t version) {
+  const auto &graph = model.graphs.at(model.hierarchy_graph);
+  if (table.run_paths_present) {
+    // Model.paths uses reverse sibling preorder before v37. Reversing the
+    // leaves alone restores the source child order used by the ordinal walk.
+    PathSequences sequences(model.paths, table.path_candidates, true);
+    if (version == 28) {
+      for (size_t i = 1; i < table.node_offsets.size(); ++i) {
+        const auto begin = table.node_offsets[i - 1], end = table.node_offsets[i];
+        Id group = none;
+        for (auto j = begin; j < end; ++j) {
+          group = sequences.find(group, table.nodes[j]);
+          if (group == none)
+            break;
+        }
+        if (group != none && graph.objects[table.nodes[end - 1]].type == 22)
+          table.ordinals.push_back(sequences.groups[group]);
+        else
+          table.ordinals.emplace_back();
+      }
+    } else {
+      for (size_t i = model.paths.size(); i-- > 1;)
+        if (graph.objects[model.paths[i].object].type == 22)
+          table.ordinals.push_back(sequences.groups[sequences.canonical[i]]);
+    }
+  }
+  require(table.instance_ordinals.size() == model.instances.size(),
+          "fragment ordinal count mismatch");
+  for (size_t i = 0; i < model.instances.size(); ++i) {
+    const auto ordinal = table.instance_ordinals[i];
+    require(ordinal < table.ordinals.size(), "fragment ordinal outside table");
+    const auto &entry = table.ordinals[ordinal];
+    require(entry.count, "fragment ordinal has no matching geometry path");
+    model.instances[i].path = table.path_candidates[entry.offset];
+  }
+  table.hierarchy_loaded = true;
+}
+
 void bind_inline_partition(Model &model, const Options &options,
                            uint32_t version) {
   require(!model.graphs.empty(), "inline partition graph missing");
@@ -10,15 +91,6 @@ void bind_inline_partition(Model &model, const Options &options,
   const auto root = graph.roots[0];
   auto index = std::make_shared<InlinePartitionIndex>();
   std::vector<Path> paths;
-  std::vector<Id> canonical;
-  struct Group {
-    uint32_t offset = 0, count = 0;
-  };
-  std::vector<Group> groups;
-  std::unordered_map<uint64_t, Id> sequences;
-  auto key = [](Id parent, Id object) {
-    return (uint64_t(parent) << 32) | object;
-  };
   auto logical = [](uint32_t type) {
     return type == 22 || type == 25 || type == 32 || type == 53;
   };
@@ -40,15 +112,6 @@ void bind_inline_partition(Model &model, const Options &options,
             "inline occurrence count limit");
     const auto occurrence = static_cast<Id>(out.size());
     out.push_back({parent, object});
-    if (!spatial) {
-      auto [it, inserted] = sequences.emplace(
-          key(parent == none ? none : canonical[parent], object),
-          static_cast<Id>(groups.size()));
-      if (inserted)
-        groups.emplace_back();
-      canonical.push_back(it->second);
-      ++groups[it->second].count;
-    }
     active[object] = true;
     stack.push_back({object, occurrence});
     return occurrence;
@@ -78,15 +141,9 @@ void bind_inline_partition(Model &model, const Options &options,
     return first;
   };
   expand(root, false);
-  uint32_t offset = 0;
-  for (auto &group : groups) {
-    group.offset = offset;
-    offset += group.count;
-  }
-  index->path_candidates.resize(paths.size());
-  auto next = groups;
-  for (Id i = 0; i < paths.size(); ++i)
-    index->path_candidates[next[canonical[i]].offset++] = i;
+  // FindLink uses original child order even where the public numeric path
+  // IDs follow a reverse sibling walk. Equal sequences have equal depth.
+  const PathSequences sequences(paths, index->path_candidates, version < 37);
   std::unordered_map<Id, Id> bindings;
   auto bind_path = [&](Id owner) {
     if (owner == none)
@@ -101,22 +158,19 @@ void bind_inline_partition(Model &model, const Options &options,
     InlinePathBinding value;
     value.owner = owner;
     Id group = none;
-    bool matches = !refs.empty();
+    bool matches = true;
     for (const auto ref : refs) {
       require(ref.graph == 0 && ref.object < graph.objects.size() &&
                   logical(graph.objects[ref.object].type),
               "inline path node reference");
-      if (!matches)
-        continue;
-      auto entry = sequences.find(key(group, ref.object));
-      if (entry == sequences.end())
-        matches = false;
-      else
-        group = entry->second;
+      if (matches) {
+        group = sequences.find(group, ref.object);
+        matches = group != none;
+      }
     }
-    if (matches) {
-      value.offset = groups[group].offset;
-      value.count = groups[group].count;
+    if (group != none) {
+      value.offset = sequences.groups[group].offset;
+      value.count = sequences.groups[group].count;
       value.status = value.count == 1 ? InlinePathStatus::unique
                                       : InlinePathStatus::ambiguous;
     } else if (!refs.empty())
@@ -176,9 +230,8 @@ void bind_inline_partition(Model &model, const Options &options,
     }
     index->spatial_roots.push_back({partition.owner, occurrence});
   }
-  // Commit only after both domains validate; raw graphs and shared payloads
-  // are retained. Type-1/4 stream IDs denote partition fragment slots; this
-  // projection still does not invent links from those slots to Model.instances.
+  // Keep the two occurrence domains separate. Instance IDs are assigned
+  // later by project_inline_model, after shape binding is complete.
   model.paths = std::move(paths);
   model.hierarchy_graph = 0;
   model.inline_partition = std::move(index);

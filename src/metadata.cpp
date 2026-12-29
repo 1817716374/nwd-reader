@@ -1349,11 +1349,16 @@ public:
     input.pos = r.pos;
     return id;
   }
-  std::vector<uint32_t> hierarchy() {
-    auto n = count();
-    std::vector<uint32_t> pages(n);
-    for (auto &v : pages)
-      v = count();
+  std::vector<uint32_t> hierarchy(LegacyFragmentTable *legacy,
+                                  bool &run_paths) {
+    std::vector<uint32_t> pages;
+    if (version >= 43) {
+      const auto size = count();
+      require(size <= (r.data.size() - r.pos) / 4, "truncated page counts");
+      pages.resize(size);
+      for (auto &v : pages)
+        v = count();
+    }
     auto rootid = r.u32();
     require(rootid >= 100 && rootid < options.max_objects,
             "invalid hierarchy root");
@@ -1361,10 +1366,34 @@ public:
     ids[rootid] = 0;
     graph.objects.emplace_back();
     graph.objects[0].type = 32;
-    n = count();
+    const auto n = count();
     for (uint32_t j = 0; j < n; ++j)
       graph.roots.push_back(object());
-    require(r.u32() == 1, "unsupported run path layout");
+    run_paths = true;
+    if (version == 28) {
+      require(legacy, "missing explicit fragment path table");
+      const auto paths = count();
+      legacy->node_offsets.push_back(0);
+      for (uint32_t i = 0; i < paths; ++i) {
+        const auto length = count();
+        const auto end = legacy->nodes.size() + length;
+        require(end <= options.max_objects && end < none,
+                "fragment path node count limit");
+        for (uint32_t j = 0; j < length; ++j) {
+          const auto node = object();
+          require(node != none, "null fragment path node");
+          const auto type = graph.objects[node].type;
+          require(type == 22 || type == 25 || type == 32 || type == 53,
+                  "fragment path entry is not a logical node");
+          legacy->nodes.push_back(node);
+        }
+        legacy->node_offsets.push_back(static_cast<uint32_t>(end));
+      }
+    } else if (version >= 30) {
+      run_paths = r.u32() != 0;
+    }
+    if (legacy)
+      legacy->run_paths_present = run_paths;
     r.exact();
     return pages;
   }
@@ -1406,7 +1435,11 @@ void read_partition(Model &model, std::span<const uint8_t> part,
   model.schema_references.clear();
   GraphReader(part, model.graphs[0], 0, version, options, true, context)
       .partition();
-  auto &partition = model.graphs[0].objects[model.graphs[0].roots[0]];
+  const auto root = model.graphs[0].roots.at(0);
+  require(root < model.graphs[0].objects.size() &&
+              model.graphs[0].objects[root].type == 32,
+          "invalid partition root");
+  auto &partition = model.graphs[0].objects[root];
   require(partition.integers.size() >= 7, "incomplete partition header");
   model.linear_units = static_cast<int>(partition.integers[5]);
   switch (model.linear_units) {
@@ -1469,7 +1502,8 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
                    const std::vector<Chunk> &chunks, uint32_t version,
                    const Options &options, std::vector<bool> &parsed,
                    const GeometryStreamContext *context,
-                   std::span<const SchemaDefinition> schemas) {
+                   std::span<const SchemaDefinition> schemas,
+                   LegacyFragmentTable *legacy) {
   if (version < 28)
     throw UnsupportedLayout("inline model requires legacy container loading");
   auto find = [&](const std::string &suffix) -> const Chunk & {
@@ -1515,8 +1549,11 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
   auto part = raw("LcOpNwdPartition");
   read_partition(model, part, version, options);
   auto hierarchy = raw("LcOpNwdLogicalHierarchy");
-  auto counts =
-      GraphReader(hierarchy, model.graphs[1], 1, version, options).hierarchy();
+  bool run_paths = false;
+  auto counts = GraphReader(hierarchy, model.graphs[1], 1, version, options)
+                    .hierarchy(legacy, run_paths);
+  require(run_paths || model.instances.empty(),
+          "fragments require a populated run path table");
   if (!counts.empty()) {
     auto &chunk = find("LcOaPartitionProps");
     require(chunk.index_bytes && chunk.prefix_bytes,
@@ -1601,12 +1638,18 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
           "unbound property page records");
   model.paths.push_back({none, 0});
   std::vector<bool> active(graph.objects.size());
+  active[0] = true;
   std::function<void(Id, Id, unsigned)> walk = [&](Id id, Id parent,
                                                    unsigned depth) {
     require(depth < 512 && id < graph.objects.size() && !active[id],
             "invalid/cyclic hierarchy");
-    require(model.paths.size() < options.max_objects,
+    require(model.paths.size() < options.max_objects && model.paths.size() < none,
             "expanded path count limit");
+    if (legacy) {
+      const auto type = graph.objects[id].type;
+      require(type == 22 || type == 25 || type == 32 || type == 53,
+              "invalid legacy logical child type");
+    }
     active[id] = true;
     Id path = static_cast<Id>(model.paths.size());
     model.paths.push_back({parent, id});
@@ -1627,6 +1670,8 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
     for (Id id : graph.roots)
       walk(id, 0, 0);
   }
+  if (legacy)
+    bind_fragment_ordinals(model, *legacy, version);
 }
 } // namespace nwd::detail
 

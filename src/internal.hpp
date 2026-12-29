@@ -286,8 +286,8 @@ void read_geometry(Model &, std::span<const uint8_t>, const Chunk &,
                    const Options &, const GeometryStreamContext * = nullptr,
                    uint32_t wire_version = UINT32_MAX,
                    bool use_shared_nodes = true);
-void read_instances(Model &, std::span<const uint8_t>, uint32_t,
-                    const Options &);
+std::shared_ptr<LegacyFragmentTable>
+read_instances(Model &, std::span<const uint8_t>, uint32_t, const Options &);
 void read_nwf_appearances(NwfData &, std::span<const uint8_t>, uint32_t,
                           const Options &);
 void decode_external_payload(ExternalGeometry &,
@@ -326,6 +326,7 @@ SchemaInstance read_schema_instance(Cursor &,
 void read_partition(Model &, std::span<const uint8_t>, uint32_t,
                     const Options &, const GeometryStreamContext * = nullptr);
 void bind_inline_partition(Model &, const Options &, uint32_t version);
+void bind_fragment_ordinals(Model &, LegacyFragmentTable &, uint32_t version);
 void project_inline_model(Model &, uint32_t, const Options &);
 void read_shared_nodes(Model &, std::span<const uint8_t>, uint32_t,
                        const Options &,
@@ -333,7 +334,8 @@ void read_shared_nodes(Model &, std::span<const uint8_t>, uint32_t,
 void read_metadata(Model &, std::span<const uint8_t>,
                    const std::vector<Chunk> &, uint32_t, const Options &,
                    std::vector<bool> &, const GeometryStreamContext * = nullptr,
-                   std::span<const SchemaDefinition> = {});
+                   std::span<const SchemaDefinition> = {},
+                   LegacyFragmentTable * = nullptr);
 // Visit stored path identities without flattening or copying source records.
 // Return false for a malformed public record or a rejected identity.
 template <class F> bool saved_path_links(const SavedItems &saved, F accept) {

@@ -178,7 +178,9 @@ bool bind_native_fragment_slots(const Model &model, uint32_t version,
                                 SpatialHierarchy &tree) {
   tree.fragment_instances.clear();
   tree.fragment_slots_verified = false;
-  if (version < 29 || version > 448 || model.inline_projection) {
+  if (version < 28 || version > 448 || model.inline_projection ||
+      (version == 28 && (!model.legacy_fragments ||
+                         !model.legacy_fragments->compact_frags_once_word.has_value()))) {
     tree.fragment_mapping_diagnostic =
         "spatial mapping requires a supported separate fragment table";
     return false;
@@ -685,7 +687,8 @@ Scene Document::read_scene() const {
       };
       phase = std::chrono::steady_clock::now();
       auto raw = read_chunk(find("LcOpNwdFragments"));
-      read_instances(m, raw, version(), impl_->options);
+      auto legacy = read_instances(m, raw, version(), impl_->options);
+      m.legacy_fragments = legacy;
       raw.clear();
       raw.shrink_to_fit();
       out.timing.instances_ms += elapsed(phase);
@@ -703,7 +706,7 @@ Scene Document::read_scene() const {
           read_metadata(m, impl_->file, out.chunks, version(), impl_->options,
                         out.parsed_chunks,
                         geometry_context ? &*geometry_context : nullptr,
-                        out.schemas);
+                        out.schemas, legacy.get());
           for (Id schema : m.schema_references)
             require(schema == none || schema < out.schemas.size(),
                     "partition schema reference outside global table");

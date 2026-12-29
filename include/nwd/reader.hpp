@@ -232,7 +232,12 @@ struct LegacyPartitionRecord {
   Id owner = none;
   Reference spatial_root;
   std::vector<Reference> shapes; // original order, including null references
-  uint32_t flag = 0; // raw serialized boolean; semantic name not established
+  uint32_t flag = 0; // raw CompactFragsOnce word, present with shapes
+  std::optional<bool> compact_frags_once() const {
+    if (!shapes_present)
+      return std::nullopt;
+    return flag != 0;
+  }
   // Derived stream position immediately before the spatial root. At the
   // stream's root partition this is when native logical links become ready.
   std::optional<uint64_t> path_links_ready_offset;
@@ -2376,12 +2381,39 @@ struct InlinePartitionIndex {
 struct InlineObjectBinding {
   Id owner = none, value = none; // graph0 identity -> corresponding Model table
 };
+struct InlineFragmentSlot {
+  Id source_slot = none; // LegacyPartitionRecord::shapes, before skipping nulls
+  Id instance = none;    // Model::instances, none for an unbound shape
+};
 struct InlineModelProjection {
   std::vector<InlineObjectBinding> geometries, geometry_references, transforms,
       materials, appearances, assets, instances;
   // These old appearance fields remain in graph0's geometry arena rather
   // than being guessed into modern appearance flags/overrides.
   std::vector<Id> legacy_appearance_fields;
+  // Ranges in legacy_partitions order. Repeated shape references keep slots.
+  std::vector<uint32_t> fragment_offsets;
+  std::vector<InlineFragmentSlot> fragment_slots;
+  // Parallel to spatial_occurrences, none for a group or an unbound shape.
+  std::vector<Id> spatial_instances;
+};
+// Separate fragment streams in versions 28..31 use ordinal IDs. Each
+// candidate is a Model.paths occurrence, never an object or wire ID.
+struct FragmentOrdinal {
+  uint32_t offset = 0, count = 0; // range in path_candidates
+};
+struct LegacyFragmentTable {
+  std::vector<Id> instance_ordinals; // in instance slot order, even without metadata
+  std::vector<FragmentOrdinal> ordinals;
+  std::vector<Id> path_candidates; // shared ranges, first in source child order
+  // Version 28 explicit paths in hierarchy graph object IDs, including root.
+  std::vector<uint32_t> node_offsets; // one more offset than paths
+  std::vector<Id> nodes;
+  uint32_t first_array_size = 0; // serialized count, including nulls
+  std::optional<uint32_t> compact_frags_once_word; // v28, nonzero means true
+  bool has_second_array = false; // a zero count may also represent padding
+  bool hierarchy_loaded = false;
+  bool run_paths_present = false;
 };
 struct Model {
   std::string name;
@@ -2409,6 +2441,10 @@ struct Model {
   double meters_per_unit = 0;
   bool raw_coordinates = false;
   unsigned normal_bits = 0;
+  std::shared_ptr<const LegacyFragmentTable> legacy_fragments;
+  // Separate streams (28+). Sorted zero-based positions in the serialized
+  // arrays, concatenated before nulls are skipped for the native slot table.
+  std::vector<Id> null_fragment_positions;
 };
 enum class MetadataProteinMaterialAssetMatchKind {
   graph_object_identity,

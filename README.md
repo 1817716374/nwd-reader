@@ -127,6 +127,16 @@ auto camera_in_target = nwd::transformed_camera(saved_camera, placement);
 
 尚未支持的旧对象类别、共享几何类别或编码明确报错；未绑定形状和未消费块保持可检查。整文件兼容性以实际返回状态为准。静态库与调用方需使用同一版本头文件并重新编译。
 
+版本 0～27 使用原始子节点顺序选取首个完整匹配的几何路径。相同路径的多个出现位置保留在 `inline_partition->path_candidates` 中，首项可能不是最小的路径编号。`inline_projection->spatial_instances` 与 `inline_partition->spatial_occurrences` 逐项对应。分组及未绑定形状返回 `nwd::none`。版本 1～27 另有分区片段表。对第 `i` 个 `graphs[0].legacy_partitions` 记录，取 `fragment_offsets[i]` 到 `fragment_offsets[i+1]` 之间的 `fragment_slots`，右端不含在内。每项的 `source_slot` 指向原 `shapes` 数组，`instance` 指向 `Model::instances`。空引用跳过，重复引用保留，缺少路径绑定时 `instance` 为 `nwd::none`。用 `compact_frags_once()` 区分未保存的标志和显式假值。
+
+## 旧版独立片段与逻辑路径
+
+内部版本 28～31 通过 `Model::legacy_fragments` 提供片段路径序号。读取结构树后，`Instance::path` 指向 `Model::paths` 中的出现位置。原始序号保留在 `instance_ordinals`。未读取结构树时，`hierarchy_loaded` 为假，`Instance::path` 仍为原始序号。
+
+版本 28 在 `nodes` 和 `node_offsets` 保存显式路径中的结构树对象索引。版本 29～31 按原始子节点顺序对几何叶节点编号。相同的完整对象序列可能有多个出现位置，默认使用原始顺序的首项。需要检查全部候选时，按序号取 `ordinals` 中的 `offset` 和 `count`，读取 `path_candidates` 的对应区间。版本 32 起片段直接保存路径链接编号。旧版布局的实际导出器覆盖有限。
+
+独立片段表中，`Model::null_fragment_positions` 保存空引用在原始序列里的位置，编号从零开始。空间树槽号跳过空引用。版本 28 的 `first_array_size` 含空引用，`compact_frags_once_word` 保留两组片段之间的原始数值，非零为真。第二组沿用第一组的对象编号。若标志后仅有一个全零字，无法区分空数组和对齐填充，`has_second_array` 按存在空数组返回。
+
 ## 文字、解析几何与外部描述
 
 文字的 `Geometry::text_fields` 保留参数数量、字符串是否为 NULL，以及样式采用共享表索引还是图内对象引用。通过 `resolve_text_style(model, geometry)` 获取样式与状态：`resolved` 表示可用的文字样式，`null_style` 表示空样式，`unavailable` 表示表未加载或索引不可用，`wrong_type` 表示原始引用指向其他类别。返回的图视图依赖所属 Model/Geometry 的有效期；原始引用仍可检查，不能把不同索引空间混用。
@@ -928,7 +938,7 @@ for (const auto& field : simulation.ordered_fields) {
 
 `FileDatabase.tables` 保留数据库普通表的原始列与行；`DatabaseCell` 区分NULL、64位整数、浮点数、字符串和二进制字节。空BLOB与NULL、自动索引的NULL SQL与空字符串分别保留。`schema` 保留视图/索引/触发器定义，但读取器不会执行这些定义。`unread_virtual_tables` 返回保留了DDL但未读取其逻辑行的虚拟表名；对应 `ProductBlock` 状态为 `partial`，普通表和可见的shadow tables仍保留。应用表中BLOB内部格式和业务关联需另行解释。
 
-`SpatialHierarchy.nodes` 使用 `parent/first_child/next_sibling` 表达邻接关系。类型1/4的 `fragment` 和 `partition_fragment_slot()` 保留根 Partition 片段表槽号。`associations_verified` 只表示空间树块已按块名前缀绑定到来源模型；它不表示片段槽号可直接用于 `Model.instances`。读取场景并开启 `Options::products` 后，可用 `instance_for_fragment_slot(slot)` 查询实例索引。只有 `fragment_slots_verified` 为真且槽号有效时才返回值。独立片段表的映射要求内部版本在 29 至 448 之间，所有片段通过边界检查，且保存的槽号均在表内。若校验失败，原始槽号仍保留，可检查 `fragment_mapping_diagnostic`。单独 `read_products()` 保留未绑定状态。实例仍引用共享几何。
+`SpatialHierarchy.nodes` 使用 `parent/first_child/next_sibling` 表达邻接关系。类型1/4的 `fragment` 和 `partition_fragment_slot()` 保留根 Partition 片段表槽号。`associations_verified` 只表示空间树块已按块名前缀绑定到来源模型；它不表示片段槽号可直接用于 `Model.instances`。读取场景并开启 `Options::products` 后，可用 `instance_for_fragment_slot(slot)` 查询实例索引。只有 `fragment_slots_verified` 为真且槽号有效时才返回值。独立片段表的映射要求内部版本在 28 至 448 之间，所有片段通过边界检查，且保存的槽号均在表内。若校验失败，原始槽号仍保留，可检查 `fragment_mapping_diagnostic`。单独 `read_products()` 保留未绑定状态。实例仍引用共享几何。
 
 `HyperlinkOverrides.paths/nodes` 和 `NodeOverrides.paths/nodes` 分别保存路径级、节点级覆盖；节点记录的 `paths` 保留显式选择器或隐式候选列表。`TextureSpaceOverrides` 复用纹理空间记录。三种类型通过 `read_scene()` 读取时，共用与 Presenter 相同的模型命名空间和路径校验：只有 `associations_verified` 为true时，才能用 `model` 访问所属模型、将选择器视为该模型的路径索引。节点范围通过 `path_reference()` 取得共享节点身份；单独 `read_products()` 不绑定模型。
 
