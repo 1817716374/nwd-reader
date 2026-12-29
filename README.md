@@ -326,6 +326,16 @@ for (const auto& item : saved.items) { // saved 是 nwd::SavedItems
 
 `animation_enum_name(AnimationEnum, value)` 查询播放起止、停止、变量、定时器和事件触发模式的稳定名称；未知值返回空视图。例如播放起点值2表示 `current_position`，终点值2表示 `specified_time`，须选择对应枚举域。原始数值保持不变。含非空脚本的原生文件验证仍不足，应检查每块状态。
 
+### NWF 引用的 NWC 缓存 / NWC snapshots for NWF references
+
+当 NWF 通过 `LcNwcLoaderPlugin:` 引用 DWG 等源文件时，`load_project()` 默认在源文件旁、项目目录和 `search_paths` 中查找同名的 `.nwc`。只有一份候选符合保存的源路径、图纸、时间戳、大小、插件版本、选项和依赖记录时，才自动使用它。调用方的 `remaps` 优先。可设置 `ProjectOptions::use_nwc_companions = false` 关闭自动查找。
+
+引用节点的 `used_nwc_companion` 标明缓存选择，`requested_path` 保留原始路径，`project.sources[node.source].path` 给出已加载的 NWC。找到缓存但无法核实时，节点状态为 `unverified_nwc_cache`，多个匹配时为 `ambiguous_nwc_cache`。候选文件须含几何块、版本 7 的根 `LcOpDBCache` 和可比较的插件选项。源文件在本地存在时也检查大小。此功能读取保存的快照，无法确认源文件内容是否在同样大小下发生变化，也不会执行 DWG 或 Revit 转换。
+
+For NWF references using `LcNwcLoaderPlugin:`, `load_project()` looks for a same-stem `.nwc` beside the input, in the project directory and in `search_paths`. It requires embedded geometry and a single matching root `LcOpDBCache` v7 with matching saved source path, sheet, timestamp, size, plugin versions, supported options and dependencies. Explicit `remaps` take priority. Disable lookup with `ProjectOptions::use_nwc_companions = false`.
+
+Check `node.used_nwc_companion` and `node.requested_path` for the original reference. After a successful load, `project.sources[node.source].path` identifies the NWC. Unverified or ambiguous candidates leave the reference unresolved with `unverified_nwc_cache` or `ambiguous_nwc_cache`. The loader checks the size of a local input when available. It reads a saved snapshot and cannot detect same-size edits or convert source formats such as DWG or RVT.
+
 ### 节点 GUID
 
 当 NWF 的变换、材质等路径带有节点 GUID 时，`load_project()` 默认按需读取并复用所引用模型的 GUID 仓库。此时 `ProjectSource.products` 和 `Scene.products` 仍为空。如需在导入后查询仓库和其他产品块，请启用 `ProjectOptions.reader.products`。

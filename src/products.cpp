@@ -1,5 +1,6 @@
 #include "internal.hpp"
 #include "guid_store.hpp"
+#include "nwc_companion.hpp"
 #include "geometry_stream.hpp"
 #include "blowfish.hpp"
 #include <cctype>
@@ -949,19 +950,7 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     read_texture_spaces(r, v.records, version, implicit_node_map, options);
   } else if (kind == "LcOpDBCache") {
     auto &v = b.value.emplace<CacheMetadata>();
-    v.version = r.read<int32_t>();
-    if (v.version != 7)
-      throw Unsupported("cache metadata module version");
-    v.flags = r.u32();
-    v.source_filename = r.string();
-    v.source_sheet = r.string();
-    v.source_timestamp = r.read<int64_t>();
-    v.source_size = r.u64();
-    ObjectReader objects(r.data, v.objects, version, options);
-    uint64_t budget = std::min<uint64_t>(1000000, options.max_objects);
-    read_cache_data(r, v.plugins, v.references, v.options, objects, options,
-                    budget);
-    v.saved_state = boolean(r);
+    read_cache_metadata(v, r, version, options);
   } else if (kind == "LcOpNwdPublish") {
     auto &v = b.value.emplace<PublishInformation>();
     ObjectReader objects(r.data, v.objects, version, options);
@@ -1533,5 +1522,21 @@ ProductData Document::read_products() const {
       b.unparsed_tail.assign(bytes.begin() + r.pos, bytes.end());
   });
   return out;
+}
+void detail::read_cache_metadata(CacheMetadata &v, Cursor &r, uint32_t version,
+                                 const Options &options) {
+  v.version = r.read<int32_t>();
+  if (v.version != 7)
+    throw UnsupportedLayout("cache metadata module version");
+  v.flags = r.u32();
+  v.source_filename = r.string();
+  v.source_sheet = r.string();
+  v.source_timestamp = r.read<int64_t>();
+  v.source_size = r.u64();
+  ObjectReader objects(r.data, v.objects, version, options);
+  uint64_t budget = std::min<uint64_t>(1000000, options.max_objects);
+  read_cache_data(r, v.plugins, v.references, v.options, objects, options,
+                  budget);
+  v.saved_state = boolean(r);
 }
 } // namespace nwd

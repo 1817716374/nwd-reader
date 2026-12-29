@@ -1,5 +1,6 @@
 #include "internal.hpp"
 #include "guid_store.hpp"
+#include "nwc_companion.hpp"
 #include "xref_string.hpp"
 #include <cctype>
 #include <fstream>
@@ -434,6 +435,118 @@ class Loader {
           const std::vector<std::pair<std::string, std::string>> &remaps = {}) {
     return resolve_path(owner, path(requested), remaps);
   }
+  // Keep the directory identity used for validation through the scene read.
+  struct Companion {
+    std::optional<Document> document;
+    std::unique_ptr<CacheMetadata> metadata;
+  };
+  std::map<std::string, Companion> companions;
+
+  const CacheMetadata *companion_metadata(const std::filesystem::path &file) {
+    const auto k = key(file);
+    if (auto it = companions.find(k); it != companions.end())
+      return it->second.metadata.get();
+    require(companions.size() < options.reader.max_objects,
+            "NWC companion file limit");
+    auto &entry = companions[k];
+    try {
+      Document doc(file, options.reader);
+      size_t index = doc.chunks().size();
+      bool geometry = false;
+      for (size_t i = 0; i < doc.chunks().size(); ++i) {
+        const auto &c = doc.chunks()[i];
+        if (c.name == "LcOpNwfSceneSet" ||
+            c.name.ends_with("\\LcOpNwfSceneSet"))
+          return nullptr;
+        if (c.name == "LcOpNwdGeometry" ||
+            c.name.ends_with("\\LcOpNwdGeometry"))
+          geometry = true;
+        if (c.name != "LcOpDBCache")
+          continue;
+        if (index != doc.chunks().size() || c.flags > 1 || c.prefix_bytes ||
+            c.index_bytes)
+          return nullptr;
+        index = i;
+      }
+      if (!geometry || index == doc.chunks().size() || doc.version() < 92)
+        return nullptr;
+      auto raw = doc.read_chunk(index);
+      Cursor cursor(raw, "NWC cache metadata");
+      auto metadata = std::make_unique<CacheMetadata>();
+      read_cache_metadata(*metadata, cursor, doc.version(), options.reader);
+      cursor.exact();
+      entry.metadata = std::move(metadata);
+      entry.document = std::move(doc);
+    } catch (const Error &) {
+      return nullptr;
+    }
+    return entry.metadata.get();
+  }
+
+  Resolution resolve_scene(const std::filesystem::path &owner,
+                           const NwfData &data, const NwfReference &r,
+                           ProjectNode &node) {
+    auto direct = resolve(owner, r.original_path, data.path_remaps);
+    if (!options.use_nwc_companions || direct.status == "ambiguous" ||
+        !r.plugin.starts_with("LcNwcLoaderPlugin:") ||
+        r.cache_format != NwfCacheFormat::plugin_options ||
+        r.original_path.empty() || r.cache_plugins.empty())
+      return direct;
+    auto original = path(r.original_path);
+    const auto ext = key(original.extension());
+    if (ext.empty() || ext == ".nwc" || ext == ".nwd" || ext == ".nwf")
+      return direct;
+    for (const auto &[from, to] : options.remaps)
+      if (key(path(from)) == key(original))
+        return direct;
+    if (direct.status == "resolved" &&
+        key(direct.file.extension()) != ext)
+      return direct;
+
+    std::vector<std::filesystem::path> candidates;
+    auto add = [&](std::filesystem::path file) {
+      candidates.push_back(file.replace_extension(".nwc"));
+    };
+    if (!direct.file.empty())
+      add(direct.file);
+    add(owner.parent_path() / original);
+    add(owner.parent_path() / original.filename());
+    for (const auto &dir : options.search_paths) {
+      add(dir / original.filename());
+      if (original.is_relative())
+        add(dir / original);
+    }
+    Resolution match;
+    bool found = false;
+    for (const auto &file : candidates) {
+      auto candidate = choose({file});
+      if (candidate.file.empty() || candidate.file == direct.file ||
+          candidate.file == match.file)
+        continue;
+      found = true;
+      const auto *metadata = companion_metadata(candidate.file);
+      if (!metadata ||
+          !CacheComparison(data.option_values, metadata->objects).matches(
+              r, *metadata))
+        continue;
+      if (!direct.file.empty()) {
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(direct.file, ec);
+        if (ec || size != metadata->source_size)
+          continue;
+      }
+      if (!match.file.empty())
+        return {{}, "ambiguous_nwc_cache"};
+      match = std::move(candidate);
+    }
+    if (!match.file.empty()) {
+      node.used_nwc_companion = true;
+      return match;
+    }
+    if (found)
+      return {{}, "unverified_nwc_cache"};
+    return direct;
+  }
   // mode 0: binary ReadXRef; 1: JSON asset's converted QueryXRef;
   // mode 2: JSON-only URI; mode 3: preclassified Protein URI read.
   std::shared_ptr<const ProjectFileReference>
@@ -728,8 +841,14 @@ class Loader {
     require(out.sources.size() <
                 std::min<uint64_t>(none, options.reader.max_objects),
             "project source limit");
-    Document d = entry.multisheet ? *entry.multisheet
-                                  : Document(file, options.reader);
+    Document d = [&] {
+      if (entry.multisheet)
+        return *entry.multisheet;
+      if (auto it = companions.find(k); it != companions.end() &&
+          it->second.document)
+        return *it->second.document;
+      return Document(file, options.reader);
+    }();
     ProjectSource s;
     s.path = file;
     s.version = d.version();
@@ -1727,7 +1846,7 @@ class Loader {
       n.legacy_override_patch = r.legacy_override_patch;
       n.name = r.display_name.empty() ? r.name : r.display_name;
       n.requested_path = r.original_path;
-      auto resolved = resolve(file, r.original_path, nwf->path_remaps);
+      auto resolved = resolve_scene(file, *nwf, r, n);
       auto child = static_cast<Id>(out.nodes.size());
       n.status = resolved.status;
       out.nodes.push_back(std::move(n));
@@ -1735,15 +1854,21 @@ class Loader {
         missing("reference " + resolved.status + ": " + r.original_path);
         continue;
       }
-      for (const auto &c : r.cached_files)
-        if (c.size &&
-            path(c.name).filename() == path(r.original_path).filename()) {
-          std::error_code ec;
-          auto size = std::filesystem::file_size(resolved.file, ec);
-          if (!ec && size != c.size)
-            out.warnings.push_back("referenced file differs from saved size: " +
-                                   utf8(resolved.file));
-        }
+      // A remapped NWC and its original CAD input have unrelated lengths.
+      const bool converted = out.nodes[child].used_nwc_companion ||
+          (r.plugin.starts_with("LcNwcLoaderPlugin:") &&
+           key(resolved.file.extension()) == ".nwc" &&
+           key(path(r.original_path).extension()) != ".nwc");
+      if (!converted)
+        for (const auto &c : r.cached_files)
+          if (c.size &&
+              path(c.name).filename() == path(r.original_path).filename()) {
+            std::error_code ec;
+            auto size = std::filesystem::file_size(resolved.file, ec);
+            if (!ec && size != c.size)
+              out.warnings.push_back("referenced file differs from saved size: " +
+                                     utf8(resolved.file));
+          }
       visit(resolved.file, child, depth + 1, r.partition, {}, reset_children);
       auto csid = out.nodes[child].source;
       if (csid != none) {

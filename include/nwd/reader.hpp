@@ -3989,6 +3989,8 @@ struct ProjectOptions {
   FileUrlGeneration protein_url_generation = FileUrlGeneration::v2026;
   bool load_external_rcs = true;
   uint64_t max_external_rcs_voxels = 1000000;
+  // Allow matching NWC snapshots of loader inputs. Explicit remaps win.
+  bool use_nwc_companions = true;
 };
 struct ProjectSource {
   std::filesystem::path path;
@@ -4011,6 +4013,8 @@ struct ProjectNode {
                                    0, 0, 1, 0, 0, 0, 0, 1}; // meters to meters
   bool placement_supported = true;
   bool orientation_changed = false; // source/reference orientation hint differs
+  // requested_path remains the original source. ProjectSource holds the NWC.
+  bool used_nwc_companion = false;
 };
 struct ProjectAppearance {
   Id source = none, model = none,
