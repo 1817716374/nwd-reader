@@ -4,6 +4,7 @@
 #include "geometry_stream.hpp"
 #include "blowfish.hpp"
 #include <cctype>
+#include <map>
 #include <zlib.h>
 namespace nwd {
 namespace {
@@ -88,19 +89,7 @@ std::pair<std::string, std::string> string_pair(Cursor &r) {
   return {std::move(a), std::move(b)};
 }
 void comments(Cursor &r, std::vector<SavedComment> &out,
-              const Options &options) {
-  for (auto n = count(r, options.max_objects); n; --n) {
-    SavedComment v;
-    v.author = r.string();
-    v.text = r.string();
-    v.timestamp = r.read<int64_t>();
-    v.id = r.u64();
-    v.status = r.read<int32_t>();
-    out.push_back(std::move(v));
-  }
-}
-void legacy_comments(Cursor &r, std::vector<SavedComment> &out,
-                     const Options &options, uint32_t version) {
+              const Options &options, uint32_t version) {
   for (auto n = count(r, options.max_objects); n; --n) {
     SavedComment v;
     v.author = r.string();
@@ -210,7 +199,7 @@ uint32_t timeliner(Cursor &r, SavedItem &s, uint32_t version,
       find_selection(r, v.find_selection.emplace(), options);
     if (version < 229 && boolean(r))
       v.legacy_view = read_viewpoint(r, version);
-    comments(r, v.task_comments, options);
+    comments(r, v.task_comments, options, version);
     for (auto n = count(r, options.max_objects); n; --n)
       v.user_data.push_back(r.string());
     v.animation_behavior = r.u32();
@@ -575,7 +564,7 @@ uint32_t clash(Cursor &r, SavedItem &s, uint32_t version, ObjectReader &objects,
     auto &v = s.clash.emplace<ClashResultGroup>();
     issue_view(r, s, version, options);
     if (legacy)
-      comments(r, s.comments, options);
+      comments(r, s.comments, options, version);
     if (version >= 450) {
       v.test_name = r.string();
       v.priority = r.read<int32_t>();
@@ -631,7 +620,7 @@ uint32_t clash(Cursor &r, SavedItem &s, uint32_t version, ObjectReader &objects,
   }
   issue_view(r, s, version, options);
   if (legacy)
-    legacy_comments(r, s.comments, options, version);
+    comments(r, s.comments, options, version);
   auto &e = v.simulation;
   if (!legacy || version >= 93)
     e.type = r.u32();
@@ -716,7 +705,13 @@ void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
     s.offset = r.pos;
     s.type = fixed_type == none ? r.u32() : fixed_type;
     s.name = r.string(&s.name_is_null);
-    comments(r, s.comments, options);
+    if (version <= 2) {
+      auto text = r.string();
+      if (!text.empty() && text.front() != '\0')
+        s.comments.emplace_back().text = std::move(text);
+    } else {
+      comments(r, s.comments, options, version);
+    }
     if (version >= 246)
       guid(r, s.guid);
     if (version >= 410)
@@ -785,10 +780,17 @@ void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
         guid(r, v.source_guid.emplace());
       break;
     }
-    case 83: {
+    case 82:
+    case 83:
+    case 84:
+    case 85: {
       auto &v = s.light.emplace();
+      v.kind = static_cast<SavedLightKind>(s.type);
       v.object = objects.object(r);
-      require(v.object == none || out.objects.objects.at(v.object).type == 27,
+      // Web lights use the same spot object as spot lights.
+      const auto expected = s.type == 82 ? 28u : s.type == 83 ? 27u : 29u;
+      require(v.object == none ||
+                  out.objects.objects.at(v.object).type == expected,
               "saved light reference type");
       for (auto &x : v.position)
         x = r.read<double>();
@@ -798,6 +800,8 @@ void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
     }
     case 0:
       s.view = read_current_view(r, version);
+      if (version < 3)
+        break;
       // The lists have no per-item length. Stop at an unsupported list body;
       // do not scan for the next plausible camera or child header.
       s.redline_count = count(r, options.max_objects);
@@ -934,7 +938,7 @@ void legacy_selection_sets(Cursor &r, SavedItems &out, uint32_t version,
     if (version >= 36)
       implicit_selection(r, selection, objects, options, version);
     selection.source = r.string();
-    legacy_comments(r, item.comments, options, version);
+    comments(r, item.comments, options, version);
     selection.timestamp = version >= 5 ? r.read<int64_t>() : r.read<int32_t>();
     item.name = r.string(&item.name_is_null);
     if (version < 36) {
@@ -1076,7 +1080,14 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     legacy_selection_sets(r, b.value.emplace<SavedItems>(), version, options);
     return;
   }
-  if (version < 82 && version != 72 && kind != "LcOpShadOverridesElement" &&
+  const bool early_view =
+      kind == "LcOpSavedViewsElement" || kind == "LcOpCurrentAnimationElement" ||
+      kind == "LcOpBackgroundElement" || kind == "LcOpHeadlightElement" ||
+      kind == "LcOpCullingElement" || kind == "LcOpSpeedElement" ||
+      kind == "LcOpToolElement" || kind == "LcOpGraphicsSystemElement";
+  if (version < 82 && version != 72 && !early_view &&
+      !(kind == "LcOpDBCache" && version >= 72) &&
+      kind != "LcOpShadOverridesElement" &&
       kind != "LcOpClashElement" && kind != "LcOpNextCommentIdElement" &&
       !(kind == "LcOpNwdSpatialHierarchy" && version >= 28))
     throw Unsupported("product version not validated below 82");
@@ -1531,7 +1542,8 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     if (version >= 105)
       v.far_mode = r.u32();
     v.far_distance = r.read<double>();
-    v.backface_mode = r.u32();
+    if (version >= 65)
+      v.backface_mode = r.u32();
   } else if (kind == "LcOpSpeedElement") {
     b.value = NavigationSpeed{r.read<double>()};
   } else if (kind == "LcOpNextCommentIdElement") {
@@ -1557,6 +1569,114 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
   }
 }
 } // namespace
+std::optional<std::array<double, 3>> SavedLight::direction() const noexcept {
+  if (kind == SavedLightKind::point)
+    return std::nullopt;
+  std::array<double, 3> d{};
+  for (size_t i = 0; i < d.size(); ++i)
+    d[i] = target[i] - position[i];
+  const double length = std::hypot(d[0], d[1], d[2]);
+  if (!std::isfinite(length) || length == 0)
+    return std::nullopt;
+  for (double &x : d)
+    x /= length;
+  return d;
+}
+
+SavedLightIndex::SavedLightIndex(const Scene &scene, Id block) {
+  using detail::require;
+  require(scene.products && block < scene.products->blocks.size() &&
+              block < scene.products->chunks.size(),
+          "saved light block missing");
+  const auto &b = scene.products->blocks[block];
+  const auto *saved = std::get_if<SavedItems>(&b.value);
+  const std::string_view name = scene.products->chunks[block].name;
+  const auto split = name.rfind('\\');
+  const auto prefix = split == name.npos ? std::string_view{}
+                                         : name.substr(0, split);
+  require(saved && b.status == ProductStatus::decoded &&
+              name.substr(split == name.npos ? 0 : split + 1) ==
+                  "LcOpLightsElement",
+          "expected decoded saved light block");
+  require(scene.models.size() < none && saved->items.size() < none,
+          "light index limit");
+  entries_.resize(saved->items.size());
+  for (Id i = 0; i < scene.models.size(); ++i) {
+    if (scene.models[i].name != prefix)
+      continue;
+    if (model_ != none) {
+      model_ = none;
+      return;
+    }
+    model_ = i;
+  }
+  if (model_ == none || scene.version < 411 || scene.version >= 443)
+    return;
+
+  using Guid = std::array<uint8_t, 16>;
+  using Key = std::pair<Guid, uint32_t>;
+  auto key = [&](const ObjectGraph &graph, Id gid, const Object &o)
+      -> std::optional<Key> {
+    if (o.type < 27 || o.type > 29 || o.references.size() != 1)
+      return {};
+    auto asset = o.references.front();
+    if (asset.graph != gid || asset.object >= graph.objects.size() ||
+        graph.objects[asset.object].type != 182)
+      return {};
+    const auto fields =
+        protein_asset_fields(graph, asset.object, scene.version, gid);
+    if (!fields.guid || *fields.guid == Guid{})
+      return {};
+    return Key{*fields.guid, o.type};
+  };
+
+  // Repeated items share a single range, even for ambiguous GUIDs.
+  struct Group {
+    std::vector<Reference> candidates;
+    Id first = none;
+  };
+  std::map<Key, Group> groups;
+  std::vector<std::pair<Id, Group *>> pending;
+  for (Id i = 0; i < saved->items.size(); ++i) {
+    const auto &light = saved->items[i].light;
+    if (!light || light->object == none)
+      continue;
+    require(light->object < saved->objects.objects.size(),
+            "invalid saved light ID");
+    if (auto k = key(saved->objects, 0, saved->objects.objects[light->object]))
+      pending.emplace_back(i, &groups[*k]);
+  }
+  if (groups.empty())
+    return;
+  const auto &graphs = scene.models[model_].graphs;
+  require(graphs.size() < none, "light index graph limit");
+  for (Id g = 0; g < graphs.size(); ++g) {
+    const auto &graph = graphs[g];
+    require(graph.objects.size() < none, "light index object limit");
+    for (Id i = 0; i < graph.objects.size(); ++i)
+      if (auto k = key(graph, g, graph.objects[i])) {
+        auto it = groups.find(*k);
+        if (it != groups.end())
+          it->second.candidates.push_back({g, i});
+      }
+  }
+  for (auto [i, group] : pending) {
+    const auto &refs = group->candidates;
+    if (group->first == none) {
+      require(refs.size() < none - matches_.size(), "light candidate limit");
+      group->first = static_cast<Id>(matches_.size());
+      matches_.insert(matches_.end(), refs.begin(), refs.end());
+    }
+    entries_[i] = {group->first, static_cast<Id>(refs.size())};
+  }
+}
+
+std::span<const Reference> SavedLightIndex::candidates(Id item) const {
+  detail::require(item < entries_.size(), "saved light item outside block");
+  const auto &entry = entries_[item];
+  return std::span<const Reference>(matches_).subspan(entry.first, entry.count);
+}
+
 void detail::read_guid_store(GuidStore &v, Cursor &r, const Options &options) {
   v.present = boolean(r);
   if (v.present) {
@@ -1763,6 +1883,27 @@ ProductData Document::read_products() const {
 void detail::read_cache_metadata(CacheMetadata &v, Cursor &r, uint32_t version,
                                  const Options &options) {
   v.version = r.read<int32_t>();
+  if (v.version == 5 && version >= 72 && version < 92) {
+    auto &legacy = v.legacy.emplace();
+    legacy.plugin = r.string();
+    legacy.plugin_version = r.read<int32_t>();
+    legacy.collapse_type = r.read<int32_t>();
+    legacy.prefix_word = r.u32();
+    if (legacy.prefix_word != 0)
+      throw UnsupportedLayout("legacy cache prefix word");
+    v.source_filename = r.string();
+    v.source_timestamp = r.read<int64_t>();
+    v.source_size = r.u64();
+    ObjectReader objects(r.data, v.objects, version, options);
+    uint64_t budget = std::min<uint64_t>(1000000, options.max_objects);
+    read_nw5_cache_tail(r, v.references, legacy.option_count,
+                        legacy.option_values, objects, version, options, budget);
+    for (auto &word : legacy.trailing_words)
+      word = r.u32();
+    if (legacy.trailing_words[0] || legacy.trailing_words[1])
+      throw UnsupportedLayout("legacy cache trailing words");
+    return;
+  }
   if (v.version != 7)
     throw UnsupportedLayout("cache metadata module version");
   v.flags = r.u32();

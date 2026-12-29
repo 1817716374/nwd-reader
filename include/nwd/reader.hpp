@@ -2781,8 +2781,17 @@ struct Headlight {
 };
 struct Culling {
   double area_cull_threshold = 0, near_distance = 0, far_distance = 0;
-  // Modes are absent in versions before 105; do not invent stored values.
+  // Stored near/far modes begin at 105, backface mode at 65.
   std::optional<uint32_t> near_mode, far_mode, backface_mode;
+  uint32_t loaded_near_mode() const noexcept {
+    return near_mode.value_or(near_distance != 0 ? 1u : 0u);
+  }
+  uint32_t loaded_far_mode() const noexcept {
+    return far_mode.value_or(far_distance != 0 ? 1u : 0u);
+  }
+  uint32_t loaded_backface_mode() const noexcept {
+    return backface_mode.value_or(1u);
+  }
 };
 struct NavigationSpeed {
   double value = 0;
@@ -3222,10 +3231,16 @@ struct SavedFileInfo {
   std::vector<Id>
       default_sheet_matches; // SavedItems.items; preserves ambiguity
 };
+enum class SavedLightKind : uint32_t {
+  point = 82, distant = 83, spot = 84, web = 85
+};
 struct SavedLight {
-  Id object =
-      none; // SavedItems.objects, type 27; asset reference in that object
+  Id object = none; // SavedItems.objects: point 28, distant 27, spot/web 29
   std::array<double, 3> position{}, target{};
+  SavedLightKind kind = SavedLightKind::distant;
+  // Unit direction from the saved handles. Absent for a point light or
+  // a degenerate/non-finite vector. The object's own direction is separate.
+  std::optional<std::array<double, 3>> direction() const noexcept;
 };
 enum class ViewAnimationSmoothing : uint32_t { linear = 0, sync = 1, spline = 2 };
 struct ViewAnimationSettings {
@@ -3806,6 +3821,14 @@ struct NodeOverrides {
   // is a resolved model path or none; local IDs remain in embedded_map.
   std::shared_ptr<const OverridePathMap> embedded_map;
 };
+struct LegacyCacheValidation {
+  std::string plugin;
+  int32_t plugin_version = 0, collapse_type = 0;
+  uint32_t prefix_word = 0;
+  int32_t option_count = 0;
+  std::vector<Value> option_values; // ordered, IDs in CacheMetadata.objects
+  std::array<uint32_t, 2> trailing_words{}; // raw, may include padding
+};
 struct CacheMetadata {
   int32_t version = 0;
   uint32_t flags = 0;
@@ -3817,6 +3840,7 @@ struct CacheMetadata {
   std::vector<CacheOption> options;
   bool saved_state = false;
   ObjectGraph objects;
+  std::optional<LegacyCacheValidation> legacy; // cache module 5 only
 };
 struct CacheDocumentName {
   // Some third-party NWD writers store a filename as the complete
@@ -4093,6 +4117,24 @@ struct Scene {
   std::shared_ptr<const ProductData> products;
   Timing timing;
   std::vector<std::string> warnings;
+};
+// One index per decoded LcOpLightsElement. Queries return model light
+// objects of the same type with the same nonzero Protein asset GUID.
+// Candidates can share an asset. No occurrence identity is inferred.
+class SavedLightIndex {
+  struct Entry {
+    Id first = 0, count = 0;
+  };
+  Id model_ = none;
+  std::vector<Entry> entries_;
+  std::vector<Reference> matches_;
+
+public:
+  // Requires scene.products. A missing or ambiguous model namespace
+  // yields model() == none. The index owns its results.
+  SavedLightIndex(const Scene &, Id block);
+  Id model() const noexcept { return model_; }
+  std::span<const Reference> candidates(Id saved_item) const;
 };
 // One root LcOpXRefTable applies to the file's streams, including named sheets.
 // Prefixed tables are not substitutes. Scene lookup requires loaded products;

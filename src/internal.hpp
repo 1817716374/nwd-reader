@@ -330,6 +330,9 @@ CurrentView read_current_view(Cursor &, uint32_t version);
 ExternalReferenceTable read_xref_table(Cursor &, const Options &);
 void read_texture_spaces(Cursor &, std::vector<NwfTextureSpace> &, uint32_t,
                          bool implicit_node_map, const Options &);
+void read_nw5_cache_tail(Cursor &, std::vector<CachedReference> &, int32_t &,
+                         std::vector<Value> &, ObjectReader &, uint32_t version,
+                         const Options &, uint64_t &budget);
 void read_cache_data(Cursor &, std::vector<CachePlugin> &,
                      std::vector<CachedReference> &, std::vector<CacheOption> &,
                      ObjectReader &, const Options &, uint64_t &budget);

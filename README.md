@@ -969,6 +969,10 @@ Product support varies by block. Selection sets use a private path map before wi
 容器读取还识别带有明确 `lizlib` 标记的目录变体。若文件提供几何和实例、但没有原生分区或逻辑层级块，库会返回可读场景并在 `Scene::warnings` 中说明结构图缺失；不会伪造属性树或实例路径关联。四份同一第三方写入器的公开样本验证了该目录布局，但不能据此推断所有版本或写入器使用相同布局。对于其中短 UTF-8 basename 形式的 `LcOpDBCache`，产品块返回 `CacheDocumentName`；已知 version-7 二进制缓存元数据仍走原解析路径。
 Container reading also recognizes the explicitly tagged `lizlib` directory variant. If a file contains geometry and instances but omits the native partition or logical-hierarchy chunks, the library returns the available scene and reports the missing graph in `Scene::warnings`; it does not fabricate a property tree or instance-path associations. Four public samples from one third-party writer validate this directory layout, but do not imply that all versions or writers use it. For the short UTF-8 basename form of `LcOpDBCache` observed in those samples, the product block returns `CacheDocumentName`; the known version-7 binary cache metadata continues through its existing decoder.
 
+对于容器版本 72–91 的 `LcOpDBCache` 模块 5，`CacheMetadata::legacy` 提供导出插件、版本、折叠类型和按原顺序排列的 `option_values`。对象和字符串 ID 属于该块的 `CacheMetadata::objects`。源文件名、时间戳、大小和外部引用沿用公共字段。未确认含义的前缀和尾部字按原值保存，遇到非零变体时返回 `partial`。自动匹配同名 NWC 仍要求模块 7。
+
+For cache module 5 in container versions 72–91, `CacheMetadata::legacy` exposes the exporter, its version, the collapse type and ordered `option_values`. Resolve object and string IDs within `CacheMetadata::objects`. The source filename, timestamp, size and references use the common fields. Unknown prefix and trailing words are retained. Nonzero variants return `partial`. Automatic NWC companion matching still requires module 7.
+
 ```cpp
 nwd::Document file("model.nwd");
 auto data = file.read_products();
@@ -1082,6 +1086,14 @@ for (const auto& field : simulation.ordered_fields) {
 `SavedItem.sheet_info` 返回图纸 ID、初始文件和图纸、属性类别及来源 GUID。内部版本 222–430 在 `legacy_file_and_sheet` 中保留原字符串，按首个 `?` 分出 `initial_file` 与 `initial_sheet`。没有分隔符时后者未设置，末尾分隔符对应空字符串。431 起两个字段独立读取。
 
 文件根的 `file_info.default_sheet_matches` 按原始图纸ID列出所有直接子项匹配，不擅自消除重复。`light` 的 `object` 与 `material_asset` 索引属于同一 `SavedItems.objects`，现代灯光另提供 `position` 和 `target`。
+
+`SavedLight::kind` 区分点光、定向光、聚光和光度网灯。后两者都引用类型 29 的光源对象。`direction()` 返回从位置指向目标的单位向量，点光、零长度或非有限向量返回空值。启用 `Options::products` 和元数据读取后，可对已解码的灯光块构造 `SavedLightIndex(scene, block)`。在版本 411–442 中，`candidates(item)` 返回同一模型命名空间内光源类型和非零资产 GUID 均相同的所有对象引用。用 `model()` 定位模型，索引存活期间可借用结果。共享资产不能证明两条记录是同一实例。
+
+`SavedLight::kind` distinguishes point, distant, spot and photometric web lights. Spot and web lights both reference type 29. `direction()` returns the unit vector from position to target, or no value for a point light, zero length or non-finite vector. With products and metadata enabled, construct `SavedLightIndex(scene, block)` for a decoded light block. In versions 411–442, `candidates(item)` returns all objects in the same model namespace with the same light type and nonzero asset GUID. Resolve references in the model given by `model()`. Keep the index alive while using the returned span. Shared assets do not establish instance identity.
+
+`Culling` 的可选字段保留文件实际写入的模式。`loaded_near_mode()`、`loaded_far_mode()` 和 `loaded_backface_mode()` 还会按旧版本规则补出加载值。版本 0–2 的保存项批注只有文本，缺少的作者、时间、编号和状态保留默认值。
+
+The optional fields on `Culling` retain the stored modes. Use `loaded_near_mode()`, `loaded_far_mode()` and `loaded_backface_mode()` to apply legacy defaults. Saved items in versions 0–2 carry only comment text. Missing author, timestamp, ID and status fields retain their default values.
 
 `FileDatabase.tables` 保留数据库普通表的原始列与行；`DatabaseCell` 区分NULL、64位整数、浮点数、字符串和二进制字节。空BLOB与NULL、自动索引的NULL SQL与空字符串分别保留。`schema` 保留视图/索引/触发器定义，但读取器不会执行这些定义。`unread_virtual_tables` 返回保留了DDL但未读取其逻辑行的虚拟表名；对应 `ProductBlock` 状态为 `partial`，普通表和可见的shadow tables仍保留。应用表中BLOB内部格式和业务关联需另行解释。
 

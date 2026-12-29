@@ -107,6 +107,8 @@ static void read_legacy_xrefs(Cursor &r,
   require(xref_count <= std::min<uint64_t>(1000000, options.max_objects),
           "legacy NWF cache count limit");
   require(xref_count <= budget, "legacy NWF cache resource limit");
+  require(xref_count <= (r.data.size() - r.pos) / 4,
+          "truncated legacy cache references");
   budget -= xref_count;
   cached_files.reserve(cached_files.size() + xref_count);
   for (uint32_t i = 0; i < xref_count; ++i) {
@@ -136,25 +138,31 @@ static void read_legacy_cache_data(Cursor &r, NwfReference &reference,
   if (version >= 72)
     reference.collapse_type = r.read<int32_t>();
 
-  // SceneSet calls NW5 only from version72. That branch is count-bounded and
-  // null names consume a slot without constructing an xref.
-  read_legacy_xrefs(r, reference.cached_files, version, options, budget, true);
+  read_nw5_cache_tail(r, reference.cached_files,
+                      reference.legacy_option_value_count,
+                      reference.legacy_option_values, object_reader, version,
+                      options, budget);
+}
 
-  reference.legacy_option_value_count = r.read<int32_t>();
-  if (reference.legacy_option_value_count <= 0)
+void detail::read_nw5_cache_tail(Cursor &r, std::vector<CachedReference> &files,
+                                 int32_t &count, std::vector<Value> &values,
+                                 ObjectReader &objects, uint32_t version,
+                                 const Options &options, uint64_t &budget) {
+  read_legacy_xrefs(r, files, version, options, budget, true);
+  count = r.read<int32_t>();
+  if (count <= 0)
     return;
-  const auto value_count =
-      static_cast<uint32_t>(reference.legacy_option_value_count);
-  require(value_count <= std::min<uint64_t>(1000000, options.max_objects),
+  const auto n = static_cast<uint32_t>(count);
+  require(n <= std::min<uint64_t>(1000000, options.max_objects),
           "legacy NWF cache option count limit");
-  require(value_count <= budget,
-          "legacy NWF cache option resource limit");
-  budget -= value_count;
-  reference.legacy_option_values.reserve(value_count);
-  for (uint32_t i = 0; i < value_count; ++i)
-    reference.legacy_option_values.push_back(read_data_value(
-        r, [&] { return object_reader.string(r); },
-        [&] { return Reference{0, object_reader.object(r)}; }));
+  require(n <= budget, "legacy NWF cache option resource limit");
+  require(n <= (r.data.size() - r.pos) / 4, "truncated legacy cache options");
+  budget -= n;
+  values.reserve(n);
+  for (uint32_t i = 0; i < n; ++i)
+    values.push_back(read_data_value(
+        r, [&] { return objects.string(r); },
+        [&] { return Reference{0, objects.object(r)}; }));
 }
 void detail::read_source_references(Cursor &r,
                                     std::vector<NwfReference> &references,
