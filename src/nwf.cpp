@@ -270,22 +270,23 @@ std::span<const Id> detail::path_children(const Model &m, const ModelIndex &inde
 }
 bool detail::match_path_fields(const NwfPath &p, const Model &m, Id id,
                                const ModelIndex &model_index,
-                               bool legacy_fragments) {
+                               bool legacy_fragments, uint32_t ignore_fields) {
+  const auto flags = p.flags & ~ignore_fields;
   auto ref = path_reference(m, id);
   const auto &o = resolve_object(m, ref);
   const auto &g = m.graphs[ref.graph];
-  if ((p.flags & 1) && p.type != o.type)
+  if ((flags & 1) && p.type != o.type)
     return false;
-  if ((p.flags & 4) && p.name != resolve_string(g, o.name))
+  if ((flags & 4) && p.name != resolve_string(g, o.name))
     return false;
-  if (p.flags & 2) {
+  if (flags & 2) {
     if (o.class_name == none || o.class_name >= g.objects.size())
       return false;
     const auto &c = g.objects[o.class_name];
     if (c.strings.empty() || p.class_name != resolve_string(g, c.strings[0]))
       return false;
   }
-  if (p.flags & 256) {
+  if (flags & 256) {
     const auto instances = model_index.instances(id);
     if (instances.size() != p.fragment_checksums.size())
       return false;
@@ -325,22 +326,22 @@ bool detail::match_path_fields(const NwfPath &p, const Model &m, Id id,
           return false;
     }
   }
-  if (p.flags & (8 | 128)) {
+  if (flags & (8 | 128)) {
     // The high byte holds subclass flags. PathMap takes the first stable
     // attribute of each requested kind, in node attribute order.
-    auto pending = p.flags & (8u | 128u);
+    auto pending = flags & (8u | 128u);
     for (auto r : o.attributes) {
       if (r.object == none)
         continue;
       const auto &a = resolve_object(m, r);
-      const auto flags = a.flags >> 24;
-      if ((pending & 8) && (flags & 1) &&
+      const auto attributes = a.flags >> 24;
+      if ((pending & 8) && (attributes & 1) &&
           (a.type == 64 || a.type == 66 || a.type == 67)) {
         if (a.wide.empty() || a.wide[0] != p.entity)
           return false;
         pending &= ~8u;
       }
-      if ((pending & 128) && flags && (a.type == 68 || a.type == 70)) {
+      if ((pending & 128) && attributes && (a.type == 68 || a.type == 70)) {
         if (a.name == none || p.source != resolve_string(m.graphs[r.graph], a.name))
           return false;
         pending &= ~128u;

@@ -26,7 +26,18 @@ static int run(const std::filesystem::path &file) {
     // options.search_paths.push_back(texture_directory);
     // options.remaps.emplace_back(original_name, local_file);
     // options.accept_studio_bounds = true; // See the 3DS matching policy.
+    // Optional review of unresolved NWF material links, without applying them.
+    options.appearance_recovery = nwd::NwfAppearanceRecovery::inspect;
     auto project = nwd::load_project(file, options);
+    if (!project.appearance_candidates.empty()) {
+      size_t eligible = 0;
+      for (const auto &candidate : project.appearance_candidates)
+        if (candidate.evidence == nwd::NwfAppearanceEvidence::eligible)
+          ++eligible;
+      std::cout << "NWF material links reviewed "
+                << project.appearance_candidates.size()
+                << ", eligible for recovery " << eligible << '\n';
+    }
     for (const auto &src : project.sources)
       if (src.studio)
         std::cout << "3DS meshes " << src.studio->meshes.size()

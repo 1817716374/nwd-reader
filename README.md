@@ -419,6 +419,16 @@ NWF path records can inherit a fixed field mask or carry their own. `NwfPath.sib
 
 For model child paths, `NwfPath.entity` (mask `0x08`) identifies the first stable 64-bit numeric attribute on the node. `NwfPath.source` (`0x80`) holds the string from the first stable name attribute. Both must match when present. Use the reference record for file paths.
 
+**NWF 引用模型改版后的材质关联 / Material links after a model revision**
+
+`ProjectOptions::appearance_recovery` 默认为 `NwfAppearanceRecovery::disabled`，按原始路径匹配。设置 `inspect` 可检查全局路径表中未匹配的几何材质目标。通过 `NwfAppearanceBinding::candidate`（非 `none` 时）查询 `Project::appearance_candidates`。此模式保留原始绑定和外观。开启 `apply_unique` 才会将 `eligible` 候选加入外观层，`applied` 标明实际采用的记录。即使应用成功，原始路径仍可能失配，`Project::complete` 仍可能为假。
+
+`ProjectOptions::appearance_recovery` defaults to `NwfAppearanceRecovery::disabled`. Use `inspect` to review unmatched geometry material targets from the global PathMap. When `NwfAppearanceBinding::candidate` is not `none`, it indexes `Project::appearance_candidates`. Inspection preserves the original bindings and appearances. Only `apply_unique` adds eligible candidates to the appearance layers. Check `applied` on each record. The original paths can remain unmatched and `Project::complete` can remain false.
+
+此查询限定在已识别的模型引用位置，先按最近的非文件祖先 GUID 和保存字段查找，再在其子树内查找唯一匹配的几何对象。允许兄弟顺序、部分中间层级及片段校验值变化。只有位置和尺寸通过原有六坐标包围盒检查且无目标冲突时才可应用。校验结果见 `checksum_match`。包围盒相同的不同几何仍可能被误关联，建议先检查。分组折叠、复合零件拆分及类别变化的线索由 `related_paths` 返回，仅供复核。变换、选择集、碰撞及其他路径使用原始匹配结果。
+
+The search stays within the identified model occurrence. It requires a unique non-file ancestor GUID with matching saved fields and a unique matching shape below that ancestor. Sibling order, intermediate levels and fragment checksums may differ. Application requires the existing six-coordinate bounds check and no conflicting target. Inspect `checksum_match`, `max_error_meters` and `bounds_similarity` before accepting changes. The similarity compares the smaller sum of box edge lengths with the sum for the enclosing box. Different geometry can share identical bounds. `related_paths` provides review-only evidence for collapsed groups, split composite parts and changes of class. Transforms, selections, clashes and other selectors keep their original path matching.
+
 内部格式版本低于 34 时，节点覆盖块有自己的路径表。`NodeOverrides.embedded_map->links[i]` 保存第 i 条路径覆盖在该表中的原始编号。仅调用 `read_products()` 时，`paths[i].path_link` 为 `nwd::none`。读取 NWD/NWC 时，启用产品读取并在 `read_scene()` 返回后检查 `associations_verified`，再使用非空的模型路径。读取 NWF 时，设置 `ProjectOptions.reader.products = true`，从 `Project.product_bindings` 中按引用位置和块查找状态为 `resolved` 的目标。不同表中的相同编号可以指向不同构件。
 
 Before format version 34, each node override block owns a path map. `NodeOverrides.embedded_map->links[i]` is the original local ID for path override i. With `read_products()` alone, `paths[i].path_link` stays `nwd::none`. For NWD/NWC, enable product reading and check `associations_verified` after `read_scene()` before using non-null model paths. For NWF, set `ProjectOptions.reader.products = true` and use `resolved` entries in `Project.product_bindings` for the relevant occurrence and block. Equal IDs in different maps can identify different components.

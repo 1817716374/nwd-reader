@@ -4256,6 +4256,9 @@ public:
   read_products() const; // also works for NWF without embedded geometry
   const Options &options() const;
 };
+// Applies only to unresolved native NWF appearance links. It never
+// relaxes transforms, saved selections or the shared PathMap.
+enum class NwfAppearanceRecovery { disabled, inspect, apply_unique };
 struct ProjectOptions {
   Options reader;
   // Exact root NWF namespace. Nested references use their own partition
@@ -4278,6 +4281,7 @@ struct ProjectOptions {
   // and bounds match. Native fragment checksums cannot be verified there.
   // Candidates are exposed in Project::studio_bindings even when disabled.
   bool accept_studio_bounds = false;
+  NwfAppearanceRecovery appearance_recovery = NwfAppearanceRecovery::disabled;
 };
 struct StudioData; // Optional 3DS source records, see nwd/studio.hpp
 struct ProjectSource {
@@ -4383,6 +4387,7 @@ struct NwfAppearanceBinding {
   // Earlier slot with the same resolved implicit-set target. The target
   // receives this group's appearance only once. Explicit links stay ordered.
   Id duplicate_of = none;
+  Id candidate = none; // Project.appearance_candidates, also in inspect mode
 };
 // The block selects the namespace. With a SavedItems::embedded_path_map(),
 // path_link is the original local map ID, including signed null markers.
@@ -4574,6 +4579,23 @@ struct PresenterResourceReference {
   std::shared_ptr<const std::vector<uint8_t>>
       bytes; // shared embedded/external bytes when texture loading is enabled
 };
+enum class NwfAppearanceEvidence {
+  missing_anchor, ambiguous_anchor, missing_target, ambiguous_target,
+  unavailable_bounds, changed_bounds, conflicting_target, eligible,
+  collapsed_group, split_shape, reclassified_shape
+};
+struct NwfAppearanceCandidate {
+  Id owner = none, link = none; // global NWF PathMap ID within this occurrence
+  Id anchor_link = none;       // nearest saved non-file ancestor with GUID
+  Id node = none, anchor_path = none, path = none; // model occurrence and paths
+  uint32_t target_count = 0; // matching descendants, before comparing bounds
+  NwfAppearanceEvidence evidence = NwfAppearanceEvidence::missing_anchor;
+  bool checksum_match = false, applied = false;
+  std::optional<double> bounds_similarity, max_error_meters;
+  // Review only. Changed class, collapsed group or split geometry with
+  // matching aggregate bounds and fragment count. Never auto-applied.
+  std::vector<Id> related_paths;
+};
 struct StudioBinding {
   Id owner = none, link = none; // NWF occurrence and its PathMap ID
   Id node = none, path = none;  // model occurrence and Model.paths ID
@@ -4611,6 +4633,8 @@ struct Project {
   std::vector<NwfTransformBinding> transform_bindings;
   std::vector<NwfAppearanceBinding> appearance_bindings;
   std::vector<StudioBinding> studio_bindings;
+  // At most one per (owner, link), shared by repeated material slots.
+  std::vector<NwfAppearanceCandidate> appearance_candidates;
 };
 const SavedPathBinding *saved_path_binding(const Project &, Id owner, Id block,
                                            Id path_link);

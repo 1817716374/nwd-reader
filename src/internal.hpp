@@ -287,7 +287,8 @@ void read_implicit_path_map(Cursor &, uint32_t &kind, uint32_t &flags,
 std::span<const Id> path_children(const Model &, const ModelIndex &, Id parent,
                                   const NwfPath &);
 bool match_path_fields(const NwfPath &, const Model &, Id path,
-                       const ModelIndex &, bool legacy_fragments);
+                       const ModelIndex &, bool legacy_fragments,
+                       uint32_t ignore_fields = 0);
 std::vector<Id> first_source_paths(const Model &);
 bool bind_override_map(NodeOverrides &, const Model &);
 bool bind_saved_map(SavedItems &, const Model &);

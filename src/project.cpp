@@ -1059,8 +1059,8 @@ class Loader {
     const auto &n = out.nodes.at(node);
     return out.sources.at(n.source).scene->models.at(n.model);
   }
-  bool match_core_guid(const ProjectNode &node, uint32_t index,
-                       const std::array<uint8_t, 16> &guid) {
+  using Guid = std::array<uint8_t, 16>;
+  const Guid *core_guid(const ProjectNode &node, uint32_t index) {
     const auto &source = out.sources.at(node.source);
     const auto &scene = *source.scene;
     auto [it, fresh] = core_guids.try_emplace(node.source);
@@ -1069,7 +1069,7 @@ class Loader {
       cache.scopes = guid_scopes(scene, scene.chunks);
     auto &scope = cache.scopes.at(node.model);
     if (scope.block == none)
-      return false;
+      return nullptr;
     if (!scope.store && scope.status != NodeGuidStatus::unavailable_store) {
       const auto &chunk = scene.chunks.at(scope.block);
       try {
@@ -1102,29 +1102,33 @@ class Loader {
                                e.what());
       }
     }
-    return scope.status == NodeGuidStatus::resolved &&
-           index > 0 && index <= scope.store->guids.size() &&
-           scope.store->guids[index - 1] == guid;
+    if (scope.status != NodeGuidStatus::resolved ||
+        !index || index > scope.store->guids.size())
+      return nullptr;
+    return &scope.store->guids[index - 1];
   }
-  bool matches_node_guid(const NwfPath &p, Id project_node, Id path_id) {
-    if (!(p.flags & 512))
-      return true;
+  const Guid *path_guid(Id project_node, Id path_id) {
     const auto &node = out.nodes.at(project_node);
     const auto &source = out.sources.at(node.source);
     if (!source.scene)
-      return false;
+      return nullptr;
     const auto &candidate_model = source.scene->models.at(node.model);
     const auto slot = node_guid_index(path_object(candidate_model, path_id));
     if (!slot || !*slot)
-      return false;
+      return nullptr;
     if (!source.scene->products)
-      return match_core_guid(node, *slot, p.guid);
+      return core_guid(node, *slot);
     auto &index = node_guid_indices[node.source];
     if (!index)
       index = std::make_unique<NodeGuidIndex>(*source.scene);
     const auto result = index->resolve(node.model, path_id);
-    return result.status == NodeGuidStatus::resolved && result.guid &&
-           *result.guid == p.guid;
+    return result.status == NodeGuidStatus::resolved ? result.guid : nullptr;
+  }
+  bool matches_node_guid(const NwfPath &p, Id project_node, Id path_id) {
+    if (!(p.flags & 512))
+      return true;
+    auto guid = path_guid(project_node, path_id);
+    return guid && *guid == p.guid;
   }
   bool match(const NwfPath &p, const Model &m, Id id, Id project_node,
              const ModelIndex &model_index, bool legacy_fragments) {
@@ -1246,21 +1250,279 @@ class Loader {
       entry.bounds = bounds;
       entry.valid = true;
     }
-    if (!entry.valid)
-      return false;
+    return entry.valid &&
+           within_bounds(path, entry.bounds, path_unit_scale,
+                         bool(out.sources[out.nodes[project_node].source].studio));
+  }
+  static bool within_bounds(const NwfPath &path,
+                            const std::array<double, 6> &bounds,
+                            double path_unit_scale, bool studio) {
     for (unsigned axis = 0; axis < 6; ++axis) {
       const double expected = path.bounds[axis] * path_unit_scale;
       if (!std::isfinite(expected))
         return false;
       // The 3DS source frame and vertices are binary32. Only this
       // conversion uses a separate tolerance in the NWF coordinate unit.
-      const bool studio = bool(out.sources[out.nodes[project_node].source].studio);
       const double tolerance = studio ? 0.005 * path_unit_scale
                                       : 1e-4 + std::abs(expected) * 1e-10;
-      if (std::abs(entry.bounds[axis] - expected) > tolerance)
+      if (std::abs(bounds[axis] - expected) > tolerance)
         return false;
     }
     return true;
+  }
+  // Candidate boxes and the normal PathMap checks use the same metric frame.
+  // Compare sums of edge lengths, with a separate zero-size point case.
+  static void compare_boxes(NwfAppearanceCandidate &c,
+                            const std::array<double, 6> &saved,
+                            const std::array<double, 6> &actual, double scale) {
+    double a = 0, b = 0, joined = 0, error = 0;
+    for (unsigned axis = 0; axis < 3; ++axis) {
+      const double lo = saved[axis] * scale, hi = saved[axis + 3] * scale;
+      const double x = actual[axis], y = actual[axis + 3];
+      if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi || x > y)
+        return;
+      a += hi - lo;
+      b += y - x;
+      joined += std::max(hi, y) - std::min(lo, x);
+      error = std::max({error, std::abs(lo - x), std::abs(hi - y)});
+    }
+    if (!std::isfinite(joined) || !std::isfinite(error))
+      return;
+    c.max_error_meters = error;
+    c.bounds_similarity = joined ? std::min(a, b) / joined : 1.;
+  }
+
+  using Location = std::pair<Id, Id>;
+  using Mapping = std::vector<std::vector<Location>>;
+  uint64_t recovery_work = 0;
+  void recovery_budget(size_t n) {
+    require(n <= options.reader.max_objects - recovery_work,
+            "NWF appearance recovery traversal limit");
+    recovery_work += n;
+  }
+  // Review only failed material selectors. Keep this table separate from
+  // mapping: the same link may drive a transform or a saved selection.
+  std::map<Id, Id> recover_appearances(
+      Id owner, const NwfData &data, const Mapping &mapping, double scale,
+      const std::map<Id, const ModelIndex *> &indices,
+      std::map<Id, std::vector<PathBoundsCacheEntry>> &boxes) {
+    using Evidence = NwfAppearanceEvidence;
+    std::map<Id, Id> result;
+    if (options.appearance_recovery == NwfAppearanceRecovery::disabled ||
+        mapping.empty() || data.path_map_kind != 2 || !(scale > 0) ||
+        !(data.path_map_flags & 16) || (data.path_map_flags & 32))
+      return result;
+
+    // Scope GUID lookup to one model occurrence, including repeated files.
+    // Build a reverse index only for requested GUIDs.
+    struct Anchor {
+      Id path = none;
+      bool duplicate = false;
+      std::vector<Id> requests;
+    };
+    std::map<Id, std::map<Guid, Anchor>> anchors;
+    std::map<Location, Id> claimed;
+    for (const auto &selection : data.appearance_overrides) {
+      if (selection.implicit_set)
+        continue;
+      for (Id link : selection.paths) {
+        if (!link || link >= mapping.size() || result.contains(link))
+          continue;
+        if (mapping[link].size() == 1) {
+          claimed.try_emplace(mapping[link].front(), none);
+          continue;
+        }
+        const auto &p = data.paths[link];
+        constexpr unsigned shape_fields = 1 | 2 | 256;
+        if (p.type != 22 || (p.flags & shape_fields) != shape_fields ||
+            p.class_name.empty() || !p.bounds_bit16 || p.bounds_bit32 ||
+            p.fragment_checksums.empty())
+          continue;
+        Id anchor = none, root = p.parent;
+        while (root && data.paths[root].parent) {
+          recovery_budget(1);
+          const auto &a = data.paths[root];
+          if (anchor == none && (a.flags & 512) && a.guid != Guid{})
+            anchor = root;
+          root = a.parent;
+        }
+        if (!root || data.paths[root].type != 32 ||
+            mapping[root].size() != 1)
+          continue;
+        auto [node, path] = mapping[root].front();
+        const auto &source = out.sources[out.nodes[node].source];
+        if (path || source.studio || !source.scene)
+          continue;
+        require(out.appearance_candidates.size() <
+                    std::min<uint64_t>(none, options.reader.max_objects),
+                "NWF appearance candidate limit");
+        Id id = static_cast<Id>(out.appearance_candidates.size());
+        result.emplace(link, id);
+        auto &c = out.appearance_candidates.emplace_back();
+        c.owner = owner;
+        c.link = link;
+        c.node = node;
+        c.anchor_link = anchor;
+        if (anchor != none)
+          anchors[node][data.paths[anchor].guid].requests.push_back(id);
+      }
+    }
+    for (auto &[node, by_guid] : anchors) {
+      const auto &m = model(node);
+      const auto &index = *indices.at(node);
+      recovery_budget(m.paths.size());
+      for (Id k = 1; k < m.paths.size(); ++k) {
+        const auto *guid = path_guid(node, k);
+        if (!guid)
+          continue;
+        auto it = by_guid.find(*guid);
+        if (it == by_guid.end())
+          continue;
+        auto &entry = it->second;
+        entry.duplicate = entry.path != none;
+        entry.path = k;
+      }
+      for (const auto &pair : by_guid) {
+        const auto &entry = pair.second;
+        if (entry.path == none)
+          continue;
+        std::vector<Id> shapes;
+        if (!entry.duplicate) {
+          std::vector<Id> pending{entry.path};
+          while (!pending.empty()) {
+            const Id path = pending.back();
+            pending.pop_back();
+            if (path != entry.path) {
+              const auto *nested = path_guid(node, path);
+              if (nested && *nested != Guid{})
+                continue;
+              if (path_object(m, path).type == 22)
+                shapes.push_back(path);
+            }
+            const auto children = index.children(path);
+            recovery_budget(children.size());
+            pending.insert(pending.end(), children.begin(), children.end());
+          }
+        }
+        for (Id id : entry.requests) {
+          auto &c = out.appearance_candidates[id];
+          if (entry.duplicate) {
+            c.evidence = Evidence::ambiguous_anchor;
+            continue;
+          }
+          const auto &a = data.paths[c.anchor_link];
+          const bool collapsed =
+              a.type == 53 && path_object(m, entry.path).type == 22;
+          if (!match_path_fields(a, m, entry.path, index, false,
+                                 collapsed ? 1u : 0u))
+            continue;
+          c.anchor_path = entry.path;
+          const auto &p = data.paths[c.link];
+          recovery_budget(shapes.size());
+          for (Id path : shapes)
+            if (match_path_fields(p, m, path, index, false, 256) &&
+                matches_node_guid(p, node, path)) {
+              ++c.target_count;
+              c.path = path;
+            }
+          if (c.target_count != 1) {
+            c.path = none;
+            c.evidence = c.target_count ? Evidence::ambiguous_target
+                                        : Evidence::missing_target;
+            continue;
+          }
+          recovery_budget(index.instances(c.path).size());
+          c.checksum_match = match_path_fields(p, m, c.path, index, false);
+          const bool close = matches_path_bounds(p, node, c.path, index, scale,
+                                                 false, false, boxes);
+          c.evidence = Evidence::unavailable_bounds;
+          const auto &box = boxes.at(node).at(c.path);
+          if (!box.valid)
+            continue;
+          compare_boxes(c, *p.bounds_bit16, box.bounds, scale);
+          if (!c.bounds_similarity)
+            continue;
+          c.evidence = close ? Evidence::eligible : Evidence::changed_bounds;
+          auto [it, fresh] = claimed.emplace(Location{node, c.path}, id);
+          if (!fresh) {
+            c.evidence = Evidence::conflicting_target;
+            if (it->second != none)
+              out.appearance_candidates[it->second].evidence = c.evidence;
+          }
+        }
+        if (entry.duplicate)
+          continue;
+        // A revised exporter can collapse a one-shape group, change
+        // its class, or split a composite across several sibling shapes.
+        // Keep these identities for review only. Do not infer a binding.
+        for (Id id : entry.requests) {
+          auto &c = out.appearance_candidates[id];
+          if (c.evidence != Evidence::missing_target || c.anchor_path == none)
+            continue;
+          const auto &p = data.paths[c.link];
+          if (p.flags & (8 | 128 | 512))
+            continue;
+          std::vector<Id> remaining;
+          const bool collapsed = path_object(m, entry.path).type == 22;
+          if (collapsed && claimed.contains({node, entry.path}))
+            continue;
+          if (collapsed)
+            remaining.push_back(entry.path);
+          else {
+            recovery_budget(shapes.size());
+            for (Id k : shapes)
+              if (!claimed.contains({node, k}))
+                remaining.push_back(k);
+          }
+          if (remaining.empty())
+            continue;
+          const bool split = remaining.size() > 1;
+          if (split && (p.class_name != "Composite Part" || !p.name.empty()))
+            continue;
+          const auto parent = m.paths[remaining.front()].parent;
+          size_t count = 0;
+          std::array<double, 6> aggregate{};
+          bool valid = true;
+          for (Id k : remaining) {
+            const auto n = index.instances(k).size();
+            recovery_budget(n);
+            if (!n || m.paths[k].parent != parent ||
+                n > p.fragment_checksums.size() - count) {
+              valid = false;
+              break;
+            }
+            // Populate or reuse the occurrence-local box. Each part can
+            // differ from the saved total, so compare only the union.
+            matches_path_bounds(p, node, k, index, scale, false, false, boxes);
+            const auto &box = boxes.at(node).at(k);
+            if (!box.valid) {
+              valid = false;
+              break;
+            }
+            if (!count)
+              aggregate = box.bounds;
+            else
+              for (unsigned i = 0; i < 3; ++i) {
+                aggregate[i] = std::min(aggregate[i], box.bounds[i]);
+                aggregate[i + 3] =
+                    std::max(aggregate[i + 3], box.bounds[i + 3]);
+              }
+            count += n;
+          }
+          if (!valid || count != p.fragment_checksums.size() ||
+              !within_bounds(p, aggregate, scale, false))
+            continue;
+          compare_boxes(c, *p.bounds_bit16, aggregate, scale);
+          if (!c.bounds_similarity)
+            continue;
+          c.related_paths = std::move(remaining);
+          c.evidence = collapsed ? Evidence::collapsed_group
+                       : split   ? Evidence::split_shape
+                                 : Evidence::reclassified_shape;
+        }
+      }
+    }
+    return result;
   }
   template <class Resolve> void bind_saved_paths(Id owner, Resolve resolve) {
     const auto &source = out.sources[out.nodes[owner].source];
@@ -1480,8 +1742,6 @@ class Loader {
       bind_saved_paths(owner, no_saved_target);
       return;
     }
-    using Location = std::pair<Id, Id>;
-    using Mapping = std::vector<std::vector<Location>>;
     // Only topology is shared. Bounds, paths and transforms stay local to
     // each occurrence, including references from distinct NWF sheets.
     std::map<Id, const ModelIndex *> indices;
@@ -1621,12 +1881,7 @@ class Loader {
                 p.flags == studio_fields &&
                 p.sibling >= 0 && p.type == 22 && p.class_name == "Mesh" &&
                 p.bounds_bit16 && !p.bounds_bit32 && p.bounds.size() == 6) {
-              NwfPath key;
-              key.flags = p.flags & ~256u;
-              key.type = p.type;
-              key.name = p.name;
-              key.class_name = p.class_name;
-              if (match_path_fields(key, m, child, *indices.at(node), false))
+              if (match_path_fields(p, m, child, *indices.at(node), false, 256))
                 found.emplace_back(node, child);
             } else if (match(p, m, child, node, *indices.at(node),
                              legacy_fragments(node)))
@@ -1708,6 +1963,8 @@ class Loader {
                              ? resolve_table(data->paths, data->path_map_flags,
                                              null_root, false)
                              : Mapping{};
+    const auto candidates = recover_appearances(
+        owner, *data, mapping, path_unit_scale, indices, path_bounds_cache);
     Id local_block = none;
     Mapping local_mapping;
     for (Id record = 0; record < data->appearance_overrides.size(); ++record) {
@@ -1728,12 +1985,28 @@ class Loader {
         if (b.status == ProductBindingStatus::empty || table.empty())
           continue;
         require(id < table.size(), "NWF selection ID bounds");
+        std::span<const Location> locations = table[id];
+        Location recovered;
+        if (!set && !candidates.empty()) {
+          const auto it = candidates.find(id);
+          if (it != candidates.end()) {
+            b.candidate = it->second;
+            auto &c = out.appearance_candidates[b.candidate];
+            if (options.appearance_recovery ==
+                    NwfAppearanceRecovery::apply_unique &&
+                c.evidence == NwfAppearanceEvidence::eligible) {
+              recovered = {c.node, c.path};
+              locations = {&recovered, 1};
+              c.applied = true;
+            }
+          }
+        }
         if (id == 0) {
           b.node = owner;
           b.project_root = true;
-        } else if (table[id].size() == 1) {
-          b.node = table[id].front().first;
-          b.path = table[id].front().second;
+        } else if (locations.size() == 1) {
+          b.node = locations.front().first;
+          b.path = locations.front().second;
         } else {
           missing("unresolved NWF material assignment " + std::to_string(id));
           continue;
@@ -1748,7 +2021,7 @@ class Loader {
             continue;
           }
         }
-        for (auto [node, parent] : table[id]) {
+        for (auto [node, parent] : locations) {
           std::vector<Id> paths{parent};
           while (!paths.empty()) {
             auto p = paths.back();
