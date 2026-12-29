@@ -127,15 +127,14 @@ struct MetadataDistantLightFields {
 // other types or counts; Object::numbers retains the original order.
 std::optional<MetadataDistantLightFields>
 metadata_distant_light_fields(const Object &) noexcept;
-// Native point/spot/distant-light state preserved as serialized values and
-// decoded flags. These types store on in integers[0] and the eye/shadow word
-// in flags. Point/spot layouts are accepted only with their verified 16/21
-// numeric-value counts.
+// Type 27/28/29 lights store the raw on value in integers[0]. From v5,
+// flags is the eye/shadow word. Earlier streams store the separate eye
+// Boolean in integers[1] and expose its normalized bit in flags.
 struct MetadataLightStateFields {
   uint32_t on_value = 0, state_word = 0, unknown_state_bits = 0;
   bool on = false, eye = false, cast_shadow = false;
 };
-// Decodes native type-27 state and verified type-28/29 version-103 layouts.
+// Pre-v5 state_word is the normalized eye bit. No shadow bit was stored.
 std::optional<MetadataLightStateFields>
 metadata_light_state_fields(const Object &) noexcept;
 // Native LcPlPaperStyle payload carried by product object type 125. The
@@ -177,7 +176,7 @@ struct MetadataLightFields {
   std::optional<double> radius_of_influence, drop_off_rate, cutoff_angle;
 };
 // Interprets the known 15/16-number point-light and 20/21-number spot-light
-// layouts. The parser currently emits the version-103 16/21-number forms.
+// layouts. Version 5 adds the radius and changes the spot direction slot.
 // The raw values remain available in Object::numbers.
 std::optional<MetadataLightFields>
 metadata_light_fields(const Object &) noexcept;
@@ -3124,6 +3123,9 @@ struct LegacyClashSelection {
   // descriptor even if the application would discard it during loading.
   std::vector<LegacyClashPath> node_paths;
 };
+// Pre-36 SelectionSets and clash tests use the same NW3 selection layout.
+// The two counted lists preserve path and node descriptors separately.
+using LegacySelection = LegacyClashSelection;
 struct LegacyClashOptions {
   std::array<uint32_t, 2> leading{};
   uint32_t ignore_flags = 0;
@@ -3144,6 +3146,7 @@ struct LegacyClashMap {
   uint32_t kind = 0, flags = 0;
   std::vector<NwfPath> paths;
 };
+using LegacySelectionMap = LegacyClashMap;
 struct LegacyClashResult {
   std::array<LegacyClashPath, 2> sides;
   std::optional<std::string> comment; // before 3, no saved author or date
@@ -3262,6 +3265,9 @@ struct SavedItem {
   uint32_t child_list =
       0; // distinguishes the two serialized lists in animation folders
   std::optional<SavedSelection> selection;
+  // Pre-36 type 5 only. Map IDs here belong to legacy_selection_map.
+  // The condition list, mode, source and timestamp remain in selection.
+  std::shared_ptr<const LegacySelection> legacy_selection;
   uint32_t redline_count = 0, element_record_count = 0;
   std::vector<Id> element_records; // SavedItems.objects, type 89
   std::vector<Redline> redlines;
@@ -3369,6 +3375,11 @@ struct SavedItems {
   // Parallel to legacy_clash_map->paths after scene binding. The wire
   // IDs never change. Missing, null and ambiguous targets stay none.
   std::vector<Id> legacy_clash_targets;
+  std::shared_ptr<const LegacySelectionMap> legacy_selection_map;
+  std::vector<Id> legacy_selection_targets; // parallel after scene binding
+  const LegacySelectionMap *embedded_path_map() const noexcept {
+    return legacy_selection_map ? legacy_selection_map.get() : legacy_clash_map.get();
+  }
   // Direct membership only. The parent itself may have been superseded.
   bool in_loaded_list(const SavedItem &item) const {
     return item.child_list ==
@@ -4108,9 +4119,19 @@ struct NwfAppearanceSnapshot {
   uint32_t tail_type = 0;
   Id tail_index = none; // 55: appearance, 54: material, 182/185: asset
 };
+// Before version 34 each appearance owns a separate implicit path set.
+// Slot zero represents the root. Kind 0 selects nothing, 1 selects the root,
+// 2 selects the terminal entries. Positive-depth ancestors are retained.
+struct ImplicitPathSet {
+  uint32_t kind = 0, flags = 0;
+  std::vector<NwfPath> paths;
+};
 struct AppearanceSelection {
   Id appearance = none;
-  std::vector<Id> paths; // NWF path-map IDs, not model path IDs
+  // Local terminal indices when implicit_set is present, otherwise the
+  // original NWF PathMap links. Neither numbering indexes Model.paths.
+  std::vector<Id> paths;
+  std::shared_ptr<const ImplicitPathSet> implicit_set;
 };
 struct NwfTransformOverride {
   Id path = none; // NWF path-map ID
@@ -4304,6 +4325,19 @@ struct NwfTransformBinding {
   Id node = none, path = none; // Project.nodes and source Model.paths
   bool project_root = false;   // node is the NWF owner, path is none
 };
+// One slot in AppearanceSelection::paths, or one empty binding if the
+// selection has no slots. A resolved path need not contain any fragments.
+struct NwfAppearanceBinding {
+  Id owner = none, selection = none, slot = none;
+  ProductBindingStatus status = ProductBindingStatus::unresolved;
+  Id node = none, path = none;
+  bool project_root = false; // node is owner and path is none
+  // Earlier slot with the same resolved implicit-set target. The target
+  // receives this group's appearance only once. Explicit links stay ordered.
+  Id duplicate_of = none;
+};
+// The block selects the namespace. With a SavedItems::embedded_path_map(),
+// path_link is the original local map ID, including signed null markers.
 struct SavedPathBinding {
   Id owner = none, block = none, path_link = none;
   ProductBindingStatus status = ProductBindingStatus::unresolved;
@@ -4521,6 +4555,7 @@ struct Project {
   // Retains group targets, duplicates and unresolved records in wire order
   // within each owner. See transform_overrides for per-instance matrices.
   std::vector<NwfTransformBinding> transform_bindings;
+  std::vector<NwfAppearanceBinding> appearance_bindings;
 };
 const SavedPathBinding *saved_path_binding(const Project &, Id owner, Id block,
                                            Id path_link);

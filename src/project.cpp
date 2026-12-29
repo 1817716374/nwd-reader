@@ -363,7 +363,7 @@ class Loader {
   std::unordered_multimap<size_t, size_t> warning_indices;
   size_t indexed_warnings = 0;
   std::map<std::pair<Id, Id>, std::vector<AppliedAppearance>> overrides;
-  uint64_t appearance_visits = 0, appearance_layers = 0;
+  uint64_t appearance_visits = 0, appearance_layers = 0, root_visits = 0;
   std::shared_ptr<const ModelIndex> model_index(Id node) {
     const auto &leaf = out.nodes[node];
     auto &index = model_indices[{leaf.source, leaf.model}];
@@ -1259,6 +1259,8 @@ class Loader {
       auto prefix = product_namespace(name);
       bool context = source.nwf && saved->implicit_node_map &&
                      prefix == source.nwf->path_map_namespace;
+      const auto *local = saved->embedded_path_map();
+      const auto kind = local ? local->kind : source.nwf->path_map_kind;
       for (Id id : ids) {
         require(out.saved_path_bindings.size() < options.reader.max_objects,
                 "saved path binding resource limit");
@@ -1266,20 +1268,20 @@ class Loader {
         binding.owner = owner;
         binding.block = block;
         binding.path_link = id;
-        if (id == none || (context && id == 0 &&
-                           source.nwf->path_map_kind == 0 &&
-                           source.nwf->path_map_chunk != none)) {
+        if (id == none || (local && id > uint32_t(INT32_MAX)) ||
+            (context && id == 0 && kind == 0 &&
+             (local || source.nwf->path_map_chunk != none))) {
           binding.status = ProductBindingStatus::empty;
           continue;
         }
-        if (context && id == 0 && source.nwf->path_map_kind != 0) {
+        if (context && id == 0 && kind != 0) {
           binding.status = ProductBindingStatus::resolved;
           binding.node = owner;
           binding.project_root = true;
           continue;
         }
         if (context)
-          if (auto target = resolve(id)) {
+          if (auto target = resolve(block, local, id)) {
             binding.status = ProductBindingStatus::resolved;
             binding.node = target->first;
             binding.path = target->second;
@@ -1336,12 +1338,17 @@ class Loader {
           if (const auto *saved = std::get_if<SavedItems>(&b.value))
             require(saved_path_links(*saved,
                                      [&](Id id) {
-                                       have_saved_paths |= !empty_link(id);
+                                       if (auto m = saved->embedded_path_map())
+                                         have_embedded |= id <= uint32_t(INT32_MAX) &&
+                                                          (id != 0 || m->kind);
+                                       else
+                                         have_saved_paths |= !empty_link(id);
                                        return true;
                                      }),
                     "malformed saved path fields");
       }
-    auto no_saved_target = [](Id) -> std::optional<std::pair<Id, Id>> {
+    auto no_saved_target = [](Id, const LegacySelectionMap *, Id)
+        -> std::optional<std::pair<Id, Id>> {
       return {};
     };
     auto unresolved_products = [&] {
@@ -1397,17 +1404,43 @@ class Loader {
         }
       }
     }
-    auto has_targets = [&](const auto &records) {
-      return std::any_of(records.begin(), records.end(), [&](const auto &r) {
-        return !empty_selector(r.paths);
-      });
-    };
+    // Retain one binding per selector even when no model or no fragment
+    // matches. A pre-34 set has its own root independent of the project map.
+    size_t binding_slot = out.appearance_bindings.size();
+    bool global_appearances = false;
+    for (Id record = 0; record < data->appearance_overrides.size(); ++record) {
+      const auto &s = data->appearance_overrides[record];
+      const auto count = std::max<size_t>(1, s.paths.size());
+      require(count <= none && count <= options.reader.max_objects &&
+                  out.appearance_bindings.size() <= options.reader.max_objects - count,
+              "NWF appearance binding limit");
+      for (Id i = 0; i < count; ++i) {
+        auto &b = out.appearance_bindings.emplace_back();
+        b.owner = owner;
+        b.selection = record;
+        if (s.paths.empty()) {
+          b.status = ProductBindingStatus::empty;
+          continue;
+        }
+        b.slot = i;
+        auto link = s.paths[i];
+        if (s.implicit_set)
+          have_embedded = true;
+        else if (empty_link(link))
+          b.status = ProductBindingStatus::empty;
+        else
+          global_appearances = true;
+      }
+    }
+    const bool have_texture_targets = std::any_of(
+        data->texture_spaces.begin(), data->texture_spaces.end(),
+        [&](const auto &r) { return !empty_selector(r.paths); });
     const bool have_transforms = std::any_of(
         data->transform_overrides.begin(), data->transform_overrides.end(),
         [&](const auto &t) { return !empty_link(t.path); });
     const bool need_global = have_transforms || have_product_selectors ||
-                             have_saved_paths || has_targets(data->appearance_overrides) ||
-                             has_targets(data->texture_spaces);
+                             have_saved_paths || global_appearances ||
+                             have_texture_targets;
     if (!need_global && !have_embedded) {
       unresolved_products();
       bind_saved_paths(owner, no_saved_target);
@@ -1499,9 +1532,13 @@ class Loader {
     auto resolve_table = [&](std::span<const NwfPath> paths, uint32_t flags,
                              bool empty_root, bool local) {
       Mapping mapping(paths.size());
-      if (!empty_root && !paths.empty())
+      if (!empty_root && !paths.empty()) {
+        require(leaves.size() <= options.reader.max_objects - root_visits,
+                "NWF path root expansion limit");
+        root_visits += leaves.size();
         for (Id node : leaves)
           mapping[0].emplace_back(node, 0);
+      }
       for (size_t i = 1; i < paths.size(); ++i) {
         const auto &p = paths[i];
         const auto reference = reference_root(p);
@@ -1604,20 +1641,43 @@ class Loader {
     Mapping local_mapping;
     for (Id record = 0; record < data->appearance_overrides.size(); ++record) {
       const auto &selection = data->appearance_overrides[record];
+      if (selection.paths.empty()) {
+        ++binding_slot;
+        continue;
+      }
+      require(selection.appearance < data->appearance_values.appearances.size(),
+              "NWF appearance override identity");
+      const auto *set = selection.implicit_set.get();
+      const auto targets = set ? resolve_table(set->paths, set->flags, false, true)
+                               : Mapping{};
+      const auto &table = set ? targets : mapping;
+      std::map<Location, Id> selected;
       for (auto id : selection.paths) {
-        require(selection.appearance <
-                    data->appearance_values.appearances.size(),
-                "NWF appearance override identity");
-        if (empty_link(id))
+        auto &b = out.appearance_bindings.at(binding_slot++);
+        if (b.status == ProductBindingStatus::empty || table.empty())
           continue;
-        if (mapping.empty())
-          continue;
-        require(id < mapping.size(), "NWF selection ID bounds");
-        if (mapping[id].empty()) {
+        require(id < table.size(), "NWF selection ID bounds");
+        if (id == 0) {
+          b.node = owner;
+          b.project_root = true;
+        } else if (table[id].size() == 1) {
+          b.node = table[id].front().first;
+          b.path = table[id].front().second;
+        } else {
           missing("unresolved NWF material assignment " + std::to_string(id));
           continue;
         }
-        for (auto [node, parent] : mapping[id]) {
+        b.status = ProductBindingStatus::resolved;
+        // PathSet::Add folds repeated node sequences before FindLink. Keep
+        // every saved terminal visible while applying a target only once.
+        if (set && selection.paths.size() > 1) {
+          auto [it, fresh] = selected.emplace(Location{b.node, b.path}, b.slot);
+          if (!fresh) {
+            b.duplicate_of = it->second;
+            continue;
+          }
+        }
+        for (auto [node, parent] : table[id]) {
           std::vector<Id> paths{parent};
           while (!paths.empty()) {
             auto p = paths.back();
@@ -1731,9 +1791,15 @@ class Loader {
           missing("unresolved NWF product assignment " + name + " record " +
                   std::to_string(record));
       });
-    bind_saved_paths(owner, [&](Id id) -> std::optional<Location> {
-      if (id < mapping.size() && mapping[id].size() == 1)
-        return mapping[id].front();
+    bind_saved_paths(owner, [&](Id block, const LegacySelectionMap *local,
+                                Id id) -> std::optional<Location> {
+      if (local && local_block != block) {
+        local_mapping = resolve_table(local->paths, local->flags, !local->kind, true);
+        local_block = block;
+      }
+      const auto &table = local ? local_mapping : mapping;
+      if (id < table.size() && table[id].size() == 1)
+        return table[id].front();
       return {};
     });
     if (have_transforms) {

@@ -206,11 +206,13 @@ struct ClashPathIndex::Impl {
     };
     if (result->legacy_paths) {
       const auto &map = saved->legacy_clash_map;
-      if (!map || nwf)
+      if (!map)
         return {};
       const Id id = result->legacy_paths->sides[side].map_id;
       if (id > uint32_t(INT32_MAX) || (id == 0 && map->kind == 0))
         return {ClashPathStatus::empty};
+      if (nwf)
+        return lookup(id, false);
       if (id >= saved->legacy_clash_targets.size() ||
           saved->legacy_clash_targets[id] == none)
         return {};

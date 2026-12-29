@@ -116,6 +116,20 @@ void legacy_comments(Cursor &r, std::vector<SavedComment> &out,
 void find_selection(Cursor &r, SavedSelection &v, const Options &options) {
   read_find_selection(r, v, options.max_objects);
 }
+void read_selection_conditions(Cursor &r, SavedSelection &v,
+                               ObjectReader &objects, uint64_t limit) {
+  for (auto n = count(r, limit); n; --n) {
+    SearchCondition c;
+    c.category = objects.object(r);
+    c.property = objects.object(r);
+    c.options = r.u32();
+    c.condition = r.u32();
+    c.value = read_data_value(
+        r, [&] { return objects.string(r); },
+        [&] { return Reference{0, objects.object(r)}; });
+    v.conditions.push_back(std::move(c));
+  }
+}
 void implicit_selection(Cursor &r, SavedSelection &v, ObjectReader &objects,
                         const Options &options, uint32_t version) {
   v.kind = r.u32();
@@ -123,21 +137,11 @@ void implicit_selection(Cursor &r, SavedSelection &v, ObjectReader &objects,
     for (auto n = count(r, options.max_objects); n; --n)
       v.path_links.push_back(r.u32());
   } else if (v.kind == 1) {
-    for (auto n = count(r, options.max_objects); n; --n) {
-      SearchCondition c;
-      c.category = objects.object(r);
-      c.property = objects.object(r);
-      c.options = r.u32();
-      c.condition = r.u32();
-      c.value = read_data_value(
-          r, [&] { return objects.string(r); },
-          [&] { return Reference{0, objects.object(r)}; });
-      v.conditions.push_back(std::move(c));
-    }
-    find_selection(r, v, options);
+    read_selection_conditions(r, v, objects, options.max_objects);
+    read_find_selection(r, v, options.max_objects, version >= 60);
     v.search_mode = r.u32();
     v.prune_below_match = boolean(r);
-  } else if (v.kind == 2 && version >= 82) {
+  } else if (v.kind == 2) {
     for (auto n = count(r, options.max_objects); n; --n)
       v.item_paths.push_back(string_pair(r));
     v.item_path_mode = r.u32();
@@ -383,13 +387,13 @@ void read_ignore_plugins(Cursor &r, SavedItems &v, const Options &options) {
 // descriptors and keep the private namespace separate from PathLinks.
 LegacyClashPath early_path(Cursor &r, const LegacyClashMap *map,
                            uint64_t &budget, bool result_side) {
-  require(budget != 0, "legacy clash path limit");
+  require(budget != 0, "NW3 path limit");
   --budget;
   LegacyClashPath out;
   if (map) {
     const auto id = r.read<int32_t>();
     require(id < 0 || size_t(id) < map->paths.size(),
-            "legacy clash path outside map");
+            "NW3 path outside block map");
     require(!result_side || id >= -1, "legacy clash result path ID");
     out.map_id = static_cast<Id>(id);
     return out;
@@ -908,29 +912,48 @@ void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
     out.items[id].end_offset = r.pos;
   }
 }
-void legacy_selection_sets_v72(Cursor &r, SavedItems &out, uint32_t version,
-                                const Options &options,
-                                uint32_t root_count) {
+void legacy_selection_sets(Cursor &r, SavedItems &out, uint32_t version,
+                           const Options &options) {
   ObjectReader objects(r.data, out.objects, version, options);
-  out.root_count = root_count;
-  out.items.reserve(root_count);
-  for (uint32_t i = 0; i < root_count; ++i) {
-    require(out.items.size() < options.max_objects &&
-                out.items.size() < none,
-            "legacy selection-set item limit");
-    out.items.emplace_back();
-    auto &item = out.items.back();
+  uint64_t budget = options.max_objects;
+  if (version < 36) {
+    auto map = std::make_shared<LegacySelectionMap>();
+    read_implicit_path_map(r, map->kind, map->flags, map->paths, budget);
+    out.legacy_selection_map = std::move(map);
+  }
+  out.root_count = count(r, budget);
+  // Even the shortest known record needs more than four aligned words.
+  require(out.root_count <= (r.data.size() - r.pos) / 16,
+          "truncated legacy selection sets");
+  for (uint32_t i = 0; i < out.root_count; ++i) {
+    auto &item = out.items.emplace_back();
     item.offset = r.pos;
-    item.parent = none;
     item.type = 5;
     auto &selection = item.selection.emplace();
-    // Freedom 2013's pre-v82 SelectionSet::ReadContents stores the derived
-    // selection first; the SavedItem name and comments follow its timestamp.
-    implicit_selection(r, selection, objects, options, version);
+    // NW4 stores the selection first. NW3 puts it after the item name.
+    if (version >= 36)
+      implicit_selection(r, selection, objects, options, version);
     selection.source = r.string();
     legacy_comments(r, item.comments, options, version);
-    selection.timestamp = r.read<int64_t>();
+    selection.timestamp = version >= 5 ? r.read<int64_t>() : r.read<int32_t>();
     item.name = r.string(&item.name_is_null);
+    if (version < 36) {
+      selection.kind = version >= 5 ? r.u32() : 0;
+      if (selection.kind > 1)
+        throw Unsupported("NW3 selection kind " + std::to_string(selection.kind));
+      if (selection.kind == 1) {
+        read_selection_conditions(r, selection, objects, budget);
+        budget -= selection.conditions.size();
+      }
+      auto local = std::make_shared<LegacySelection>();
+      early_selection(r, *local, out.legacy_selection_map.get(), budget);
+      item.legacy_selection = std::move(local);
+      if (selection.kind == 1) {
+        // The version-5 Boolean maps true to mode 2 and false to mode 3.
+        selection.search_mode = version >= 6 ? r.u32() : (boolean(r) ? 2u : 3u);
+        selection.prune_below_match = boolean(r);
+      }
+    }
     item.complete = true;
     item.end_offset = r.pos;
   }
@@ -1049,6 +1072,10 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     b.value = read_current_view(r, version);
     return;
   }
+  if (kind == "LcOpSelectionSetsElement" && version < 82) {
+    legacy_selection_sets(r, b.value.emplace<SavedItems>(), version, options);
+    return;
+  }
   if (version < 82 && version != 72 && kind != "LcOpShadOverridesElement" &&
       kind != "LcOpClashElement" && kind != "LcOpNextCommentIdElement" &&
       !(kind == "LcOpNwdSpatialHierarchy" && version >= 28))
@@ -1093,12 +1120,6 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     uint64_t root_bytes = std::min<uint64_t>(options.max_decoded_chunk, 1u << 26);
     legacy_clash_items(r, v, none, v.root_count, version, objects, options,
                        budget, root_bytes);
-    return;
-  }
-  if (kind == "LcOpSelectionSetsElement" && version == 72) {
-    auto &v = b.value.emplace<SavedItems>();
-    const auto root_count = count(r, options.max_objects);
-    legacy_selection_sets_v72(r, v, version, options, root_count);
     return;
   }
   if (kind == "LcOpNwdSpatialHierarchy") {
@@ -1565,7 +1586,8 @@ void detail::bind_product_paths(ProductBlock &block, std::string_view chunk,
           v.associations_verified = false;
           if constexpr (std::is_same_v<T, SavedItems>) {
             v.legacy_clash_targets.clear();
-            bool have_paths = v.legacy_clash_map && !v.items.empty();
+            v.legacy_selection_targets.clear();
+            bool have_paths = v.embedded_path_map() && !v.items.empty();
             auto valid = saved_path_links(v, [&](Id id) {
               have_paths |= id != none;
               return true;
@@ -1590,12 +1612,14 @@ void detail::bind_product_paths(ProductBlock &block, std::string_view chunk,
             v.model = static_cast<Id>(i);
           }
           if constexpr (std::is_same_v<T, SavedItems>) {
-            if (v.legacy_clash_map) {
+            if (v.embedded_path_map()) {
               if (v.model != none && !v.implicit_node_map)
-                v.associations_verified = bind_clash_map(v, models[v.model]);
+                v.associations_verified = bind_saved_map(v, models[v.model]);
               if (!v.associations_verified) {
                 block.status = ProductStatus::partial;
-                block.diagnostic = "unresolved embedded clash path";
+                block.diagnostic = v.legacy_selection_map
+                    ? "unresolved embedded selection path"
+                    : "unresolved embedded clash path";
               }
               return;
             }

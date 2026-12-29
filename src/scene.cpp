@@ -235,28 +235,32 @@ public:
     r.exact();
     return table;
   }
-  void read_overrides(NwfData &data) {
+  void read_overrides(NwfData &data, uint64_t &remaining) {
     auto n = r.u32();
-    // Wire versions before 34 store an implicit path set, not a link array.
-    if (version < 34 && n)
-      throw UnsupportedLayout("pre-34 NWF material implicit path set");
     const auto first = data.appearance_overrides.size();
     const auto limit = std::min<uint64_t>(none, options.max_objects);
     require(first <= limit && n <= limit - first &&
                 data.appearance_snapshots.size() < limit,
             "appearance override count limit");
     NwfAppearanceSnapshot snapshot{none, static_cast<Id>(first), n};
-    uint64_t links = 0;
     for (uint32_t i = 0; i < n; ++i) {
       auto a = object();
       require(a.type == 55, "NWF override must be appearance");
       AppearanceSelection s;
       s.appearance = a.index;
-      auto count = r.u32();
-      links += count;
-      require(links <= options.max_objects, "override path count limit");
-      for (uint32_t j = 0; j < count; ++j)
-        s.paths.push_back(r.u32());
+      if (version < 34) {
+        auto set = std::make_shared<ImplicitPathSet>();
+        read_implicit_path_set(r, *set, s.paths, remaining);
+        s.implicit_set = std::move(set);
+      } else {
+        auto count = r.u32();
+        require(count <= remaining && count <= (r.data.size() - r.pos) / 4,
+                "override path count limit");
+        remaining -= count;
+        s.paths.reserve(count);
+        for (uint32_t j = 0; j < count; ++j)
+          s.paths.push_back(r.u32());
+      }
       data.appearance_overrides.push_back(std::move(s));
     }
     Id asset = none;
@@ -286,8 +290,10 @@ read_instances(Model &m, std::span<const uint8_t> data, uint32_t version,
   return Fragments(m, data, version, o).read();
 }
 void read_nwf_appearances(NwfData &n, std::span<const uint8_t> data,
-                          uint32_t version, const Options &o) {
-  Fragments(n.appearance_values, data, version, o).read_overrides(n);
+                          uint32_t version, const Options &o, uint64_t *remaining) {
+  auto local = o.max_objects;
+  Fragments(n.appearance_values, data, version, o)
+      .read_overrides(n, remaining ? *remaining : local);
 }
 } // namespace nwd::detail
 namespace nwd {

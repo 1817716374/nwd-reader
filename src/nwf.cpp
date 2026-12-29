@@ -391,8 +391,11 @@ void detail::read_path_bounds(Cursor &r, NwfPath &p, uint32_t flags) {
         p.bounds_bit32 = bounds;
     }
 }
-void detail::read_implicit_path_map(Cursor &r, uint32_t &kind, uint32_t &flags,
-                                    std::vector<NwfPath> &paths, uint64_t limit) {
+// PathMap and PathSet share the depth/identity stream. Only PathSet
+// derives its selection from the negative-depth records themselves.
+static void read_path_tree(Cursor &r, uint32_t &kind, uint32_t &flags,
+                           std::vector<NwfPath> &paths, uint64_t &remaining,
+                           std::vector<Id> *terminals) {
   kind = r.u32();
   require(kind <= 2, "unknown NWF path map kind");
   // The table has one initial slot. It holds the aggregate root for
@@ -400,7 +403,8 @@ void detail::read_implicit_path_map(Cursor &r, uint32_t &kind, uint32_t &flags,
   flags = 0;
   paths.clear();
   paths.emplace_back();
-  uint64_t remaining = limit;
+  if (terminals && kind == 1)
+    terminals->push_back(0);
   if (kind < 2)
     return;
   flags = r.u32();
@@ -426,7 +430,20 @@ void detail::read_implicit_path_map(Cursor &r, uint32_t &kind, uint32_t &flags,
     paths.push_back(std::move(p));
     if (signed_depth > 0)
       stack.push_back(id);
+    else if (terminals)
+      terminals->push_back(id);
   }
+}
+void detail::read_implicit_path_map(Cursor &r, uint32_t &kind, uint32_t &flags,
+                                    std::vector<NwfPath> &paths, uint64_t limit) {
+  read_path_tree(r, kind, flags, paths, limit, nullptr);
+}
+void detail::read_implicit_path_set(Cursor &r, ImplicitPathSet &set,
+                                    std::vector<Id> &ids, uint64_t &remaining) {
+  require(remaining > 0, "implicit path set root limit");
+  --remaining;
+  ids.clear();
+  read_path_tree(r, set.kind, set.flags, set.paths, remaining, &ids);
 }
 void decode_nwf_path_map(NwfData &out, std::span<const uint8_t> bytes) {
   Cursor r(bytes, "NWF path map");
@@ -568,8 +585,9 @@ NwfContext move_nwf_context(NwfData &&source) {
 void validate_nwf_context(const NwfData &context) {
   for (const auto &a : context.appearance_overrides)
     for (auto p : a.paths)
-      require(p == none || p < context.paths.size(),
-              "appearance override outside NWF path map");
+      require(p == none || p < (a.implicit_set ? a.implicit_set->paths.size()
+                                               : context.paths.size()),
+              "appearance override outside its path table");
   for (const auto &t : context.transform_overrides)
     require(t.path == none || t.path < context.paths.size(),
             "transform override outside NWF path map");
@@ -664,8 +682,10 @@ NwfData Document::read_nwf_context(std::string_view requested_namespace) const {
                              data.paths, options().max_objects);
       paths.exact();
     }
+    auto appearance_budget = options().max_objects;
     for (const auto i : scoped.appearances) {
-      read_nwf_appearances(data, read_chunk(i), version(), options());
+      read_nwf_appearances(data, read_chunk(i), version(), options(),
+                           &appearance_budget);
       data.appearance_snapshots.back().chunk = static_cast<Id>(i);
       data.appearance_chunks.push_back(static_cast<Id>(i));
     }

@@ -153,7 +153,13 @@ class GraphReader {
     o.integers.push_back(r.u32());
     if (version >= 252)
       o.references.push_back(ref());
-    o.flags = r.u32();
+    if (version >= 5)
+      o.flags = r.u32();
+    else {
+      // CommonLight used a standalone eye Boolean before the packed word.
+      o.integers.push_back(r.u32());
+      o.flags = o.integers.back() != 0;
+    }
   }
   void doubles(Object &o, unsigned n) {
     for (unsigned j = 0; j < n; ++j)
@@ -1319,16 +1325,11 @@ public:
       doubles(o, 12);
       break;
     case 28:
-      if (version != 103)
-        r.fail("metadata type 28 layout unverified for this container version");
-      common_light(o);
-      doubles(o, 16);
-      break;
     case 29:
-      if (version != 103)
-        r.fail("metadata type 29 layout unverified for this container version");
       common_light(o);
-      doubles(o, 21);
+      // Position lights gained radius in v5. Spot lights also moved
+      // direction after attenuation. Keep the wire order for the accessor.
+      doubles(o, (o.type == 28 ? 15u : 20u) + (version >= 5));
       break;
     case 125: {
       // lcplot.dll LcPlPaperStyle::ReadContents (Manage 2017 and 2026):
@@ -1957,8 +1958,10 @@ std::optional<MetadataLightStateFields>
 metadata_light_state_fields(const Object &object) noexcept {
   const bool supported_layout =
       object.type == 27 ||
-      (object.type == 28 && object.numbers.size() == 16) ||
-      (object.type == 29 && object.numbers.size() == 21);
+      (object.type == 28 && (object.numbers.size() == 16 ||
+                             (object.numbers.size() == 15 && object.integers.size() == 2))) ||
+      (object.type == 29 && (object.numbers.size() == 21 ||
+                             (object.numbers.size() == 20 && object.integers.size() == 2)));
   if (!supported_layout || object.integers.empty())
     return std::nullopt;
   MetadataLightStateFields result;

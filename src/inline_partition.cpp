@@ -87,32 +87,17 @@ static std::vector<Id> embedded_targets(const Model &model, uint32_t kind,
   return targets;
 }
 
-bool bind_clash_map(SavedItems &saved, const Model &model) {
-  const auto &map = *saved.legacy_clash_map;
+bool bind_saved_map(SavedItems &saved, const Model &model) {
+  const auto &map = *saved.embedded_path_map();
   if (map.paths.empty() || model.paths.empty())
     return false;
-  auto &targets = saved.legacy_clash_targets;
+  auto &targets = saved.legacy_selection_map ? saved.legacy_selection_targets
+                                             : saved.legacy_clash_targets;
   targets = embedded_targets(model, map.kind, map.paths);
-  auto resolved = [&](const LegacyClashPath &path) {
-    const Id link = path.map_id;
+  return saved_path_links(saved, [&](Id link) {
     return link > uint32_t(INT32_MAX) || (link == 0 && map.kind == 0) ||
            (link < targets.size() && targets[link] != none);
-  };
-  for (const auto &item : saved.items) {
-    if (auto test = std::get_if<ClashTest>(&item.clash)) {
-      if (!test->legacy_options)
-        return false;
-      for (const auto &s : test->legacy_options->selections)
-        if (!std::all_of(s.paths.begin(), s.paths.end(), resolved) ||
-            !std::all_of(s.node_paths.begin(), s.node_paths.end(), resolved))
-          return false;
-    } else if (auto result = std::get_if<ClashResult>(&item.clash)) {
-      if (!result->legacy_paths || !resolved(result->legacy_paths->sides[0]) ||
-          !resolved(result->legacy_paths->sides[1]))
-        return false;
-    }
-  }
-  return true;
+  });
 }
 
 bool bind_override_map(NodeOverrides &overrides, const Model &model) {

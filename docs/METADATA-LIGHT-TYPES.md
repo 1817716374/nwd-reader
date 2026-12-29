@@ -34,26 +34,23 @@ The sample census found type 27 in container versions 72, 431, and 448. The
 semantic helper rejects other numeric counts. Units, color space, and vector
 coordinate frame remain unresolved.
 
-The type-27 wire layout also exposes light state: `Object::integers[0]` retains
-the raw `on` value and `Object::flags` retains the following state word (with a
-version-scoped reference between them when present). Native
-`LcOaCommonLight::WriteContents` packs `eye` into bit 0 and `cast shadow` into
-bit 1 for the supported stream versions; unknown bits remain available in the
-raw word and in `MetadataLightStateFields::unknown_state_bits`.
-`metadata_light_state_fields()` returns these values without changing the
-stored object. It also accepts a type-27 object in `SavedItems.objects`;
-`SavedLight::object` indexes that local graph, so callers should not compare it
-directly with a `Model::graphs` object ID. The 48-file 2014–2023 sample scan
-found 190 model-graph type-27 objects and 102 saved-light type-27 objects; all
-had `on=1` and state word 0. The scan found no type-28/29 records in these
-modern files. Autodesk's `Brewery.nwd` training sample adds two type-27
-objects at container version 72; both also have `on=1` and state word 0.
-Nonzero native state bits have not yet been observed in a real sample.
+## Light state and references
 
-The common-light wire prefix contains the raw `on` value and the eye/shadow
-state word. Container version 103 uses the version-5-and-later numeric layouts:
-16 values for type 28 and 21 for type 29. Freedom 2013's native
-`ReadContents`/`WriteContents` and getters map the numeric values as follows:
+For types 27–29, `Object::integers[0]` retains the serialized on/off value.
+Before version 5, `integers[1]` holds the separate eye Boolean and `flags`
+contains its normalized bit. These records carry no shadow bit. From version
+5, `flags` retains the state word. Bit 0 means eye and bit 1 means cast shadow.
+`metadata_light_state_fields()` also reports the remaining bits. From version
+252, the on/off value is followed by an object reference before the state
+word. Inspect `references[0]` in the owning graph and check for a null ID.
+
+A saved light's `SavedLight::object` belongs to `SavedItems::objects`.
+Model lights belong to their own model graphs. Keep these ID spaces separate.
+
+## Point and spot fields
+
+From version 5, point lights store 16 numbers and spot lights store 21.
+The radius and direction slots depend on the stream version.
 
 | Object::numbers | Type 28: PointLight | Type 29: SpotLight |
 | --- | --- | --- |
@@ -69,17 +66,7 @@ state word. Container version 103 uses the version-5-and-later numeric layouts:
 
 The pre-version-5 serializers have 15 point-light and 20 spot-light values;
 their spot order places direction before attenuation and has no radius.
-`metadata_light_fields()` supports both known numeric orders. The version-103
-metadata reader consumes the version-5-and-later 16/21-value layouts, while
-`Object::numbers` preserves the original values and order.
-
-Point/spot and distant-light records share the native state mapping:
-`Object::integers[0]` is the raw `on` value; `Object::flags` is the eye/shadow
-word, with bit 0 for eye and bit 1 for cast shadow. Unknown state bits are
-preserved. The version-103 sample confirms the field order and includes both
-on and off point lights, but its observed state words are zero. Nonzero
-point/spot state values still lack real-sample confirmation. Units, color
-space, coordinate frame, and scalar ranges are not established. Type 28/29
-numeric layouts are still accepted only for container version 103.
-
-Evidence was obtained from the native serializers and the Freedom 2013 version-103 sample. Physical units, color space, and coordinate conventions remain unverified.
+Both layouts are decoded by `metadata_light_fields()`. The optional radius
+is absent in the earlier layout. `Object::numbers` retains the wire order.
+Versions 103 and 431 have matching numeric fields for both light classes.
+The coordinate frame, color space and physical units remain unverified.

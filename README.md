@@ -288,11 +288,11 @@ cmake --build build-examples --config Release --parallel
 | `metadata_distant_light_fields(object)` | 以命名字段读取 12 项定向光数据：环境色、漫反射色、高光色和方向向量 |
 | `metadata_publish_fields(object, version)` | 读取容器版本 103 的 type 92 发布属性：8 个字符串 ID、原始日期值、flags 和已确认的策略位；[字段说明](docs/METADATA-PUBLISH-ATTRIBUTE.md) |
 | `Object::properties` (types 84/86) | 有序属性名和值；旧流版本的扩展字符串也会保留；[布局说明](docs/METADATA-PROPERTY-ATTRIBUTES.md) |
-| `metadata_light_state_fields(object)` | 读取 type 27 定向光及容器版本 103 的 type 28/29 点光、聚光的原始启用值、eye/投影阴影状态位和未知位；`SavedLight::object` ID仅在各自对象图内有效 |
+| `metadata_light_state_fields(object)` | 读取 type 27 定向光及 type 28/29 点光、聚光的原始启用值、eye/投影阴影状态位和未知位；`SavedLight::object` ID仅在各自对象图内有效 |
 | `metadata_material_fields(object)` | 以命名字段读取 14 项扩展材质数据：四种颜色、光泽度和透明度 |
 | `metadata_protein_material_asset_reference(object)` | 读取 type 200 属性保存的 Protein 资产图引用，保留 graph/object 身份和空引用；不据此判定外观是否激活 |
 | `metadata_protein_material_asset_candidates(model)` | 关联 type 200 的 type 182/185 资产引用、拥有者和层级路径；type 182 按精确图/对象身份匹配，type 185 返回全部精确 JSON 内容候选 |
-| `metadata_light_fields(object)` | 以命名字段读取已验证的 16 项 type 28 点光和 21 项 type 29 聚光数据（容器版本 103）；原始 `Object::numbers` 仍保留 |
+| `metadata_light_fields(object)` | 以命名字段读取type 28 点光（15 或 16 项）和 type 29 聚光（20 或 21 项）数据，版本 5 起增加影响半径并调整聚光方向顺序；原始 `Object::numbers` 仍保留 |
 | `path_reference()` / `resolve_object()` | 从结构路径定位对象，再沿属性引用访问数据 |
 | `triangle_indices()` / `attribute_value()` | 读取三角槽索引以及槽对应的法线、颜色或 UV |
 | `world_matrix()` / `project_world_matrix()` | 获取源单位矩阵或项目米制矩阵 |
@@ -953,8 +953,8 @@ Choose the loading profile explicitly. `native2017` copies saved directions, whi
 
 产品数据通过 `Document::read_products()` 单独读取，也可设置 `Options.products = true`，从 `Scene.products` 或 `ProjectSource.products` 获取。它默认关闭，便于只读取模型数据的调用方控制耗时与内存。
 
-版本边界：产品块版本 72 和版本 82 及以上有读取路径；72 是经 Freedom 2013 样本验证的唯一旧版本例外。v72 Selection Sets 使用已验证的旧式固定类型记录读取；Saved Views 目前覆盖两个已验证的 ElementCopy 类，未观察到的旧元素类或非空载荷仍可能返回诊断。版本 73–81 与 72 以下明确报告为未验证。
-Version scope: product layouts at version 72 and version 82 or later have decoding paths. Version 72 is the only pre-82 exception validated with Freedom 2013 samples. Its Selection Sets use the validated legacy fixed-type reader. Saved Views currently cover two validated ElementCopy classes; unobserved legacy element classes or nonempty payloads may still return diagnostics. Versions 73–81 and versions below 72 are reported as unvalidated.
+产品块的版本范围取决于块类型。选择集在内部版本 36 以前使用块内路径表，36–81 使用固定类型记录，82 起使用层级记录。旧版实样以版本 72 为主。保存视点、碰撞、材质等块各有版本限制，调用方应检查每个块的状态和诊断。
+Product support varies by block. Selection sets use a private path map before wire version 36, flat records in versions 36–81 and a hierarchy from version 82. Most pre-82 sample coverage comes from version 72. Check the status and diagnostics for each block, including saved views, clashes and materials.
 
 容器读取还识别带有明确 `lizlib` 标记的目录变体。若文件提供几何和实例、但没有原生分区或逻辑层级块，库会返回可读场景并在 `Scene::warnings` 中说明结构图缺失；不会伪造属性树或实例路径关联。四份同一第三方写入器的公开样本验证了该目录布局，但不能据此推断所有版本或写入器使用相同布局。对于其中短 UTF-8 basename 形式的 `LcOpDBCache`，产品块返回 `CacheDocumentName`；已知 version-7 二进制缓存元数据仍走原解析路径。
 Container reading also recognizes the explicitly tagged `lizlib` directory variant. If a file contains geometry and instances but omits the native partition or logical-hierarchy chunks, the library returns the available scene and reports the missing graph in `Scene::warnings`; it does not fabricate a property tree or instance-path associations. Four public samples from one third-party writer validate this directory layout, but do not imply that all versions or writers use it. For the short UTF-8 basename form of `LcOpDBCache` observed in those samples, the product block returns `CacheDocumentName`; the known version-7 binary cache metadata continues through its existing decoder.
@@ -1108,7 +1108,11 @@ if (auto op = condition.operation(); op && condition.unknown_options() == 0) {
 
 `SearchValueOptions.text` 设置大小写、重音和字符宽度处理。启用任一标志时，`transform` 必须提供调用方应用的完整 UTF-16 规范化规则；不能确定则返回 `nullopt`。字符宽度处理后的通配符是全角 `＊` / `？`。`max_text_units` 和 `max_match_steps` 限制字符串及匹配工作量，超限抛出异常。未知值类型、无图上下文的名称值、非法 UTF-8 或非标准布尔编码明确返回未支持状态；源值不改写。类别/属性存在等操作需要节点上下文，不属于这个值比较接口。
 
-NWF 中的保存项路径通过 `Project.saved_path_bindings` 关联到引用出现位置。开启 `ProjectOptions.reader.products` 后，用 `saved_path_binding(project, owner, block, source_path_id)` 查询：`resolved` 返回目标 `node/path`；`project_root=true` 表示整个 NWF 出现的子树；`empty` 是空引用，`unresolved` 表示无法唯一匹配。`NwfData::paths` 直接以文件中的路径 ID 索引。类型 1 和 2 的隐式路径表中，ID 0 是项目根，类型 2 的首条保存路径从 ID 1 开始。类型 0 的空表中，ID 0 为空。`nwd::none` 始终表示空引用。重复源 ID 共享绑定记录，原字段顺序和模型几何仍保留。缺失引用或歧义会使 `Project.complete=false`。
+NWF 中的保存项路径通过 `Project.saved_path_bindings` 关联到引用出现位置。开启 `ProjectOptions.reader.products` 后，用 `saved_path_binding(project, owner, block, source_path_id)` 查询：`resolved` 返回目标 `node/path`；`project_root=true` 表示整个 NWF 出现的子树；`empty` 是空引用，`unresolved` 表示无法唯一匹配。使用项目公共路径表时，以路径 ID 索引 `NwfData::paths`。类型 1 和 2 的隐式路径表中，ID 0 是项目根，类型 2 的首条保存路径从 ID 1 开始。类型 0 的空表中，ID 0 为空。`nwd::none` 始终表示空引用。重复源 ID 共享绑定记录，原字段顺序和模型几何仍保留。缺失引用或歧义会使 `Project.complete=false`。
+
+版本 36 以前的选择集从 `SavedItem::legacy_selection` 读取原始路径。用 `SavedItems::embedded_path_map()` 判断当前块是否自带路径表。旧选择集和版本 3–35 的碰撞结果使用各自块内的编号。对 NWF，查询时保留原始 `owner` 和 `block`。对 NWD/NWC，场景绑定后可按 `legacy_selection_map` 的编号查 `legacy_selection_targets`，`none` 表示无唯一目标。
+
+For selections before version 36, read the original paths from `SavedItem::legacy_selection`. When `SavedItems::embedded_path_map()` is present, IDs are local to the block. This also applies to clash results in versions 3–35. In an NWF, pass the original owner and block to `saved_path_binding()` or use `ClashPathIndex` for result sides. In NWD/NWC scenes, index `legacy_selection_targets` by the local selection map ID after binding. Check for `none` before accessing a model path.
 
 `parse_selection_locator(selection.locator)` 读取名称路径及转义，`SelectionSetIndex(products)` 建立可复用的选择集索引。调用 `index.resolve(owner_chunk_name, locator)`，每个目标返回原 `ProductData.blocks` / `SavedItems.items` 身份或明确的缺失、歧义、不可用、未支持根状态。精确 `/` 返回 `select_all` 标志。索引按源块前缀区分选择树，支持 `lcop_selection_set_tree`；它定位保存项，不执行该项的动态搜索或把组展开为几何。
 
@@ -1173,11 +1177,15 @@ NWD/NWC 支持 `lichunk-007/008` 容器及内部格式版本 `103/112/431/448`�
 
 用 `loaded_appearance(project, node, instance)` 查询永久外观。先检查返回值的 `appearance != nwd::none`，再通过 `appearance_arena(project, value).appearances.at(value.appearance)` 读取。同一 NWC 被引用多次时，各次引用独立计算。每个材质块先应用默认外观或重置，再依次应用命中的路径组。整份外观被替换，未指定的纹理不会从前一个外观继承。`TextureFile::active` 按此结果判断资产使用情况。
 
+`Project::appearance_bindings` 按引用、材质组和路径槽记录匹配结果。空组的 `slot` 为 `none`。版本 34 以前，`AppearanceSelection::paths` 索引本组 `implicit_set->paths`，重复目标的 `duplicate_of` 指向首次命中的槽。匹配成功的结构节点也可能没有几何片段。
+
 `appearance_stack(project, node, instance)` 保留基础外观和由内到外的显式路径覆盖，包括已被后续记录覆盖的组。`owner` 指向 NWF 引用节点，`selection` 索引该来源的 `appearance_overrides`。`appearance_snapshots` 保存每块的分组区间、默认值和尾部对象类型。兼容接口 `effective_appearance()` 只查询最后一个显式选择材质的路径组，找不到时返回基础外观。
 
 对于保存视点中的材质记录，`saved_material_snapshot(saved, record, version)` 返回分组、路径索引及默认外观。`saved_appearance(saved, object, version)` 中的材质和资产编号指向同一个 `SavedItems::objects.objects`。路径列表借用原记录的内存，需保留原对象且避免修改。路径能否匹配到实例，需另行检查项目关联结果。
 
 Use `loaded_appearance(project, node, instance)` for the permanent appearance of a particular model occurrence. If `value.appearance != nwd::none`, look it up in `appearance_arena(project, value).appearances`. Each snapshot applies a default or reset before its ordered path groups. Each match replaces the entire appearance, including the texture selection. The texture activity check uses the same result.
+
+Check `Project::appearance_bindings` by owner, selection and slot. An empty group has `slot == none`. Before version 34, `AppearanceSelection::paths` indexes the group's own `implicit_set->paths`. A duplicate target points to its first slot via `duplicate_of` and receives the group only once. A resolved node may have no geometry.
 
 `appearance_stack()` exposes the base and explicit groups in application order, including superseded groups. Check `appearance_snapshots` for defaults and resets. The legacy `effective_appearance()` selects only the last explicit material group or the base. For saved viewpoints, `saved_material_snapshot()` borrows the original path lists and `saved_appearance()` returns graph-local material and asset IDs. Keep the original record alive and unchanged. A stored path ID alone does not establish an instance binding.
 

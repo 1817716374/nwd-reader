@@ -280,6 +280,8 @@ void read_presenter_lights(PresenterLights &, Cursor &, uint32_t,
 void read_render_style(RenderStyleData &, Cursor &, uint32_t, const Options &);
 void read_path_identity(Cursor &, NwfPath &, uint32_t flags, uint64_t &budget);
 void read_path_bounds(Cursor &, NwfPath &, uint32_t flags);
+void read_implicit_path_set(Cursor &, ImplicitPathSet &, std::vector<Id> &,
+                            uint64_t &remaining);
 void read_implicit_path_map(Cursor &, uint32_t &kind, uint32_t &flags,
                             std::vector<NwfPath> &, uint64_t limit);
 std::span<const Id> path_children(const Model &, const ModelIndex &, Id parent,
@@ -288,7 +290,7 @@ bool match_path_fields(const NwfPath &, const Model &, Id path,
                        const ModelIndex &, bool legacy_fragments);
 std::vector<Id> first_source_paths(const Model &);
 bool bind_override_map(NodeOverrides &, const Model &);
-bool bind_clash_map(SavedItems &, const Model &);
+bool bind_saved_map(SavedItems &, const Model &);
 void clash_annotations(const SavedItems &, uint32_t version,
                        ClashAnalysis &, uint64_t budget);
 void bind_product_paths(ProductBlock &, std::string_view,
@@ -305,7 +307,7 @@ void read_geometry(Model &, std::span<const uint8_t>, const Chunk &,
 std::shared_ptr<LegacyFragmentTable>
 read_instances(Model &, std::span<const uint8_t>, uint32_t, const Options &);
 void read_nwf_appearances(NwfData &, std::span<const uint8_t>, uint32_t,
-                          const Options &);
+                          const Options &, uint64_t *remaining = nullptr);
 void decode_external_payload(ExternalGeometry &,
                              std::span<const SchemaDefinition>, uint32_t);
 class ObjectReader {
@@ -387,6 +389,31 @@ inline Appearance graph_appearance(const Object &o, uint32_t version) {
 // Visit stored path identities without flattening or copying source records.
 // Return false for a malformed public record or a rejected identity.
 template <class F> bool saved_path_links(const SavedItems &saved, F accept) {
+  if (saved.embedded_path_map()) {
+    auto visit = [&](const LegacySelection &s) {
+      for (const auto &p : s.paths)
+        if (!accept(p.map_id)) return false;
+      for (const auto &p : s.node_paths)
+        if (!accept(p.map_id)) return false;
+      return true;
+    };
+    for (const auto &item : saved.items) {
+      if (item.legacy_selection && !visit(*item.legacy_selection))
+        return false;
+      if (auto test = std::get_if<ClashTest>(&item.clash)) {
+        if (!test->legacy_options)
+          return false;
+        for (const auto &s : test->legacy_options->selections)
+          if (!visit(s)) return false;
+      } else if (auto result = std::get_if<ClashResult>(&item.clash)) {
+        if (!result->legacy_paths)
+          return false;
+        for (const auto &p : result->legacy_paths->sides)
+          if (!accept(p.map_id)) return false;
+      }
+    }
+    return true;
+  }
   auto links = [&](std::span<const uint32_t> ids) {
     return std::all_of(ids.begin(), ids.end(), accept);
   };
