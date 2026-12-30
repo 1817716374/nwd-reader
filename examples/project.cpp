@@ -64,6 +64,13 @@ static int run(const std::filesystem::path &file) {
       const auto &model =
           project.sources[node.source].scene->models[node.model];
       nwd::ModelIndex index(model); // Reuse for all structural-tree queries.
+      if (!project.sources[node.source].studio) {
+        const auto boxes = nwd::logical_bounds(model, index);
+        const auto &root = boxes.front().path;
+        if (root.status == nwd::LogicalBoxStatus::available)
+          std::cout << "source X range " << root.bounds[0] << " to "
+                    << root.bounds[3] << '\n';
+      }
       std::cout << model.name << ": " << model.geometries.size()
                 << " shared geometries, " << model.instances.size()
                 << " instances, " << model.paths.size() << " paths\n";

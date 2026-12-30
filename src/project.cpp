@@ -114,16 +114,12 @@ Matrix attribute_matrix(const Object *o) {
     return affine(o->numbers);
   detail::require(o->numbers.size() == (o->type == 40 ? 3u : 7u),
                   "invalid source base transform");
-  Model temporary;
   Transform t;
   t.type = o->type == 40 ? 14 : 15;
   std::copy(o->numbers.begin(), o->numbers.end(), t.values.begin());
   for (double v : o->numbers)
     detail::require(std::isfinite(v), "nonfinite source base transform");
-  temporary.transforms.push_back(t);
-  Instance i;
-  i.transform = 0;
-  return world_matrix(temporary, i);
+  return run_matrix(t);
 }
 // Cache only the ancestry visited by legacy snapshot targets. ModelIndex has
 // validated the parent order. The key includes the occurrence, not an object ID.
@@ -148,15 +144,7 @@ Matrix legacy_path_frame(const Model &m, Id leaf, Id path, PathFrames &frames,
   }
   return frame;
 }
-Matrix legacy_snapshot_correction(const Model &m, Id leaf, Id path,
-                                  const Instance &first, PathFrames &frames,
-                                  uint64_t limit) {
-  const auto run = world_matrix(m, first);
-  require(run[3] == 0 && run[7] == 0 && run[11] == 0 && run[15] == 1,
-          "projective legacy fragment frame");
-  require(first.geometry_reference < m.geometry_references.size(),
-          "missing legacy geometry origin");
-  const auto &origin = m.geometry_references[first.geometry_reference].origin;
+void validate_auxiliary(const Model &m, const Instance &first) {
   // With both internal flags, the auxiliary fragment transform factors
   // out of the item transform and back into the combined 1->3 matrix.
   // Do not apply it a second time. A singular factor cannot be removed.
@@ -179,6 +167,17 @@ Matrix legacy_snapshot_correction(const Model &m, Id leaf, Id path,
       }
     }
   }
+}
+Matrix legacy_snapshot_correction(const Model &m, Id leaf, Id path,
+                                  const Instance &first, PathFrames &frames,
+                                  uint64_t limit) {
+  const auto run = world_matrix(m, first);
+  require(run[3] == 0 && run[7] == 0 && run[11] == 0 && run[15] == 1,
+          "projective legacy fragment frame");
+  require(first.geometry_reference < m.geometry_references.size(),
+          "missing legacy geometry origin");
+  const auto &origin = m.geometry_references[first.geometry_reference].origin;
+  validate_auxiliary(m, first);
   auto frame = legacy_path_frame(m, leaf, path, frames, limit);
   (void)inverse(frame); // the native 3->4 path must be invertible too
   // In column notation, T = P * internal * origin. The pre-240 correction
@@ -338,6 +337,147 @@ ProjectAppearance resolve_appearance(const Project &p, Id node, Id instance,
   return {sid, none, initial.default_appearance};
 }
 #include "studio.inc"
+using BoxStatus = LogicalBoxStatus;
+LogicalBox unavailable_box() {
+  return {BoxStatus::unavailable};
+}
+void extend_box(LogicalBox &a, const LogicalBox &b) {
+  if (a.status == BoxStatus::unavailable || b.status == BoxStatus::empty)
+    return;
+  if (a.status == BoxStatus::empty || b.status == BoxStatus::unavailable) {
+    a = b;
+    return;
+  }
+  for (unsigned j = 0; j < 3; ++j) {
+    a.bounds[j] = std::min(a.bounds[j], b.bounds[j]);
+    a.bounds[j + 3] = std::max(a.bounds[j + 3], b.bounds[j + 3]);
+  }
+}
+LogicalBox transform_box(const LogicalBox &box, const Matrix &matrix) {
+  if (box.status != BoxStatus::available)
+    return box;
+  if (matrix[3] != 0 || matrix[7] != 0 || matrix[11] != 0 || matrix[15] != 1)
+    return unavailable_box();
+  // Extremes of each affine output row over the three input intervals.
+  LogicalBox result{BoxStatus::available};
+  for (unsigned row = 0; row < 3; ++row) {
+    double lo = 0, hi = 0;
+    for (unsigned col = 0; col < 3; ++col) {
+      const double v = matrix[4 * col + row];
+      const double x = v * box.bounds[col], y = v * box.bounds[col + 3];
+      lo += std::min(x, y);
+      hi += std::max(x, y);
+    }
+    lo += matrix[12 + row];
+    hi += matrix[12 + row];
+    if (!std::isfinite(lo) || !std::isfinite(hi))
+      return unavailable_box();
+    result.bounds[row] = lo;
+    result.bounds[row + 3] = hi;
+  }
+  return result;
+}
+LogicalBox geometry_box(const Model &m, const ModelIndex &index, Id path,
+                        const Matrix &frame) {
+  LogicalBox box;
+  std::optional<Matrix> undo;
+  for (Id id : index.instances(path)) {
+    const auto &item = m.instances.at(id);
+    if (item.geometry_reference >= m.geometry_references.size() ||
+        m.fragment_version < 2)
+      return unavailable_box();
+    const auto &ref = m.geometry_references[item.geometry_reference];
+    if (ref.bounds == std::array<float, 6>{1, 1, 1, 0, 0, 0})
+      continue;
+    LogicalBox part{BoxStatus::available};
+    for (unsigned j = 0; j < 3; ++j) {
+      const auto lo = ref.bounds[j], hi = ref.bounds[j + 3];
+      if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi ||
+          !std::isfinite(ref.origin[j]))
+        return unavailable_box();
+      part.bounds[j] = lo;
+      part.bounds[j + 3] = hi;
+    }
+    // Geometry space to item space (0 -> 3). Without internal parts this
+    // is just the origin. Otherwise T = P * I * G and I * G = inv(P) * T.
+    const auto flags = fragment_flags(m, item);
+    Matrix local = identity();
+    if (flags.has_internal_frame()) {
+      if (flags.has_auxiliary_transform() != (item.auxiliary_transform != none))
+        return unavailable_box();
+      validate_auxiliary(m, item);
+      if (!undo)
+        undo = inverse(frame);
+      local = multiply(*undo, world_matrix(m, item));
+    } else {
+      for (unsigned j = 0; j < 3; ++j)
+        local[12 + j] = ref.origin[j];
+    }
+    extend_box(box, transform_box(part, local));
+    if (box.status == BoxStatus::unavailable)
+      break;
+  }
+  return box;
+}
+
+// The stack holds only the active ancestry. Postorder is needed because a
+// group's own transform applies to the union, not to each fragment in turn.
+std::vector<LogicalPathBounds> build_logical_bounds(
+    const Model &m, const ModelIndex &index, const Matrix &placement) {
+  require(!m.paths.empty() && m.paths.size() < none, "logical bounds hierarchy");
+  std::vector<LogicalPathBounds> result(m.paths.size());
+  struct Frame {
+    Id path;
+    size_t next;
+    Matrix own, full;
+    bool valid;
+  };
+  std::vector<Frame> stack;
+  auto enter = [&](Id path) {
+    Frame f{path, 0, identity(), identity(), false};
+    try {
+      const auto &o = path_object(m, path);
+      f.own = attribute_matrix(base_attribute(m, path));
+      f.valid = stack.empty() || stack.back().valid;
+      f.full = stack.empty() ? f.own : multiply(stack.back().full, f.own);
+      auto &box = result[path].node;
+      if (o.type == 22) {
+        // A modified provider can supply a different live geometry.
+        if ((o.flags & 64) || !index.children(path).empty() || !f.valid)
+          box = unavailable_box();
+        else
+          box = geometry_box(m, index, path, f.full);
+      } else if ((o.type != 25 && o.type != 32 && o.type != 53) ||
+                 !index.instances(path).empty())
+        box = unavailable_box();
+    } catch (const Error &) {
+      result[path].node = unavailable_box();
+      f.valid = false;
+    }
+    stack.push_back(f);
+  };
+  enter(0);
+  while (!stack.empty()) {
+    auto &f = stack.back();
+    const auto children = index.children(f.path);
+    if (f.next < children.size()) {
+      const auto child = children[f.next++];
+      require(child < m.paths.size() && m.paths[child].parent == f.path,
+              "logical bounds index mismatch");
+      enter(child);
+      continue;
+    }
+    auto &b = result[f.path];
+    if (!f.valid)
+      b.node = unavailable_box();
+    b.path = transform_box(b.node, multiply(placement, f.full));
+    b.node = transform_box(b.node, f.own);
+    stack.pop_back();
+    if (!stack.empty())
+      extend_box(result[stack.back().path].node, b.node);
+  }
+  return result;
+}
 class Loader {
   ProjectOptions options;
   Project out;
@@ -1744,25 +1884,99 @@ class Loader {
         assign(link, path, link, E::guid, 3, 0);
         return true;
       };
+      std::vector<LogicalPathBounds> logical;
+      const bool use_path_box = out.sources[out.nodes[owner].source].version >= 69;
+      Matrix placement = identity();
+      bool placed = m.meters_per_unit > 0 && std::isfinite(m.meters_per_unit);
+      placement[0] = placement[5] = placement[10] = m.meters_per_unit;
+      // Stop at this NWF's frame. Do not include enclosing documents or
+      // apply transform overlays that consume the very map being matched.
+      for (Id id = node; id != owner; id = out.nodes[id].parent) {
+        const auto &part = out.nodes.at(id);
+        require(part.parent < id, "invalid NWF placement ancestry");
+        placed &= part.placement_supported;
+        placement = multiply(part.to_parent, placement);
+      }
+      // The spatial walk visits runtime fragments. Intersect their placed
+      // boxes before scoring a logical path box. Thin or rotated fragments
+      // can give different answers for the two tests.
+      auto intersects = [&](const NwfPath &p, Id path) {
+        const auto &saved_box = *p.bounds_bit16;
+        for (auto id : index.instances(path)) {
+          path_budget(1);
+          auto ref = m.instances.at(id).geometry_reference;
+          if (ref >= m.geometry_references.size())
+            continue;
+          const auto &raw = m.geometry_references[ref].bounds;
+          LogicalBox part{BoxStatus::available};
+          for (unsigned a = 0; a < 6; ++a)
+            part.bounds[a] = raw[a];
+          bool valid = true;
+          for (unsigned a = 0; a < 3; ++a)
+            valid &= raw[a] <= raw[a + 3];
+          if (!valid)
+            continue;
+          try {
+            part = transform_box(part, project_world_matrix(out, node, id));
+          } catch (const Error &) {
+            continue;
+          }
+          if (part.status != BoxStatus::available)
+            continue;
+          for (unsigned a = 0; a < 3; ++a)
+            valid &= saved_box[a] * scale <= part.bounds[a + 3] &&
+                     saved_box[a + 3] * scale >= part.bounds[a];
+          if (valid)
+            return true;
+        }
+        return false;
+      };
       auto similarity = [&](const NwfPath &p, Id path,
                             bool intersect = false,
                             bool prefix = false) -> std::optional<double> {
-        if (!p.bounds_bit16)
-          return p.bounds_bit32 ? std::nullopt : std::optional<double>(1.);
-        if (!(scale > 0) || !std::isfinite(scale))
+        if (!p.bounds_bit16 && !p.bounds_bit32)
+          return 1.;
+        const bool full = p.bounds_bit16.has_value();
+        if (full && (!placed || !(scale > 0) || !std::isfinite(scale)))
           return {};
-        matches_path_bounds(p, node, path, index, scale,
-                            prefix || !(p.flags & 256), false, boxes, true);
-        const auto &box = boxes.at(node).at(path);
-        if (!box.valid)
+        if (intersect && !intersects(p, path))
           return {};
-        const auto &saved_box = *p.bounds_bit16;
-        if (intersect)
-          for (unsigned a = 0; a < 3; ++a)
-            if (saved_box[a] * scale > box.bounds[a + 3] ||
-                saved_box[a + 3] * scale < box.bounds[a])
+        const auto &saved_box = full ? *p.bounds_bit16 : *p.bounds_bit32;
+        double factor = full ? scale : 1.;
+        std::array<double, 6> actual;
+        if (!full || use_path_box) {
+          if (logical.empty()) {
+            path_budget(m.instances.size());
+            logical = build_logical_bounds(m, index, placement);
+          }
+          const auto &pair = logical.at(path);
+          const auto &box = full ? pair.path : pair.node;
+          if (box.status == BoxStatus::unavailable)
+            return {};
+          if (box.status == BoxStatus::empty) {
+            if (!intersect && saved_box == std::array<double, 6>{1, 1, 1, 0, 0, 0})
+              return 1.;
+            return {};
+          }
+          actual = box.bounds;
+          // A partition's own transform includes the outer reference.
+          if (!full && path == 0) {
+            if (!placed || !(scale > 0) || !std::isfinite(scale) ||
+                pair.path.status != BoxStatus::available)
               return {};
-        return box_similarity(saved_box, box.bounds, scale, nullptr);
+            actual = pair.path.bounds;
+            factor = scale;
+          }
+        } else {
+          // Older path boxes can be accumulated in runtime space.
+          matches_path_bounds(p, node, path, index, scale,
+                              prefix || !(p.flags & 256), false, boxes, true);
+          const auto &box = boxes.at(node).at(path);
+          if (!box.valid)
+            return {};
+          actual = box.bounds;
+        }
+        return box_similarity(saved_box, actual, factor, nullptr);
       };
       constexpr double tolerance = 1e-10;
       for (Id link : requests) {
@@ -3213,6 +3427,10 @@ std::optional<uint8_t> project_root_overrides(const Project &p, Id occurrence,
 Project load_project(const std::filesystem::path &path,
                      ProjectOptions options) {
   return Loader(std::move(options)).run(path);
+}
+std::vector<LogicalPathBounds> logical_bounds(const Model &model,
+                                               const ModelIndex &index) {
+  return build_logical_bounds(model, index, identity());
 }
 const NwfPathTable *nwf_path_table(const Project &p, Id owner) {
   const auto &tables = p.nwf_path_tables;

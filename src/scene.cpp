@@ -297,41 +297,46 @@ void read_nwf_appearances(NwfData &n, std::span<const uint8_t> data,
 }
 } // namespace nwd::detail
 namespace nwd {
+std::array<double, 16> detail::run_matrix(const Transform &t) {
+  std::array<double, 16> out{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  require(t.type >= 14 && t.type <= 17, "unsupported transform type");
+  auto &v = t.values;
+  if (t.type == 17) {
+    for (unsigned i = 0; i < 12; ++i)
+      out[i] = v[i];
+    for (unsigned i = 0; i < 3; ++i)
+      out[12 + i] = v[13 + i];
+    out[15] = v[12];
+  } else {
+    for (unsigned j = 0; j < 3; ++j)
+      out[12 + j] = v[j];
+    if (t.type >= 15) {
+      double x = v[3], y = v[4], z = v[5], w = v[6],
+             s = t.type == 16 ? v[7] : 1;
+      require(std::abs(x * x + y * y + z * z + w * w - 1) < 1e-5,
+              "non-unit rotation quaternion");
+      out[0] = (1 - 2 * (y * y + z * z)) * s;
+      out[1] = 2 * (x * y + z * w) * s;
+      out[2] = 2 * (x * z - y * w) * s;
+      out[4] = 2 * (x * y - z * w) * s;
+      out[5] = (1 - 2 * (x * x + z * z)) * s;
+      out[6] = 2 * (y * z + x * w) * s;
+      out[8] = 2 * (x * z + y * w) * s;
+      out[9] = 2 * (y * z - x * w) * s;
+      out[10] = (1 - 2 * (x * x + y * y)) * s;
+    }
+  }
+  return out;
+}
 std::array<double, 16> world_matrix(const Model &m, const Instance &instance) {
   using namespace detail;
   std::array<double, 16> out{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
   if (instance.transform != none) {
     require(instance.transform < m.transforms.size(),
             "invalid transform handle");
-    auto &t = m.transforms[instance.transform];
-    require(t.type >= 14 && t.type <= 17, "unsupported transform type");
-    auto &v = t.values;
-    if (t.type == 17) {
-      for (unsigned i = 0; i < 12; ++i)
-        out[i] = v[i];
-      for (unsigned i = 0; i < 3; ++i)
-        out[12 + i] = v[13 + i];
-      out[15] = v[12];
-    } else {
-      for (unsigned j = 0; j < 3; ++j)
-        out[12 + j] = v[j];
-      if (t.type >= 15) {
-        double x = v[3], y = v[4], z = v[5], w = v[6],
-               s = t.type == 16 ? v[7] : 1;
-        require(std::abs(x * x + y * y + z * z + w * w - 1) < 1e-5,
-                "non-unit rotation quaternion");
-        out[0] = (1 - 2 * (y * y + z * z)) * s;
-        out[1] = 2 * (x * y + z * w) * s;
-        out[2] = 2 * (x * z - y * w) * s;
-        out[4] = 2 * (x * y - z * w) * s;
-        out[5] = (1 - 2 * (x * x + z * z)) * s;
-        out[6] = 2 * (y * z + x * w) * s;
-        out[8] = 2 * (x * z + y * w) * s;
-        out[9] = 2 * (y * z - x * w) * s;
-        out[10] = (1 - 2 * (x * x + y * y)) * s;
-      }
-    }
-  } else if (fragment_flags(m, instance).origin_fallback()) {
+    return run_matrix(m.transforms[instance.transform]);
+  }
+  if (fragment_flags(m, instance).origin_fallback()) {
     require(instance.geometry_reference < m.geometry_references.size(),
             "invalid geometry reference");
     for (unsigned j = 0; j < 3; ++j)

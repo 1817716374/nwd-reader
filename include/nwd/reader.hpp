@@ -3104,7 +3104,7 @@ struct NwfPath {
   uint64_t entity = 0;
   std::vector<uint32_t> fragment_checksums;
   std::vector<double> bounds;
-  // Six-value terminal bounds are retained by their global PathMap mask bit.
+  // Bit 16 stores a path box, bit 32 a node box with its own transform.
   // `bounds` above remains the original concatenated wire-order projection.
   std::optional<std::array<double, 6>> bounds_bit16, bounds_bit32;
   bool terminal = false; // negative depth in a PathMap/PathSet stream
@@ -4893,6 +4893,21 @@ public:
   PathPrimitives primitives(const Model &model, Id path) const;
   size_t storage_bytes() const;
 };
+// Source hierarchy, in model units. Each result uses Model.paths numbering.
+// A logical box encloses child boxes after their own transforms. Applying a
+// combined path transform to the unplaced box avoids reboxing at every parent.
+enum class LogicalBoxStatus { empty, available, unavailable };
+struct LogicalBox {
+  LogicalBoxStatus status = LogicalBoxStatus::empty;
+  std::array<double, 6> bounds{1, 1, 1, 0, 0, 0}; // lower XYZ, upper XYZ
+};
+struct LogicalPathBounds {
+  LogicalBox node; // includes this node's transform only, in its parent frame
+  LogicalBox path; // includes all ancestors, before external NWF placement
+};
+// Use the index for this exact model. Missing frames or invalid fragments
+// propagate to their ancestors. No geometry or material data is copied.
+std::vector<LogicalPathBounds> logical_bounds(const Model &, const ModelIndex &);
 // References point into the model. No string/property materialization occurs.
 const Object &path_object(const Model &model, Id path);
 Reference path_reference(const Model &model,

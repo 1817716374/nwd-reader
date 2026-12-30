@@ -307,6 +307,7 @@ void read_geometry(Model &, std::span<const uint8_t>, const Chunk &,
                    bool use_shared_nodes = true);
 std::shared_ptr<LegacyFragmentTable>
 read_instances(Model &, std::span<const uint8_t>, uint32_t, const Options &);
+std::array<double, 16> run_matrix(const Transform &);
 void read_nwf_appearances(NwfData &, std::span<const uint8_t>, uint32_t,
                           const Options &, uint64_t *remaining = nullptr);
 void decode_external_payload(ExternalGeometry &,

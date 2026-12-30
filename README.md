@@ -415,6 +415,22 @@ NWF 路径表可使用全表统一字段或逐条字段。`NwfPath.flags` 返回
 
 NWF path records can inherit a fixed field mask or carry their own. `NwfPath.sibling` indexes the original child list. When loading a source model with a format version below 37, `load_project()` accounts for reversed sibling numbering without changing model path IDs.
 
+**逻辑包围盒 / Logical bounding boxes**
+
+对原生 NWD/NWC 模型调用 `logical_bounds(model, index)`，传入该模型的 `ModelIndex`，结果按 `Model::paths` 编号排列。每条路径有两个轴对齐包围盒，单位与源模型一致。先检查 `status`。只有 `available` 时才读取 `bounds` 的最小 XYZ 和最大 XYZ。`empty` 表示空盒，`unavailable` 表示无法可靠求值，例如缺少内部变换所需的逆矩阵。
+
+- `node` 将子节点的盒合并，再应用当前节点的变换，结果在父节点坐标系中。
+- `path` 对当前节点尚未变换的合并盒一次性应用完整路径变换。此结果不含外部 NWF 放置和覆盖。旋转多片段零件时，它可能比逐片段变换后合并的盒大。
+
+Call `logical_bounds(model, index)` with the native NWD/NWC model and its own `ModelIndex`. The result follows `Model::paths` in source units. Read the lower and upper XYZ in `bounds` only for `LogicalBoxStatus::available`. An empty box and an unavailable result have distinct states. A singular frame needed to recover internal geometry can make a result unavailable.
+
+- `node` applies the current node's transform to the union of child boxes, giving a box in the parent frame.
+- `path` applies the full source path transform once to the unplaced union. It excludes external NWF placement and overrides. Rotating a multi-fragment part can yield a larger box than transforming each fragment separately.
+
+NWF 匹配诊断优先用位 16 的路径盒评分。仅有位 32 时使用节点盒。空间筛选单独检查放置后的片段是否相交。位 32 的结果仍需更多原始文件验证，默认严格绑定不采用推算结果。
+
+NWF diagnostics score the bit 16 path box first and use the node box for bit 32 alone. Spatial filtering checks placed fragments separately. Bit 32 still needs wider validation on original files. The default strict bindings remain independent.
+
 **NWF 全局路径匹配诊断 / Global NWF path diagnostics**
 
 设置 `ProjectOptions::index_nwf_paths = true`，再用 `nwf_path_table(project, owner)` 查询所选上下文的全局路径表。`owner` 是工程中的 NWF 节点编号。没有表时返回空指针。表与 `NwfData::paths` 共用索引，不能用内嵌路径集的编号查询。`NwfPath::terminal` 标记负深度记录，即使文件没有包围盒也能识别。
@@ -443,9 +459,9 @@ if (const auto *map = nwd::nwf_path_table(project, owner)) {
 | 5 | 有竞争的结构候选 / Competing structural candidates |
 | 6 | 无可用目标 / No projected target |
 
-`map->links[id]` 的 `node` 和 `path` 分别指向模型出现和来源路径，聚合根只给出工程节点。`via` 指明提供结果的保存编号，可能来自后代。`score` 用于冲突排序。请结合 `evidence` 判断缺失、歧义或冲突。状态由加载过程推算，默认关闭，不改变原有绑定。缺少引用、转换的 3DS、仅有位 32 的逻辑包围盒及部分重复身份仍可能无法匹配。
+`map->links[id]` 的 `node` 和 `path` 分别指向模型出现和来源路径，聚合根只给出工程节点。`via` 指明提供结果的保存编号，可能来自后代。`score` 用于冲突排序。请结合 `evidence` 判断缺失、歧义或冲突。状态由加载过程推算，默认关闭，不改变原有绑定。缺少引用、转换的 3DS、缺少逆变换及部分重复身份仍可能无法匹配。
 
-For an in-range ID, inspect `map->links[id]`. The pair `node, path` identifies an occurrence and source path. An aggregate root carries only its project node. `via` identifies the saved link supplying the match, possibly a descendant. `score` ranks claims and `evidence` distinguishes unavailable, ambiguous and displaced targets. These estimated states are computed at load time. Diagnostics default to off and leave existing bindings unchanged. Missing references, converted 3DS geometry, bit-32-only logical bounds and repeated identities can limit matching.
+For an in-range ID, inspect `map->links[id]`. The pair `node, path` identifies an occurrence and source path. An aggregate root carries only its project node. `via` identifies the saved link supplying the match, possibly a descendant. `score` ranks claims and `evidence` distinguishes unavailable, ambiguous and displaced targets. These estimated states are computed at load time. Diagnostics default to off and leave existing bindings unchanged. Missing references, converted 3DS geometry, singular frames and repeated identities can limit matching.
 
 `single_path_state` 处理单个状态。`filter_path_states` 按请求顺序处理列表并返回保留位置和汇总状态。现代模式丢弃 6，模式位 `1` 还会丢弃 5。旧版 `freedom_2013` 仅接受旧版状态 0–5，列表丢弃 5，模式位 `2` 另丢弃 4。请勿将上表直接传给旧版过滤器。
 
