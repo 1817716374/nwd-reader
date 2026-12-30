@@ -1820,6 +1820,37 @@ Zone items have `SavedItem::type == 86`. An item without a shape can still have 
 
 `SavedSelection::kind == 2` represents a legacy zone selection. Mode 1 requires full containment and 2 selects intersections. Other codes remain available as raw values. `valid_spec` checks for a nonzero mode, the zone class and non-null paths. Inspect each slot for actual target availability. An empty path component ends lookup. The API resolves references without running a model intersection test.
 
+### 空间树、实例与引用位置 / Spatial trees and placed instances
+
+用 `options.reader.products = true` 加载项目。选择一个模型节点 `node`，通过 `project.sources.at(project.nodes.at(node).source).scene` 取得共享场景。对已解码、模型关联已核验的 `SpatialHierarchy` 块，使用 `nwd::SpatialIndex index(*scene, tree.model, block)`。这里 `block` 是 `scene->products->blocks` 中的下标。版本 28 以前的内联模型使用 `nwd::SpatialIndex index(*scene, model)`，其中 `model` 是场景内的模型下标。
+
+Load the project with `options.reader.products = true`. For a model node, get the shared scene from `project.sources.at(project.nodes.at(node).source).scene`. For a decoded `SpatialHierarchy` with a verified model association, construct `nwd::SpatialIndex index(*scene, tree.model, block)` using the block index in `scene->products->blocks`. For an inline model before version 28, use `nwd::SpatialIndex index(*scene, model)` with its scene-local model index.
+
+```cpp
+#include <nwd/spatial.hpp>
+#include <nwd/primitives.hpp>
+
+template<class Emit>
+void visit_spatial(const nwd::Project& project, nwd::Id node,
+                   const nwd::SpatialIndex& index, Emit emit) {
+    const auto boxes = index.bounds(project, node);
+    for (nwd::Id i = 0; i < index.size(); ++i) {
+        auto entry = index.at(i);
+        if (entry.instance == nwd::none) continue;
+        auto fragment = nwd::fragment_view(project, node, entry.instance);
+        emit(i, boxes[i], fragment, index.occurrences(entry.instance));
+    }
+}
+```
+
+索引借用场景，场景须保持存活且内容不变。同一模型的多次引用可复用索引。空间编号对应独立块的 `nodes` 或内联分区的 `spatial_occurrences`，与逻辑路径编号分开。反查返回按原顺序排列的所有出现位置，结果借用索引。未核验的槽号保留在 `entry.slot`，未关联的片段计入 `unbound_fragments()`，示例跳过这些片段。
+
+The scene must remain alive and unchanged. Reuse one index across placements of the same model. Occurrence IDs address the block's `nodes` or the inline partition's `spatial_occurrences` independently of logical path IDs. Reverse lookup returns every occurrence in source order as a span borrowed from the index. Unverified slots retain `entry.slot`. The example skips fragments counted by `unbound_fragments()`.
+
+`bounds()` 返回源模型单位下的轴对齐包围盒。上例按引用和实例覆盖变换计算项目坐标，单位为米。仅在 `status == nwd::LogicalBoxStatus::available` 时读取最小和最大 XYZ。空组为 `empty`，无法定位、非仿射变换或缺失片段会使对应分支及上级包围盒为 `unavailable`。这些范围来自保存的几何引用边界，不包含运行时的剔除与容差扩张。
+
+`bounds()` returns axis-aligned boxes in source model units. The example computes boxes in project meters including placements and instance overrides. Read lower and upper XYZ only for `nwd::LogicalBoxStatus::available`. Empty groups yield `empty`. Unresolved placements, non-affine transforms and missing fragments make affected boxes and their ancestors `unavailable`. Boxes use stored geometry reference bounds and exclude runtime culling and tolerance expansion.
+
 ## 支持范围与错误处理
 
 产品数据通过 `Document::read_products()` 单独读取，也可设置 `Options.products = true`，从 `Scene.products` 或 `ProjectSource.products` 获取。它默认关闭，便于只读取模型数据的调用方控制耗时与内存。

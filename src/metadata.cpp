@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "spatial_rules.hpp"
 #include "geometry_stream.hpp"
 #include "shape_fields.hpp"
 #include "legacy_cs.hpp"
@@ -427,7 +428,7 @@ class GraphReader {
     graph.animation_objects[slot] = std::move(out);
   }
 
-  Id spatial_child(uint32_t mode) {
+  Id spatial_child(Id parent_tag) {
     require(++depth < 512, "spatial child recursion limit");
     struct Guard {
       unsigned &d;
@@ -435,14 +436,7 @@ class GraphReader {
     } guard{depth};
     require(version >= 28, "tagged spatial children before version28");
     const uint32_t tag = r.u32(); // native ReadEnum
-    if (tag > 5)
-      r.fail("unsupported tagged spatial child " + std::to_string(tag));
-    if (tag == 0)
-      return none;
-    if (tag == 3 && mode == 3)
-      r.fail("static spatial group forbidden in recursive mode3");
-    if ((tag == 4 || tag == 5) && version < 77)
-      r.fail("single/dynamic spatial child before version77");
+    check_spatial_tag(version, parent_tag, tag);
     require(spatial_nodes < options.max_objects &&
                 graph.spatial_children.size() < none,
             "spatial child resource limit");
@@ -450,8 +444,7 @@ class GraphReader {
     graph.spatial_children.push_back({});
     graph.spatial_children[id].tag = tag;
     if (tag == 1 || tag == 4) {
-      // The native reader indexes stream-context +0x170 with this Nat32.
-      // Preserve the ordinal; it is not proven identical to a GraphReader ID.
+      // Keep the partition fragment slot separate from graph object IDs.
       graph.spatial_children[id].stream_table_index = r.u32();
       ++spatial_nodes;
       return id;
@@ -470,8 +463,7 @@ class GraphReader {
       graph.spatial_children[id].child_count = n;
       ++spatial_nodes;
       for (uint32_t i = 0; i < n; ++i) {
-        const Id child = spatial_child(tag == 5 ? 3u : 5u);
-        require(child != none, "null tagged spatial child in child list");
+        const Id child = spatial_child(tag);
         graph.spatial_child_edges[first + i] = child;
       }
       return id;
@@ -487,9 +479,9 @@ class GraphReader {
             "spatial child edge resource limit");
     const auto first = static_cast<uint32_t>(graph.spatial_child_edges.size());
     graph.spatial_child_edges.resize(size_t(first) + n, none);
+    const Id parent_tag = graph.objects[owner].type == 1 ? 3 : 2;
     for (uint32_t i = 0; i < n; ++i) {
-      const Id child = spatial_child(5);
-      require(child != none, "null spatial child in static node");
+      const Id child = spatial_child(parent_tag);
       graph.spatial_child_edges[first + i] = child;
     }
     graph.spatial_child_lists.push_back({owner, first, n});

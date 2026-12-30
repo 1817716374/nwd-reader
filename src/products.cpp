@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "spatial_rules.hpp"
 #include "guid_store.hpp"
 #include "nwc_companion.hpp"
 #include "geometry_stream.hpp"
@@ -1259,14 +1260,8 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
       f.last_child = id;
       --f.remaining;
       n.type = r.u32();
-      if (version < 77 && (n.type == 4 || n.type == 5))
-        throw Unsupported("spatial node requires version 77");
-      if (n.parent != none) {
-        const auto parent_type = v.nodes[n.parent].type;
-        require(!(parent_type == 5 && n.type == 3) &&
-                    !(parent_type != 5 && n.type == 5),
-                "invalid spatial child for group type");
-      }
+      check_spatial_tag(version, n.parent == none ? none : v.nodes[n.parent].type,
+                        n.type);
       if (n.type == 1 || n.type == 4)
         n.fragment = r.u32();
       else if (n.type == 2 || n.type == 3 || n.type == 5) {
@@ -1275,8 +1270,7 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
                 "dynamic spatial group child limit");
         if (children)
           stack.push_back({id, children, none});
-      } else if (n.type != 0)
-        throw Unsupported("spatial node type " + std::to_string(n.type));
+      }
     }
   } else if (kind == "LcOpTextureSpaceElement") {
     auto &v = b.value.emplace<TextureSpaceOverrides>();
