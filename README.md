@@ -527,6 +527,38 @@ For references, call `load_project` with either `ProjectOptions::root_sheet_id` 
 
 `PlotTransform::point` applies the local affine transform. `vector` omits translation. `plot_measure_space(graph, representation)` follows the appearance and viewport to the world-to-measurement matrix, using identity if absent. `homogeneous` preserves all three components. `project` returns an empty optional for a zero or nonfinite divisor or nonfinite result. Paper, canvas and display units are separate.
 
+**NWF 引用的 DWFX 图纸 / DWFX sheets referenced by NWF**
+
+包含 `<nwd/dwfx.hpp>` 后，可通过 `Project::dwfx_sheets` 读取 NWF 中 `LcNwcLoaderPlugin:lclddwf` 引用的 DWFX ePlot 图纸。加载器按引用的分区 ID 选择清单中的图纸，并按资源地址选择画布。每次引用有独立的 `owner` 和 `node`，同一文件的同一图纸共享数据。已知文件和分区 ID 时，也可直接调用 `read_dwfx_sheet(file, section_id, options)`。
+
+Include `<nwd/dwfx.hpp>` to access DWFX ePlot sheets referenced by the NWF loader `LcNwcLoaderPlugin:lclddwf`. The loader selects the manifest section by the reference's partition ID and the canvas by the graphics resource URI. Each occurrence has its own `owner` and `node`. Repeated references to the same file and section share a sheet. For a known file and section ID, call `read_dwfx_sheet(file, section_id, options)` directly.
+
+```cpp
+#include <nwd/dwfx.hpp>
+#include <iostream>
+
+void print_sheet_text(const std::filesystem::path& nwf) {
+    nwd::ProjectOptions options;
+    options.use_saved_default_sheet = true;
+    auto project = nwd::load_project(nwf, options);
+    for (const auto& occurrence : project.dwfx_sheets) {
+        const auto& sheet = *occurrence.sheet;
+        for (const auto& run : sheet.glyphs) {
+            auto node = sheet.visuals.at(run.visual).node;
+            if (auto text = sheet.page->attribute(node, "UnicodeString"))
+                std::cout << *text << '\n';
+        }
+    }
+}
+```
+
+- `visuals` 保留画布父子关系。若 `transform_known` 为真，`to_page` 将局部坐标映射到页面。路径和裁剪的 `first/count` 指向 `commands`，每条指令再索引 `values`，大小写区分绝对和相对坐标。纸张、页面、图形矩阵及 W2X 单位和视口矩阵分开保存。
+- `visuals` retains canvas hierarchy. When `transform_known` is true, `to_page` maps local coordinates to the page. Path and clip ranges index `commands`, whose parameter groups index `values`. Uppercase and lowercase preserve absolute and relative coordinates. Paper, page, graphics and W2X unit and viewport transforms remain separate.
+- `object_links` 通过 W2X 图形名、对象编号关联 `visuals` 和 `instances`。属性索引指向 `objects->nodes()`。字体、图片和其他资源可按有效条目 ID 调用 `archive->read_entry(id)`。歧义或缺失索引为 `nwd::none`。请检查 `issues` 和保留的 XML。
+- `object_links` connects visuals and instances through W2X visual names and object numbers. Property IDs address `objects->nodes()`. Use `archive->read_entry(id)` for valid font, image and other resource entries. Missing or ambiguous IDs use `nwd::none`. Inspect `issues` and the retained XML for details.
+- `selectors` 仅核对本次引用中带 GUID 的 NWF 隐式路径。唯一 GUID 且类名无冲突才填入 `instance`。`name_candidate` 仅供检查。原生图纸节点状态为 `dwfx_sheet`，不含转换后的 NWC 分区、片段校验及模型定位，因此 `Project::complete` 仍为假。尚未覆盖传统 DWF、多个图形资源叠加及全部 XPS 语法。
+- `selectors` checks GUID-bearing implicit NWF paths within each occurrence. Only a unique GUID with no class conflict sets `instance`. Treat `name_candidate` as diagnostic only. A `dwfx_sheet` node lacks a converted NWC partition, fragment verification and model placement, so `Project::complete` stays false. Classic DWF, multiple graphics overlays and some XPS constructs remain unsupported.
+
 **图纸与外部文件 / Drawing and external files**
 
 `Project::plot_resources` 按源模型中的对象定义列出图像画笔和嵌入字体。重复的图形或 NWF 引用共享资源，引用出现位置仍保存在图形列表和项目节点中。`bytes` 指向文件内容，`pixels` 指向图像头描述的原始像素，两者可以同时存在。关闭 `load_textures` 会跳过旧版文件名的查找，已读入的嵌入数据仍可用。检查 `status` 和 `Project::plot_link_issues` 可定位未找到的图片、无效样式索引和类型不匹配。

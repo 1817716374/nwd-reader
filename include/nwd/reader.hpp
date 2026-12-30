@@ -5146,6 +5146,24 @@ struct StudioBinding {
   bool empty_mesh = false;
   bool accepted = false; // structural match only, never a checksum assertion
 };
+struct DwfxSheet; // nwd/dwfx.hpp
+struct DwfxSelector {
+  Id path = none; // implicit path table of owner
+  Id instance = none; // unique GUID and compatible class name
+  // Diagnostic only. One named instance without a Guid property, with a
+  // consistent explicit W2X object number, class and visual.
+  Id name_candidate = none;
+  enum class Status { unmatched, ambiguous, class_conflict, matched };
+  Status status = Status::unmatched;
+};
+struct DwfxOccurrence {
+  Id owner = none, node = none; // NWF and external reference occurrences
+  std::filesystem::path file;
+  std::shared_ptr<const DwfxSheet> sheet;
+  // Identity evidence within this occurrence. No NWC checksum or placement
+  // is inferred. A path can have candidates in several occurrences.
+  std::vector<DwfxSelector> selectors;
+};
 struct Project {
   std::vector<ProjectSource> sources; // shared scene or selected NWF context
   std::vector<ProjectNode> nodes; // each reference occurrence stays distinct
@@ -5183,6 +5201,7 @@ struct Project {
   std::vector<NwfPathTable> nwf_local_path_tables; // owner, domain, record
   std::vector<PlotResourceFile> plot_resources;
   std::vector<PlotLinkIssue> plot_link_issues;
+  std::vector<DwfxOccurrence> dwfx_sheets;
 };
 // One dictionary lookup in one source layer. A hit with an empty list
 // explicitly clears that value. Different blocks are never merged by name.

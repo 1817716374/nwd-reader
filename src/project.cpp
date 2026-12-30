@@ -1,5 +1,6 @@
 #include "geometry_stream.hpp"
 #include "nwd/studio.hpp"
+#include "dwfx_cache.hpp"
 #include "guid_store.hpp"
 #include "nwc_companion.hpp"
 #include "model_base_action.hpp"
@@ -566,6 +567,7 @@ struct SiblingHistory {
 class Loader {
   ProjectOptions options;
   Project out;
+  detail::DwfxCache dwfx_cache;
   struct CachedFile {
     Id first = none;
     std::string default_context;
@@ -3737,6 +3739,32 @@ class Loader {
                                      utf8(resolved.file));
           }
       const auto ext = utf8(resolved.file.extension());
+      const bool dwfx_child =
+          r.plugin == "LcNwcLoaderPlugin:lclddwf" &&
+          ext.size() == 5 && ext[0] == '.' &&
+          (ext[1] == 'd' || ext[1] == 'D') &&
+          (ext[2] == 'w' || ext[2] == 'W') &&
+          (ext[3] == 'f' || ext[3] == 'F') &&
+          (ext[4] == 'x' || ext[4] == 'X');
+      if (dwfx_child) {
+        // Keep the native drawing separate from Model. It has no converted
+        // NWC partition, path IDs, fragment checksums or model placement.
+        roots_available = false;
+        auto &target = out.nodes[child];
+        target.placement_supported = false;
+        try {
+          out.dwfx_sheets.push_back(dwfx_cache.resolve(
+              key(resolved.file), resolved.file, r.partition, options.reader,
+              *nwf, node, child));
+          target.status = "dwfx_sheet";
+          missing("DWFX page read without converted NWC partition: " +
+                  utf8(resolved.file) + " [" + r.partition + "]");
+        } catch (const std::exception &e) {
+          target.status = "parse_error";
+          missing(utf8(resolved.file) + ": " + e.what());
+        }
+        continue;
+      }
       const bool studio_child =
           r.plugin == "lcodp3ds0" && (r.load_flags & 3) == 3 &&
           ext.size() == 4 && ext.starts_with(".3") &&
