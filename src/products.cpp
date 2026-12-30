@@ -1281,7 +1281,7 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
           entry.paths = std::move(ids);
           for (auto n = bounded_count(); n; --n) {
             auto &cat = entry.categories.emplace_back();
-            cat.name = r.string();
+            cat.name = r.string(&cat.name_is_null);
             for (auto j = bounded_count(); j; --j) {
               auto &p = cat.properties.emplace_back();
               p.name = objects.object(r);
@@ -1299,30 +1299,26 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     v.implicit_node_map = implicit_node_map;
     ObjectReader objects(r.data, v.objects, version, options);
     uint64_t budget = options.max_objects;
-    auto bounded_count = [&] {
-      auto n = count(r, budget);
-      budget -= n;
-      return n;
-    };
     auto links = [&](auto &entry) {
-      for (auto k = bounded_count(); k; --k) {
+      read_url_list(r, version, budget, [&] {
         auto &link = entry.links.emplace_back();
-        link.url = r.string();
-        link.label = r.string();
-        if (version >= 5) {
-          link.category = objects.object(r);
-          require(link.category == none ||
-                      v.objects.objects.at(link.category).type == 52,
-                  "hyperlink category type");
-        }
-        if (version < 7)
-          continue;
-        for (auto p = bounded_count(); p; --p) {
-          auto &xyz = link.positions.emplace_back();
+        link.label = r.string(&link.label_is_null);
+        link.url = r.string(&link.url_is_null);
+      }, [&](bool saved) {
+        if (!saved)
+          return;
+        auto &link = entry.links.back();
+        link.category = objects.object(r);
+        require(link.category == none ||
+                    v.objects.objects.at(link.category).type == 52,
+                "hyperlink category type");
+      }, [&](uint32_t n) {
+        auto &points = entry.links.back().positions;
+        points.resize(n);
+        for (auto &xyz : points)
           for (auto &x : xyz)
             x = r.read<double>();
-        }
-      }
+      });
     };
     v.embedded_map = read_path_dictionary(r, version, implicit_node_map, budget,
         [&](bool node, std::vector<Id> ids) {

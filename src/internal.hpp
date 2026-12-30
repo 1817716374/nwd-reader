@@ -87,6 +87,24 @@ public:
         fail("nonzero record tail");
   }
 };
+// URLDef is shared by metadata attributes and path dictionaries. The
+// strings are label then URL. Callers keep their own string/object arenas.
+template <class Strings, class Category, class Positions>
+void read_url_list(Cursor &r, uint32_t version, uint64_t &budget,
+                   Strings strings, Category category, Positions positions) {
+  auto count = [&](size_t width) {
+    const auto n = r.u32();
+    require(n <= budget && n <= (r.data.size() - r.pos) / width,
+            "URL list outside stream/resource limit");
+    budget -= n;
+    return n;
+  };
+  for (auto n = count(8); n; --n) {
+    strings();
+    category(version >= 5);
+    positions(version >= 7 ? count(3 * sizeof(double)) : 0u);
+  }
+}
 // ReadNode uses one explicit PathLink, or an implicit candidate list ending
 // in none. The candidates are evidence for matching, not interchangeable IDs.
 inline std::vector<Id> read_path_selector(Cursor &r, bool implicit, bool node,

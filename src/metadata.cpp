@@ -20,6 +20,7 @@ class GraphReader {
   std::vector<std::pair<uint32_t, Id>> *wire_objects = nullptr;
   std::unordered_map<std::string, Id> strings;
   unsigned depth = 0;
+  uint64_t url_budget;
   size_t spatial_nodes = 0;
   GeometryObjectArena &geometry_arena() {
     if (!geometry_context)
@@ -489,7 +490,7 @@ public:
       : r(b, "metadata graph " + std::to_string(gid)), graph(g), graph_id(gid),
         version(ver), options(op), root_partition(root),
         geometry_context(context ? std::optional(*context) : std::nullopt),
-        wire_objects(wire) {
+        wire_objects(wire), url_budget(op.max_objects) {
     require(!context || context->version == version,
             "geometry context version mismatch");
   }
@@ -1179,6 +1180,11 @@ public:
     case 74:
     case 76:
       common(o);
+      if (version < 22) {
+        o.name = str();
+        if (o.type == 76)
+          o.class_name = object();
+      }
       o.strings.push_back(str());
       break;
     case 64:
@@ -1217,16 +1223,40 @@ public:
     case 77:
     case 79: {
       common(o);
-      uint32_t n = count();
-      o.integers.push_back(n);
-      for (uint32_t j = 0; j < n; ++j) {
-        o.strings.push_back(str());
-        o.strings.push_back(str());
-        o.references.push_back(ref());
-        uint32_t points = count();
-        o.integers.push_back(points);
-        doubles(o, points * 3);
+      if (o.type == 79 && version < 5) {
+        // ExURL stored a single nullable label, class, URL triple.
+        const auto label = str();
+        o.class_name = object();
+        const auto url = str();
+        if (label == none && url == none) {
+          o.integers.push_back(0);
+        } else {
+          require(url_budget, "URL list resource limit");
+          --url_budget;
+          o.integers = {1, 0};
+          o.strings = {label, url};
+          o.references.push_back({graph_id, none});
+        }
+        break;
       }
+      if (version < 22)
+        o.name = str();
+      o.integers.push_back(0);
+      read_url_list(r, version, url_budget, [&] {
+        ++o.integers.front();
+        o.strings.push_back(str());
+        o.strings.push_back(str());
+      }, [&](bool saved) {
+        const Reference category = saved ? ref() : Reference{graph_id, none};
+        require(category.object == none ||
+                    graph.objects.at(category.object).type == 52,
+                "URL attribute category type");
+        o.references.push_back(category);
+      }, [&](uint32_t n) {
+        o.integers.push_back(n);
+        for (; n; --n)
+          doubles(o, 3);
+      });
       break;
     }
     case 200:
@@ -1693,9 +1723,8 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
 } // namespace nwd::detail
 
 namespace nwd {
-std::string_view metadata_type_name(uint32_t type,
-                                   uint32_t container_version) noexcept {
-  static constexpr std::array<std::string_view, 184> names{
+namespace {
+constexpr std::array<std::string_view, 189> registry_names{
       "LcOaBad",
       "LcOa_LcOcStaticGroup",
       "LcOa_LcOcStaticLeaf",
@@ -1880,14 +1909,43 @@ std::string_view metadata_type_name(uint32_t type,
       "LcOglExternalGeometry",
       "LcOglProteinAsset",
       "LcOglProteinAssetSchema",
-  };
-  if (container_version == 103)
-    return type < names.size() ? names[type] : std::string_view{};
-  // Indices 0..44 match the Freedom 2013, Manage 2017 and Manage 2026
-  // registrations. The newer containers have only been verified through 44.
-  if ((container_version == 0 || container_version == 431 ||
-       container_version == 448) && type < 45)
-    return names[type];
+      "LcOaSchemaPropertyAttribute",
+      "LcOglJsonProteinAsset",
+      "LcOglCacheDeviceGeomData",
+      "LcOglCacheVertexData",
+      "LcSvfTriStripSetWithTopology",
+};
+} // namespace
+std::span<const std::string_view> metadata_registry(MetadataRegistry profile) noexcept {
+  auto names = std::span(registry_names);
+  switch (profile) {
+  case MetadataRegistry::freedom_2013:
+    return names.first<184>();
+  case MetadataRegistry::exporter_2017:
+    return names.first<188>();
+  case MetadataRegistry::manage_2026:
+  case MetadataRegistry::freedom_2027:
+    return names;
+  }
+  return {};
+}
+Id metadata_type_id(std::string_view name, MetadataRegistry profile) noexcept {
+  const auto names = metadata_registry(profile);
+  const auto it = std::find(names.begin(), names.end(), name);
+  return it == names.end() ? none : static_cast<Id>(it - names.begin());
+}
+std::string_view metadata_type_name(uint32_t type,
+                                    uint32_t container_version) noexcept {
+  // The file version alone does not identify the producing runtime.
+  // Limit the common mapping to the prefix shared by all four registries.
+  if (container_version == 0 || container_version == 103 ||
+      container_version == 431 || container_version == 448) {
+    if (type < 184)
+      return registry_names[type];
+    // JsonProteinAsset is directly identified by the post-442 reader.
+    if (container_version == 448 && type == 185)
+      return registry_names[type];
+  }
   return {};
 }
 

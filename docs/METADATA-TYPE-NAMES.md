@@ -1,15 +1,25 @@
 # Metadata Type Names
 
-`metadata_type_name(type, container_version)` returns a registered class name
-or an empty view when that version and index have not been verified.
+`metadata_type_name(type, container_version)` returns the shared names at
+indices 0–183 when the version is omitted or is 103, 431 or 448. Version
+448 also identifies 185 as `LcOglJsonProteinAsset`. Unverified combinations
+return an empty view. A file version alone cannot identify the runtime
+that registered a class.
 
-- Container version 103 exposes indices 0–183.
-- Versions 431 and 448 expose indices 0–44.
-- Omitting the version exposes only indices 0–44, which are stable across the
-  verified generations.
+Use `metadata_registry(profile)` for the complete fixed table of a specific
+reader. Every row below applies through the profile's last index.
 
-A registered class name identifies the record class; it does not mean the
-reader decodes every field in that class.
+| `MetadataRegistry` | First index | Last index |
+| --- | ---: | ---: |
+| `freedom_2013` | 0 | 183 |
+| `exporter_2017` | 0 | 187 |
+| `manage_2026` | 0 | 188 |
+| `freedom_2027` | 0 | 188 |
+
+`metadata_type_id(name, profile)` returns the first exact match or `nwd::none`.
+Keep the original numeric ID when reading a file. `LcPlTransform` occurs at
+109 and 147, and `LcPlPathFigure` occurs at 127 and 173. Dynamic registrations
+depend on runtime state. Class names alone do not establish payload support.
 
 | Type | Registered class name |
 | ---: | --- |
@@ -197,3 +207,8 @@ reader decodes every field in that class.
 | 181 | `LcOglExternalGeometry` |
 | 182 | `LcOglProteinAsset` |
 | 183 | `LcOglProteinAssetSchema` |
+| 184 | `LcOaSchemaPropertyAttribute` |
+| 185 | `LcOglJsonProteinAsset` |
+| 186 | `LcOglCacheDeviceGeomData` |
+| 187 | `LcOglCacheVertexData` |
+| 188 | `LcSvfTriStripSetWithTopology` |

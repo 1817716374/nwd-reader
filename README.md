@@ -285,7 +285,7 @@ cmake --build build-examples --config Release --parallel
 | `load_project()` | 加载文件及其引用，返回项目节点、共享源和纹理 |
 | `Project.sources` / `Project.nodes` | 共享源文件与独立引用出现构成的文件树 |
 | `Model` / `ModelIndex` | 模型几何、实例、属性、结构路径及查询索引 |
-| `metadata_type_name(type, version)` | 查询已验证的元数据类名；版本 103 返回 184 项注册表，版本 431/448 和省略版本时只返回跨代际确认的前 45 项；[类名表](docs/METADATA-TYPE-NAMES.md) |
+| `metadata_type_name(type, version)` | 查询 184 个跨版本共用的类名。按读取器查询完整固定表见[类名表](docs/METADATA-TYPE-NAMES.md) |
 | `metadata_distant_light_fields(object)` | 以命名字段读取 12 项定向光数据：环境色、漫反射色、高光色和方向向量 |
 | `metadata_publish_fields(object, version)` | 读取容器版本 103 的 type 92 发布属性：8 个字符串 ID、原始日期值、flags 和已确认的策略位；[字段说明](docs/METADATA-PUBLISH-ATTRIBUTE.md) |
 | `Object::properties` (types 84/86) | 有序属性名和值；旧流版本的扩展字符串也会保留；[布局说明](docs/METADATA-PROPERTY-ATTRIBUTES.md) |
@@ -445,6 +445,36 @@ Before file version 34, property, hyperlink and texture space overrides each hav
 NWF 工程开启 `ProjectOptions::reader.products` 后，按 `Project::product_bindings` 中的 `owner`、`block` 和 `record` 查来源。属性覆盖的类型是 `ProductBindingKind::property_override`。使用已解析的 `node` 和 `path` 区分重复引用。诊断私有编号时用 `nwf_path_table(project, owner, NwfPathDomain::product, block)`。
 
 For NWF, set `options.reader.products = true` on your `ProjectOptions`. Locate the source via `owner`, `block` and `record` in `Project::product_bindings`. For `ProductBindingKind::property_override`, use the resolved `node` and `path` to distinguish repeated references. With path diagnostics enabled, query private IDs via `nwf_path_table(project, owner, NwfPathDomain::product, block)`.
+
+**按路径查询覆盖 / Looking up overrides**
+
+启用 `products` 后，可对场景或工程建立一次 `PathDictionaryIndex`，供多次查询复用。场景传模型编号，工程传模型出现节点的编号。工程查询省略 `owner` 时读取模型自身的覆盖，指定 `owner` 时仅查询该 NWF 层。保留源对象，查询期间不要修改它。
+
+Enable `products` and build one `PathDictionaryIndex` per scene or project. Use a model ID for a scene or a model occurrence ID for a project. Omitting `owner` selects the embedded scene. Supplying it selects that NWF layer. Keep the source alive and unchanged.
+
+```cpp
+nwd::PathDictionaryIndex index(project);
+using Kind = nwd::ProductBindingKind;
+auto hit = index.find(Kind::property_override, node, path, owner);
+if (hit.status == nwd::DictionaryStatus::found) {
+    for (const auto& category : hit.properties->categories) {
+        for (const auto& property : category.properties) {
+            if (property.name == nwd::none) continue;
+            const auto& name = hit.objects->objects.at(property.name);
+            auto display = nwd::resolve_string(*hit.objects, name.strings.at(0));
+            // Read property.value using the same block graph.
+        }
+    }
+}
+```
+
+属性和超链接默认匹配具体路径，纹理空间默认匹配共享节点。第五个参数可显式选择路径范围（`false`）或节点范围（`true`）。同一字典中，后写的同键记录替换先前记录，`replaced` 给出替换次数，空列表也有效。不同块命中同一键时返回 `ambiguous`。未加载或解析不完整时返回 `incomplete`。调用方应单独处理这些状态，避免将其当作 `missing`。查询 NWF 根时使用 `find(kind, owner, nwd::none, owner)`。
+
+Properties and hyperlinks use exact paths by default. Texture spaces use shared nodes. The optional fifth argument selects path (`false`) or node (`true`) scope explicitly. Within a dictionary the last occurrence wins, including an empty list. `replaced` counts earlier occurrences. Conflicting blocks return `ambiguous`. Missing product data or incomplete associations return `incomplete`. Handle both separately from `missing`. Query an NWF root with `find(kind, owner, nwd::none, owner)`.
+
+超链接的 `label` 是显示名，`url` 是目标地址。只有覆盖查询返回 `missing` 时，才应考虑用 `url_attribute(model, path)` 取得节点直接附带的首个网址属性。把该引用指向的对象传给 `metadata_hyperlinks()`，在同一对象图中解析字符串编号。没有保存类别对象时，`default_category(graph)` 按地址是否为空返回标签或超链接的内部类别名。位置是借用原对象存储的 XYZ 三元组序列。
+
+`Hyperlink::label` is the display name and `url` is the destination. Only fall back to the first directly attached `url_attribute(model, path)` when the override status is `missing`. Pass the referenced object to `metadata_hyperlinks()` and resolve string IDs in its graph. With no explicit category, `default_category(graph)` returns the internal tag or hyperlink category according to the URL. Position triples borrow storage from the attribute.
 
 **NWF 路径匹配诊断 / NWF path diagnostics**
 

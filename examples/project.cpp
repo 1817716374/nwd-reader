@@ -30,6 +30,20 @@ static int run(const std::filesystem::path &file) {
     options.appearance_recovery = nwd::NwfAppearanceRecovery::inspect;
     options.index_nwf_paths = true;
     auto project = nwd::load_project(file, options);
+    const nwd::PathDictionaryIndex dictionaries(project);
+    for (const auto &binding : project.product_bindings) {
+      if (binding.kind != nwd::ProductBindingKind::property_override ||
+          binding.node_scope ||
+          binding.status != nwd::ProductBindingStatus::resolved)
+        continue;
+      const auto hit = dictionaries.find(binding.kind, binding.node,
+                                         binding.path, binding.owner);
+      if (hit.status == nwd::DictionaryStatus::found &&
+          hit.block == binding.block && hit.record == binding.record)
+        std::cout << "Property override on occurrence " << binding.node
+                  << ", categories " << hit.properties->categories.size()
+                  << ", replaced records " << hit.replaced << '\n';
+    }
     for (const auto &table : project.nwf_path_tables) {
       size_t missing = 0, reordered = 0, different = 0;
       const auto &node = project.nodes.at(table.owner);

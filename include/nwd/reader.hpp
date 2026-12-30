@@ -91,13 +91,14 @@ struct Object {
   std::vector<Shader> shaders;
   std::vector<uint8_t> bytes;
 };
-// Static registered names for metadata object types whose class identity has
-// been verified against native registration tables. Container version 103
-// selects the complete 0..183 Freedom 2013 registry. Without a version,
-// names confirmed at matching indices in the Freedom 2013 and Manage
-// 2017/2026 tables are returned (0..44). Versions 431 and 448 expose only
-// that same verified range. An empty view means the name is unverified for
-// that version; it does not imply that the payload is unsupported or absent.
+// These are registration slots. Two names occur at multiple indices.
+// An empty view means this entry is outside the verified range.
+enum class MetadataRegistry { freedom_2013, exporter_2017, manage_2026, freedom_2027 };
+std::span<const std::string_view> metadata_registry(MetadataRegistry) noexcept;
+// First exact match, as in the fixed portion of RegisterPersistentClass.
+// Unknown/dynamic classes return none.
+Id metadata_type_id(std::string_view name, MetadataRegistry) noexcept;
+// The version-independent range is the shared prefix (0..183).
 std::string_view metadata_type_name(uint32_t type,
                                     uint32_t container_version = 0) noexcept;
 // Native v103 LcOaExPublishAttribute fields. String members are IDs into the
@@ -3548,7 +3549,7 @@ struct TextureSpace {
 // The selector IDs in the value records always keep their wire namespace.
 struct PathDictionaryEntry {
   bool node_scope = false;
-  Id record = none; // index into paths/nodes, or the unified texture records
+  Id record = none; // index into paths/nodes or the unified records
   Id terminator = none; // signed negative end marker for a node list
 };
 struct LegacyPathDictionary {
@@ -3798,7 +3799,21 @@ struct Hyperlink {
   std::string url, label;
   Id category = none; // HyperlinkOverrides.objects, type 52
   std::vector<std::array<double, 3>> positions;
+  bool url_is_null = false, label_is_null = false;
+  // Applied only in the absence of a saved category object.
+  std::string_view default_category() const noexcept;
 };
+// Borrowed metadata view. Strings and category use the attribute graph.
+// Positions are packed XYZ triples. Missing strings retain the none ID.
+struct MetadataHyperlink {
+  Id label = none, url = none;
+  Reference category;
+  std::span<const double> positions;
+  std::string_view default_category(const ObjectGraph &) const;
+};
+std::vector<MetadataHyperlink> metadata_hyperlinks(const Object &);
+// First direct URL attribute in saved order. Does not apply overrides.
+std::optional<Reference> url_attribute(const Model &, Id path);
 struct HyperlinkOverride {
   uint32_t path_link = none;
   std::vector<Hyperlink> links;
@@ -3820,6 +3835,13 @@ struct HyperlinkOverrides {
 struct PropertyOverrideCategory {
   std::string name; // user-visible category name
   std::vector<Property> properties; // names and values use the block graph
+  bool name_is_null = false;
+  static constexpr std::string_view internal_name = "LcOaPropOverrideCat";
+  static constexpr bool recognizes(std::string_view id) noexcept {
+    return id == internal_name || id == "LcOaPropOverrideCategory";
+  }
+  static constexpr std::string_view internal_property_name =
+      "LcOaPropOverrideProp";
 };
 struct PropertyOverride {
   bool node_scope = false;
@@ -4761,6 +4783,38 @@ struct Project {
   std::vector<NwfAppearanceCandidate> appearance_candidates;
   std::vector<NwfPathTable> nwf_path_tables; // global maps, sorted by owner
   std::vector<NwfPathTable> nwf_local_path_tables; // owner, domain, record
+};
+// One dictionary lookup in one source layer. A hit with an empty list
+// explicitly clears that value. Different blocks are never merged by name.
+enum class DictionaryStatus { missing, found, ambiguous, incomplete };
+struct DictionaryMatch {
+  DictionaryStatus status = DictionaryStatus::missing;
+  Id block = none, record = none;
+  Id replaced = 0; // earlier entries for this key within the same block
+  const PropertyOverride *properties = nullptr;
+  const std::vector<Hyperlink> *links = nullptr;
+  const TextureSpace *texture = nullptr;
+  const ObjectGraph *objects = nullptr; // property names or link categories
+};
+// Keep the scene/project alive and unchanged. The index stores references,
+// not copies of payloads. Queries on a completed index may run concurrently.
+class PathDictionaryIndex {
+  struct Impl;
+  std::shared_ptr<const Impl> impl_;
+
+public:
+  explicit PathDictionaryIndex(const Scene &, uint64_t max_entries = 20000000);
+  explicit PathDictionaryIndex(const Project &, uint64_t max_entries = 20000000);
+  PathDictionaryIndex(Scene &&, uint64_t = 20000000) = delete;
+  PathDictionaryIndex(Project &&, uint64_t = 20000000) = delete;
+  // Scene: target is a model ID. Project: target is a model occurrence.
+  // owner == none selects the embedded scene. Otherwise query just that
+  // NWF occurrence. Pass target == owner and path == none for its root.
+  // Native keys are paths for properties/links, nodes for texture spaces.
+  // Explicit scope also exposes the other dictionary for inspection.
+  DictionaryMatch find(ProductBindingKind kind, Id target, Id path,
+                       Id owner = none, std::optional<bool> node_scope = {}) const;
+  size_t size() const noexcept; // unique keys, without expanding instances
 };
 const NwfPathTable *nwf_path_table(const Project &, Id owner);
 const NwfPathTable *nwf_path_table(const Project &, Id owner, NwfPathDomain,
