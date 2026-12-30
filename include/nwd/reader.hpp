@@ -3275,13 +3275,16 @@ struct SavedSelection {
   // model only after its explicit partition associations are verified.
   std::vector<uint32_t> path_links;
   std::vector<std::pair<std::string, std::string>> item_paths;
-  uint32_t item_path_mode = 0;
+  uint32_t item_path_mode = 0; // kind 2: raw zone containment flag
   std::vector<SearchCondition> conditions;
   std::string locator; // original find-selection expression
   uint32_t search_mode = 0;
   bool prune_below_match = false;
   std::string source;
   int64_t timestamp = 0;
+  // Kind 2 only. Parallel to item_paths, element then path. An empty
+  // vector on caller-constructed selections means all strings are present.
+  std::vector<std::array<bool, 2>> item_path_nulls;
 };
 enum class AnimationObjectKind : uint32_t {
   show_viewpoint = 150,
@@ -3666,6 +3669,32 @@ struct AnimationGroupFlags {
   bool active = false, looped = false, ping_pong = false;
   uint32_t other_bits = 0;
 };
+struct ZoneCuboid {
+  // Native affine: three basis vectors followed by the origin.
+  std::array<double, 12> affine{};
+  std::array<double, 3> color{}, minimum{}, maximum{};
+  double transparency = 0, line_width = 0;
+  std::optional<uint32_t> flags; // since wire 444
+  bool hidden() const noexcept { return (flags.value_or(0) & 1) != 0; }
+  bool highlighted() const noexcept { return (flags.value_or(0) & 2) != 0; }
+  uint32_t other_flags() const noexcept { return flags.value_or(0) & ~3u; }
+  // Bit 0/1/2 selects the maximum X/Y/Z. Applies this affine only.
+  // Returns nullopt for reversed bounds or nonfinite inputs/results.
+  std::optional<std::array<std::array<double, 3>, 8>> corners() const noexcept;
+};
+struct SavedZone {
+  uint32_t shape = 0; // 0 no geometry, 1 cuboid
+  std::optional<ZoneCuboid> cuboid;
+  std::optional<uint32_t> apply_status; // since wire 444
+  std::optional<uint32_t> zone_type;    // since wire 448
+  std::string custom_type_name;
+  bool custom_type_name_is_null = false;
+  uint32_t effective_apply_status() const noexcept {
+    return apply_status.value_or(2);
+  }
+  uint32_t effective_zone_type() const noexcept { return zone_type.value_or(1); }
+  bool is_custom_type() const noexcept { return effective_zone_type() == 6; }
+};
 struct SavedItem {
   // Saved item80: SavedItems.objects, type182 before wire443, type185 from443.
   Id material_asset = none;
@@ -3699,6 +3728,7 @@ struct SavedItem {
   uint32_t redline_count = 0, element_record_count = 0;
   std::vector<Id> element_records; // SavedItems.objects, type 89
   std::vector<Redline> redlines;
+  std::shared_ptr<const SavedZone> zone; // saved item type 86
   // Saved viewpoint animations and the current view animation use type 1.
   std::optional<ViewAnimationSettings> view_animation() const noexcept {
     if (type != 1)
@@ -3922,6 +3952,23 @@ public:
       std::string_view path,
       SavedItemPathSemantics = SavedItemPathSemantics::require_context) const;
 };
+struct ZoneSelectionResult {
+  // Legacy validity checks only the containment flag and path fields.
+  // A valid specification may still have missing or ambiguous targets.
+  bool valid_spec = false;
+  std::optional<bool> contained_only; // 1 true, 2 false, otherwise unknown
+  struct Slot {
+    bool valid_path = false;
+    SavedItemPathResult target;
+  };
+  std::vector<Slot> slots; // source order, including duplicates and nulls
+};
+// Returns nullopt for other selection kinds. Resolves each valid path for
+// diagnostics even when the entire specification fails legacy validation.
+// Check the target SavedItem::zone before accessing its shape.
+std::optional<ZoneSelectionResult>
+resolve_zone_selection(const SavedItemPathIndex &, std::string_view owner_chunk,
+                       const SavedSelection &, uint64_t max_paths = 20000000);
 struct TimeLinerGui {
   std::optional<int32_t> module_version;
   std::vector<std::pair<std::string, int32_t>> columns;

@@ -154,8 +154,12 @@ void implicit_selection(Cursor &r, SavedSelection &v, ObjectReader &objects,
     v.search_mode = r.u32();
     v.prune_below_match = boolean(r);
   } else if (v.kind == 2) {
-    for (auto n = count(r, options.max_objects); n; --n)
-      v.item_paths.push_back(string_pair(r));
+    for (auto n = count(r, options.max_objects); n; --n) {
+      auto &nulls = v.item_path_nulls.emplace_back();
+      auto &path = v.item_paths.emplace_back();
+      path.first = r.string(&nulls[0]);
+      path.second = r.string(&nulls[1]);
+    }
     v.item_path_mode = r.u32();
   } else
     throw Unsupported("saved selection kind " + std::to_string(v.kind));
@@ -735,6 +739,34 @@ void legacy_clash_items(Cursor &r, SavedItems &out, Id parent, uint32_t n,
     out.items[id].end_offset = r.pos;
   }
 }
+void read_zone(Cursor &r, SavedItem &item, uint32_t version) {
+  auto zone = std::make_shared<SavedZone>();
+  zone->shape = r.u32();
+  item.zone = zone;
+  if (zone->shape == 1) {
+    auto &box = zone->cuboid.emplace();
+    auto doubles = [&](auto &values) {
+      for (auto &v : values)
+        v = r.read<double>();
+    };
+    doubles(box.affine);
+    doubles(box.color);
+    box.transparency = r.read<double>();
+    box.line_width = r.read<double>();
+    if (version >= 444)
+      box.flags = r.u32();
+    doubles(box.minimum);
+    doubles(box.maximum);
+  } else if (zone->shape != 0) {
+    throw Unsupported("zone shape " + std::to_string(zone->shape));
+  }
+  if (version >= 444)
+    zone->apply_status = r.u32();
+  if (version >= 448) {
+    zone->zone_type = r.u32();
+    zone->custom_type_name = r.string(&zone->custom_type_name_is_null);
+  }
+}
 void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
            std::span<const SchemaDefinition> schemas, const Options &options,
            ObjectReader &objects, unsigned depth, uint32_t child_list = 0,
@@ -918,6 +950,10 @@ void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
       selection.timestamp = r.read<int64_t>();
       break;
     }
+    case 86:
+      if (version >= 448)
+        children = count(r, options.max_objects);
+      break;
     default:
       throw Unsupported("saved item type " + std::to_string(s.type));
     }
@@ -926,6 +962,8 @@ void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
             depth + 1);
     // Recursing can reallocate out.items. Reacquire the parent by index.
     auto type = out.items[id].type;
+    if (type == 86)
+      read_zone(r, out.items[id], version);
     if (type == 70) {
       auto &v = *out.items[id].file_info;
       v.default_sheet_id = r.string();

@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include <cmath>
 #include <map>
 namespace nwd {
 namespace {
@@ -271,6 +272,56 @@ SavedItemPathResult SavedItemPathIndex::resolve(
   }
   out.status = SavedItemPathStatus::resolved;
   out.item = parent;
+  return out;
+}
+std::optional<std::array<std::array<double, 3>, 8>>
+ZoneCuboid::corners() const noexcept {
+  for (size_t i = 0; i < 3; ++i)
+    if (!(minimum[i] <= maximum[i]) || !std::isfinite(minimum[i]) ||
+        !std::isfinite(maximum[i]))
+      return std::nullopt;
+  std::array<std::array<double, 3>, 8> out{};
+  for (size_t k = 0; k < out.size(); ++k) {
+    for (size_t row = 0; row < 3; ++row) {
+      double v = affine[9 + row];
+      for (size_t axis = 0; axis < 3; ++axis)
+        v += affine[axis * 3 + row] *
+             ((k & (1u << axis)) ? maximum[axis] : minimum[axis]);
+      if (!std::isfinite(v))
+        return std::nullopt;
+      out[k][row] = v;
+    }
+  }
+  return out;
+}
+std::optional<ZoneSelectionResult>
+resolve_zone_selection(const SavedItemPathIndex &index,
+                       std::string_view owner_chunk, const SavedSelection &v,
+                       uint64_t max_paths) {
+  if (v.kind != 2)
+    return std::nullopt;
+  detail::require(v.item_paths.size() <= max_paths, "zone path limit");
+  detail::require(v.item_path_nulls.empty() ||
+                      v.item_path_nulls.size() == v.item_paths.size(),
+                  "zone path null table mismatch");
+  ZoneSelectionResult out;
+  out.valid_spec = v.item_path_mode != 0;
+  if (v.item_path_mode == 1 || v.item_path_mode == 2)
+    out.contained_only = v.item_path_mode == 1;
+  out.slots.reserve(v.item_paths.size());
+  for (size_t i = 0; i < v.item_paths.size(); ++i) {
+    const auto &[element, path] = v.item_paths[i];
+    auto &slot = out.slots.emplace_back();
+    slot.valid_path = element == "LcOpZoneElement" &&
+                      path.find('\0') == path.npos &&
+                      (v.item_path_nulls.empty() ||
+                       (!v.item_path_nulls[i][0] && !v.item_path_nulls[i][1]));
+    if (slot.valid_path)
+      slot.target = index.resolve(owner_chunk, element, path,
+                                 SavedItemPathSemantics::legacy_stop_at_empty);
+    else
+      out.valid_spec = false;
+  }
   return out;
 }
 } // namespace nwd

@@ -1784,6 +1784,42 @@ void redline_points(const nwd::SavedItem& item, nwd::RedlineSpace space,
 
 `first_redline_tag(item.redlines, comment_id)` returns the first tag index in this list or `nwd::none`. It accepts zero for local comparisons. Use `SavedAnnotationIndex` for all nonzero candidates across blocks. `SavedComment::author_is_null`, `SavedComment::text_is_null` and `Redline::text_is_null` indicate explicit null string markers.
 
+### 保存的区域与旧版选择 / Saved zones and legacy selections
+
+从同一份 `ProductData` 构建一次 `nwd::SavedItemPathIndex index(data)`，把选择记录所在块的完整名称 `data.chunks[block].name` 传给 `owner`。以下示例按原顺序取出每条路径对应的长方体。若路径经过重名节点，`ref.duplicate_names` 为真，结果指向同级首项。
+
+Build `nwd::SavedItemPathIndex index(data)` once per `ProductData`. Pass the full chunk name of the selection as `owner` using `data.chunks[block].name`. This example visits cuboids in path order. If a component has duplicate sibling names, `ref.duplicate_names` is true and lookup uses the first match.
+
+```cpp
+#include <nwd/zone.hpp>
+
+template<class Emit>
+void zone_boxes(const nwd::ProductData& data,
+                const nwd::SavedItemPathIndex& index,
+                std::string_view owner, const nwd::SavedSelection& selection,
+                Emit emit) {
+    auto result = nwd::resolve_zone_selection(index, owner, selection);
+    if (!result || !result->valid_spec) return;
+    for (const auto& slot : result->slots) {
+        const auto& ref = slot.target;
+        if (ref.status != nwd::SavedItemPathStatus::resolved) continue;
+        const auto& items = std::get<nwd::SavedItems>(data.blocks.at(ref.block).value);
+        const auto& zone = items.items.at(ref.item).zone;
+        if (!zone || !zone->cuboid) continue;
+        if (auto points = zone->cuboid->corners())
+            emit(ref, nwd::zone_type(*zone), nwd::zone_applied(*zone), *points);
+    }
+}
+```
+
+区域节点为 `SavedItem::type == 86`。无形状的节点也可能有子项。长方体保留局部上下界、仿射变换、颜色、透明度、线宽及显示标志。`corners()` 只应用区域自身的变换，遇到反向边界或非有限坐标返回空值。应用状态与隐藏、高亮标志独立。可用 `SavedZone` 中的原始可选字段区分缺省值和显式值。
+
+Zone items have `SavedItem::type == 86`. An item without a shape can still have children. Cuboids retain local bounds, affine placement, color, transparency, line width and display flags. `corners()` applies only the zone's own transform and returns no value for reversed bounds or nonfinite coordinates. The applied state is independent of visibility and highlighting. Raw optional fields on `SavedZone` distinguish omitted values from explicit ones.
+
+`SavedSelection::kind == 2` 表示旧版区域选择。模式 1 要求完全包含，2 表示相交，其他值保留原编号。`valid_spec` 只检查模式非零、区域类名和路径非空值标记，目标是否存在须逐项查看。路径遇空分量即停止。接口返回区域引用，不执行模型相交测试。
+
+`SavedSelection::kind == 2` represents a legacy zone selection. Mode 1 requires full containment and 2 selects intersections. Other codes remain available as raw values. `valid_spec` checks for a nonzero mode, the zone class and non-null paths. Inspect each slot for actual target availability. An empty path component ends lookup. The API resolves references without running a model intersection test.
+
 ## 支持范围与错误处理
 
 产品数据通过 `Document::read_products()` 单独读取，也可设置 `Options.products = true`，从 `Scene.products` 或 `ProjectSource.products` 获取。它默认关闭，便于只读取模型数据的调用方控制耗时与内存。
