@@ -361,6 +361,58 @@ ProteinUriReadResolution ExternalReferenceIndex::resolve_protein_uri(
   const auto type = out.classification->type;
   return query_protein(std::move(out), type);
 }
+namespace {
+template <typename T>
+const T *geometry_payload(const std::vector<T> &table, Id id) {
+  const auto it = std::lower_bound(
+      table.begin(), table.end(), id,
+      [](const auto &v, Id key) { return v.owner < key; });
+  detail::require(it != table.end() && it->owner == id,
+                  "missing geometry payload");
+  return &*it;
+}
+} // namespace
+GeometryResultView resolve_geometry_result(const Model &model,
+                                           Reference attribute) {
+  using detail::require;
+  require(attribute.graph == none || attribute.graph < model.graphs.size(),
+          "geometry attribute graph outside model");
+  const auto &graph = attribute.graph == none ? model.shared_nodes
+                                              : model.graphs[attribute.graph];
+  require(attribute.object < graph.objects.size(),
+          "geometry attribute outside graph");
+  const auto fields = metadata_geometry_result(graph.objects[attribute.object]);
+  require(fields.has_value(), "expected a geometry result attribute");
+  GeometryResultView out;
+  out.result = *fields;
+  const auto target = fields->geometry_reference;
+  if (target.object == none)
+    return out;
+  require(target.graph == attribute.graph && graph.geometry_arena &&
+              target.object < graph.objects.size(),
+          "geometry result target outside graph");
+  out.reference =
+      geometry_payload(graph.geometry_arena->references, target.object);
+  const auto &ref = *out.reference;
+  if (ref.uses_store) {
+    require(ref.data_id && ref.data_id <= model.geometries.size(),
+            "geometry result outside page table");
+    out.geometry = ref.data_id - 1;
+  } else {
+    const auto owner = graph.objects[target.object].type == 93
+                           ? ref.inline_geometry
+                           : target.object;
+    require(owner != none, "missing geometry result target");
+    out.local = geometry_object_view(graph, owner);
+    if (attribute.graph == 0 && model.inline_projection) {
+      out.geometry =
+          geometry_payload(model.inline_projection->geometries, owner)->value;
+      require(out.geometry < model.geometries.size(),
+              "geometry result outside inline projection");
+    }
+  }
+  return out;
+}
 GeometryObjectView geometry_object_view(const ObjectGraph &graph, Id owner) {
   using detail::require;
   if (owner == none)
@@ -368,32 +420,26 @@ GeometryObjectView geometry_object_view(const ObjectGraph &graph, Id owner) {
   require(graph.geometry_arena && owner < graph.objects.size(),
           "geometry object outside graph");
   const auto &arena = *graph.geometry_arena;
-  auto find = [](const auto &table, Id id) {
-    const auto it = std::lower_bound(
-        table.begin(), table.end(), id,
-        [](const auto &v, Id key) { return v.owner < key; });
-    require(it != table.end() && it->owner == id, "missing geometry payload");
-    return &*it;
-  };
   GeometryObjectView out;
   out.graph = &graph;
   out.owner = owner;
   const auto type = graph.objects[owner].type;
   if (type == 12)
-    out.primitive = &find(arena.legacy_geometries, owner)->primitive;
+    out.primitive = &geometry_payload(arena.legacy_geometries, owner)->primitive;
   else if ((type >= 94 && type <= 96) || type == 62 || type == 80 || type == 81)
-    out.primitive = find(arena.primitives, owner);
+    out.primitive = geometry_payload(arena.primitives, owner);
   else {
-    out.special = &find(arena.special, owner)->data;
+    out.special = &geometry_payload(arena.special, owner)->data;
     require(out.special->type == type, "geometry class mismatch");
     return out;
   }
   if (out.primitive->coordinates != none)
-    out.coordinates = find(arena.coordinates, out.primitive->coordinates);
+    out.coordinates =
+        geometry_payload(arena.coordinates, out.primitive->coordinates);
   for (size_t i = 0; i < out.attributes.size(); ++i) {
     const Id id = out.primitive->attributes[i];
     if (id != none)
-      out.attributes[i] = &find(arena.attributes, id)->data;
+      out.attributes[i] = &geometry_payload(arena.attributes, id)->data;
   }
   return out;
 }

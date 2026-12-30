@@ -78,6 +78,13 @@ struct ProteinProperty {
 };
 // Immutable arenas: object IDs are local to each graph, never guessed across
 // pages.
+// Geometry leaves share the node layout, but their wire classes are distinct.
+constexpr bool geometry_node_type(uint32_t type) noexcept {
+  return type == 22 || type == 99;
+}
+constexpr bool logical_node_type(uint32_t type) noexcept {
+  return geometry_node_type(type) || type == 25 || type == 32 || type == 53;
+}
 struct Object {
   uint32_t type = 0, flags = 0;
   Id name = none, class_name = none;
@@ -2430,6 +2437,26 @@ constexpr PrimitiveTypes primitive_types(uint32_t bits, uint32_t version) {
   const auto text = version >= 96 ? ((bits >> 3) & 16u) : 0u;
   return {static_cast<uint8_t>(((bits >> 2) & 15u) | text)};
 }
+struct LegacyGeometryNodeFields {
+  std::array<double, 6> bounds{};
+  uint32_t primitive_count = 0;
+};
+// Saved previous box and count on type 22/99 nodes before version 31.
+std::optional<LegacyGeometryNodeFields>
+legacy_geometry_node_fields(const Object &) noexcept;
+struct MetadataGeometryResult {
+  Reference geometry_reference; // nullable, local to the containing graph
+  std::array<double, 6> bounds{};
+  uint32_t primitive_count = 0, flags = 0;
+  std::optional<uint32_t> checksum_present_word; // before version 79
+  uint32_t primitive_types_word = 0;
+  constexpr PrimitiveTypes types() const {
+    return {static_cast<uint8_t>(primitive_types_word)};
+  }
+};
+// Type 71 (ExGeometryAttribute). Never rewrites the referenced checksum.
+std::optional<MetadataGeometryResult>
+metadata_geometry_result(const Object &) noexcept;
 struct AuxiliaryTransform {
   uint32_t type =
       0; // 0 affine + orientation, 1 translation, 2 translation + XYZW
@@ -5047,6 +5074,15 @@ struct GeometryObjectView {
   std::array<const AttributeArray *, 3> attributes{}; // UV, normal, color
 };
 GeometryObjectView geometry_object_view(const ObjectGraph &, Id owner);
+struct GeometryResultView {
+  MetadataGeometryResult result;
+  const GeometryReferenceObject *reference = nullptr; // null result target
+  Id geometry = none; // Model::geometries index when projected or paged
+  GeometryObjectView local; // inline or anonymous primitive, if present
+};
+// Borrowed view of a type 71 attribute. Use graph=none for shared nodes.
+// Does not infer an instance or overwrite any saved GeomRef fields.
+GeometryResultView resolve_geometry_result(const Model &, Reference attribute);
 // Null children return an empty view. For nested billboards pass the previous
 // view so that graph-local IDs stay in the same namespace.
 GeometryObjectView billboard_child(const Model &, const Geometry &);

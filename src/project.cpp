@@ -443,7 +443,7 @@ std::vector<LogicalPathBounds> build_logical_bounds(
       f.valid = stack.empty() || stack.back().valid;
       f.full = stack.empty() ? f.own : multiply(stack.back().full, f.own);
       auto &box = result[path].node;
-      if (o.type == 22) {
+      if (geometry_node_type(o.type)) {
         // A modified provider can supply a different live geometry.
         if ((o.flags & 64) || !index.children(path).empty() || !f.valid)
           box = unavailable_box();
@@ -2394,7 +2394,7 @@ class Loader {
               } else {
                 mask &= ~512u;
                 const auto &obj = path_object(m, k);
-                if (obj.type != 22)
+                if (!geometry_node_type(obj.type))
                   mask &= ~256u;
                 if (obj.name == none)
                   mask &= ~4u;
@@ -2414,7 +2414,7 @@ class Loader {
                   table.profile == PathLinkProfile::manage_2026;
               const uint32_t ignore = 256u | (partition && (p.flags & 1) ? 2u : 0u) |
                                       (compare_name ? 4u : 0u);
-              if (((p.flags & 256) && obj.type != 22) ||
+              if (((p.flags & 256) && !geometry_node_type(obj.type)) ||
                   !match_path_fields(p, m, k, index, false, ignore))
                 return;
               if (compare_name) {
@@ -3384,7 +3384,7 @@ class Loader {
         if (type == 25 || type == 32 || type == 53)
           continue;
         auto &node = out.nodes[leaf];
-        if (type != 22) {
+        if (!geometry_node_type(type)) {
           missing("unknown NWF transform target type");
           node.placement_supported = false;
           continue;

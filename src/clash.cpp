@@ -46,7 +46,7 @@ struct Hierarchy {
       }
       if (e.outer == none && classify(object.flags, version) == NodeKind::composite)
         e.outer = i;
-      if (object.type == 22)
+      if (geometry_node_type(object.type))
         e.first = i;
     }
     // Siblings were numbered in reverse before v37. Select a geometry

@@ -9,6 +9,7 @@ std::optional<uint32_t> node_guid_index(const Object &object) {
     slot = 1;
     break;
   case 22:
+  case 99:
   case 25:
   case 53:
     break;

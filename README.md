@@ -459,6 +459,32 @@ if (geometry.billboard) {
 
 Use `geometry_object_view(graph, owner)` for a shared object. For a standalone page record, call `decode_billboard_record(bytes, version, compression, shared_nodes, schemas)`. The Boolean selects shared text styles. For an external descriptor nested in a page, the project loader reports the enclosing billboard’s geometry ID.
 
+**几何节点与属性引用 / Geometry nodes and attribute references**
+
+用 `geometry_node_type(node.type)` 识别几何叶节点。类型 22 和 99 共用节点布局，`Object::type` 保留各自的编号。保存版本低于 31 时，`legacy_geometry_node_fields(node)` 返回文件记录的包围盒和图元计数。低于 22 时，节点尾部的名称和类名仍可通过 `name` 和 `class_name` 读取。
+
+Use `geometry_node_type(node.type)` for geometry leaves. Types 22 and 99 share a node layout and retain distinct IDs in `Object::type`. For wire versions below 31, `legacy_geometry_node_fields(node)` returns the saved box and primitive count. Before version 22 the names appear at the end of the record and are available through `name` and `class_name`.
+
+```cpp
+void inspect_geometry_attributes(const nwd::Model& model, nwd::Id path) {
+    for (auto attr : nwd::path_object(model, path).attributes) {
+        if (attr.object == nwd::none || nwd::resolve_object(model, attr).type != 71)
+            continue;
+        const auto view = nwd::resolve_geometry_result(model, attr);
+        if (!view.reference)
+            continue;
+        if (view.geometry != nwd::none) {
+            const auto& geometry = model.geometries.at(view.geometry);
+            std::cout << geometry.type << " " << view.result.primitive_count << '\n';
+        }
+    }
+}
+```
+
+类型 71（保存版本 23 起）的 `metadata_geometry_result(object)` 返回原始引用、包围盒、计数、标志和图元类型。`types()` 直接解读图元类型位。版本 79 前另有 `checksum_present_word`。`resolve_geometry_result` 借用模型中的数据，`local` 可访问内联或匿名图元，`geometry` 为模型几何索引或 `nwd::none`。共享表中的属性使用 `{nwd::none, owner}`。属性不会额外生成实例，也不会修改共享引用的校验和。旧布局和少见类型的真实文件覆盖仍有限。
+
+For type 71 (wire version 23 onwards), `metadata_geometry_result(object)` returns the saved reference, box, count, flags and primitive types. Use `types()` for the unshifted type mask. Versions below 79 also store `checksum_present_word`. The view returned by `resolve_geometry_result` borrows the model. Its `local` field exposes inline or anonymous geometry and `geometry` holds a model index or `nwd::none`. Pass `{nwd::none, owner}` for a shared attribute. The attribute creates no extra instance and leaves the referenced checksum intact. Real-file coverage of early layouts and uncommon types is limited.
+
 **旧版 NW3 几何引用 / Legacy NW3 geometry references**
 
 内联分区中的类型 62、80、81 分别将三角带、点集、折线与引用字段保存为一个对象。原始类型保留在 `Object::type`。`geometry_arena->references` 和 `geometry_arena->primitives` 使用同一 `owner`。内部图元没有单独的对象号，因此 `inline_geometry` 为 `nwd::none`。通过 `model.geometry_references[instance.geometry_reference].geometry` 取得复用的几何索引。类型 87 是空载荷的缓存节点，只保留对象身份。

@@ -958,7 +958,7 @@ public:
         const auto node = ref();
         require(node.object != none, "null temporary path node");
         const auto type = graph.objects[node.object].type;
-        bool valid = type == 22 || type == 25 || type == 32 || type == 53;
+        bool valid = logical_node_type(type);
         // A serialized path can refer back to the partition/node currently
         // being read. Its final Object has not yet been moved into the arena.
         for (auto p = active_node; !valid && p; p = p->previous)
@@ -1070,6 +1070,7 @@ public:
     case 53:
     case 25:
     case 22:
+    case 99:
     case 32: {
       ActiveNode current{index, active_node};
       active_node = &current;
@@ -1095,8 +1096,21 @@ public:
         require(modified == none || graph.objects[modified].type == 18,
                 "version0 node modified object type");
       }
-      if (o.type != 22 &&
-          !(root_partition && id == 100 && o.type == 32 && version >= 28)) {
+      if (geometry_node_type(o.type)) {
+        if (version < 31) {
+          doubles(o, 6);
+          o.integers.push_back(r.u32());
+        }
+        if (version < 22) {
+          o.name = str();
+          o.class_name = object();
+          require(o.class_name == none ||
+                      graph.objects[o.class_name].type == 82 ||
+                      graph.objects[o.class_name].type == 52,
+                  "old geometry class name type");
+        }
+      } else if (!(root_partition && id == 100 && o.type == 32 &&
+                   version >= 28)) {
         n = count();
         o.children.reserve(n);
         for (uint32_t j = 0; j < n; ++j)
@@ -1211,6 +1225,27 @@ public:
     case 38:
       common(o);
       break;
+    case 71: {
+      require(version >= 23, "geometry attribute before version 23");
+      common(o);
+      require(version < 41 || !(o.flags & 0x10000),
+              "invalid geometry attribute property-vector flag");
+      const auto target = ref();
+      if (target.object != none) {
+        const auto type = graph.objects[target.object].type;
+        require(type == 93 || type == 62 || type == 80 || type == 81,
+                "geometry attribute requires a GeomRef");
+        (void)geometry_owner(geometry_arena().references, target.object);
+      }
+      o.references.push_back(target);
+      doubles(o, 6);
+      o.integers.push_back(r.u32()); // primitive count
+      o.integers.push_back(r.u32()); // result flags
+      if (version < 79)
+        o.integers.push_back(r.u32()); // saved checksum presence
+      o.integers.push_back(r.u32()); // unshifted primitive types
+      break;
+    }
     case 68:
     case 70:
       common(o);
@@ -1499,7 +1534,7 @@ public:
           const auto node = object();
           require(node != none, "null fragment path node");
           const auto type = graph.objects[node].type;
-          require(type == 22 || type == 25 || type == 32 || type == 53,
+          require(logical_node_type(type),
                   "fragment path entry is not a logical node");
           legacy->nodes.push_back(node);
         }
@@ -1657,21 +1692,25 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
       require(shared_chunk == nullptr, "duplicate shared-nodes chunk");
       shared_chunk = &chunk;
     }
+  // Attribute GeomRefs use this model's page table. The graph IDs in
+  // partition, hierarchy and property pages remain independent.
+  auto local = context ? *context : GeometryStreamContext{};
+  local.version = version;
+  local.paged = true;
+  local.schemas = schemas;
+  local.geometry_record_count = static_cast<uint32_t>(model.geometries.size());
   if (shared_chunk) {
     parsed[static_cast<size_t>(shared_chunk - chunks.data())] = true;
-    auto shared_context = context ? *context : GeometryStreamContext{};
-    shared_context.paged = true; // modern model entry is anchored by Geometry
-    shared_context.schemas = schemas;
-    read_shared_nodes(model, raw_chunk(*shared_chunk), version, options,
-                      &shared_context);
+    read_shared_nodes(model, raw_chunk(*shared_chunk), version, options, &local);
+    local.use_shared_nodes = true;
   }
   model.graphs.resize(2);
   auto part = raw("LcOpNwdPartition");
-  read_partition(model, part, version, options, nullptr, schemas);
+  read_partition(model, part, version, options, &local, schemas);
   auto hierarchy = raw("LcOpNwdLogicalHierarchy");
   bool run_paths = false;
   auto counts = GraphReader(hierarchy, model.graphs[1], 1, version, options,
-                            false, nullptr, nullptr, schemas)
+                            false, &local, nullptr, schemas)
                     .hierarchy(legacy, run_paths);
   // GraphReader::hierarchy reserves slot zero for the partition wire ID.
   model.hierarchy_root_alias = 0;
@@ -1706,7 +1745,7 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
                                options.max_decoded_chunk);
       require(block.consumed == sizes[i], "property block compressed boundary");
       GraphReader(block.bytes, model.graphs[2 + i], static_cast<Id>(2 + i),
-                  version, options, false, nullptr, nullptr, schemas)
+                  version, options, false, &local, nullptr, schemas)
           .properties(counts[i]);
     });
   }
@@ -1770,7 +1809,7 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
             "expanded path count limit");
     if (legacy) {
       const auto type = graph.objects[id].type;
-      require(type == 22 || type == 25 || type == 32 || type == 53,
+      require(logical_node_type(type),
               "invalid legacy logical child type");
     }
     active[id] = true;
@@ -2109,6 +2148,31 @@ metadata_light_state_fields(const Object &object) noexcept {
   return result;
 }
 
+std::optional<LegacyGeometryNodeFields>
+legacy_geometry_node_fields(const Object &o) noexcept {
+  if (!geometry_node_type(o.type) || o.numbers.size() != 6 ||
+      o.integers.size() != 2)
+    return std::nullopt;
+  LegacyGeometryNodeFields result;
+  std::copy_n(o.numbers.begin(), 6, result.bounds.begin());
+  result.primitive_count = o.integers[1];
+  return result;
+}
+std::optional<MetadataGeometryResult>
+metadata_geometry_result(const Object &o) noexcept {
+  if (o.type != 71 || o.references.size() != 1 || o.numbers.size() != 6 ||
+      (o.integers.size() != 3 && o.integers.size() != 4))
+    return std::nullopt;
+  MetadataGeometryResult result;
+  result.geometry_reference = o.references.front();
+  std::copy_n(o.numbers.begin(), 6, result.bounds.begin());
+  result.primitive_count = o.integers[0];
+  result.flags = o.integers[1];
+  if (o.integers.size() == 4)
+    result.checksum_present_word = o.integers[2];
+  result.primitive_types_word = o.integers.back();
+  return result;
+}
 std::optional<MetadataMaterialFields>
 metadata_material_fields(const Object &object) noexcept {
   if (object.type != 31 || object.numbers.size() != 14)

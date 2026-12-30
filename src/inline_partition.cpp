@@ -134,14 +134,15 @@ void bind_fragment_ordinals(Model &model, LegacyFragmentTable &table,
           if (group == none)
             break;
         }
-        if (group != none && graph.objects[table.nodes[end - 1]].type == 22)
+        if (group != none &&
+            geometry_node_type(graph.objects[table.nodes[end - 1]].type))
           table.ordinals.push_back(sequences.groups[group]);
         else
           table.ordinals.emplace_back();
       }
     } else {
       for (size_t i = model.paths.size(); i-- > 1;)
-        if (graph.objects[model.paths[i].object].type == 22)
+        if (geometry_node_type(graph.objects[model.paths[i].object].type))
           table.ordinals.push_back(sequences.groups[sequences.canonical[i]]);
     }
   }
@@ -167,9 +168,6 @@ void bind_inline_partition(Model &model, const Options &options,
   const auto root = graph.roots[0];
   auto index = std::make_shared<InlinePartitionIndex>();
   std::vector<Path> paths;
-  auto logical = [](uint32_t type) {
-    return type == 22 || type == 25 || type == 32 || type == 53;
-  };
   struct Frame {
     Id object, occurrence;
     size_t child = 0;
@@ -181,7 +179,8 @@ void bind_inline_partition(Model &model, const Options &options,
             "invalid/cyclic inline hierarchy");
     require(stack.size() < 512, "inline hierarchy depth limit");
     const auto type = graph.objects[object].type;
-    require(spatial ? type == 1 || type == 2 || type == 13 : logical(type),
+    require(spatial ? type == 1 || type == 2 || type == 13
+                    : logical_node_type(type),
             "inline hierarchy child type");
     auto &out = spatial ? index->spatial_occurrences : paths;
     require(out.size() < options.max_objects && out.size() < none,
@@ -209,7 +208,7 @@ void bind_inline_partition(Model &model, const Options &options,
           require(child < graph.objects.size() &&
                       graph.objects[child].type == 13,
                   "inline spatial leaf child type");
-        require(node.type != 13 && (spatial || node.type != 22),
+        require(node.type != 13 && (spatial || !geometry_node_type(node.type)),
                 "inline terminal has children");
         append(child, frame.occurrence, spatial);
       }
@@ -237,7 +236,7 @@ void bind_inline_partition(Model &model, const Options &options,
     bool matches = true;
     for (const auto ref : refs) {
       require(ref.graph == 0 && ref.object < graph.objects.size() &&
-                  logical(graph.objects[ref.object].type),
+                  logical_node_type(graph.objects[ref.object].type),
               "inline path node reference");
       if (matches) {
         group = sequences.find(group, ref.object);
@@ -276,7 +275,7 @@ void bind_inline_partition(Model &model, const Options &options,
           binding.status = InlineShapePathStatus::empty_path;
         else if (refs.front().object != root)
           binding.status = InlineShapePathStatus::different_root;
-        else if (graph.objects[refs.back().object].type != 22)
+        else if (!geometry_node_type(graph.objects[refs.back().object].type))
           binding.status = InlineShapePathStatus::non_geometry_terminal;
         else if (!links_ready)
           binding.status = InlineShapePathStatus::context_required;
