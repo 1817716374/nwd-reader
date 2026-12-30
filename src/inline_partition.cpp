@@ -44,8 +44,25 @@ struct PathSequences {
 
 // FindLink resolves an object sequence to its first source-order path.
 std::vector<Id> first_source_paths(const Model &model) {
+  if (model.fragment_version >= 37) {
+    // Source order is parent first. A canonical parent and the actual object
+    // are sufficient; no need to materialize every occurrence range.
+    const auto n = model.paths.size();
+    require(n < none, "source path index limit");
+    std::vector<Id> first(n);
+    std::unordered_map<uint64_t, Id> seen;
+    seen.reserve(n);
+    for (Id i = 0; i < n; ++i) {
+      const auto &p = model.paths[i];
+      require(p.parent == none || p.parent < i, "source path parent");
+      const auto key = PathSequences::key(
+          p.parent == none ? none : first[p.parent], p.object);
+      first[i] = seen.try_emplace(key, i).first->second;
+    }
+    return first;
+  }
   std::vector<Id> candidates;
-  PathSequences sequences(model.paths, candidates, model.fragment_version < 37);
+  PathSequences sequences(model.paths, candidates, true);
   for (auto &group : sequences.canonical)
     group = candidates[sequences.groups[group].offset];
   return std::move(sequences.canonical);
@@ -57,13 +74,78 @@ struct EmbeddedPathResolver {
   std::optional<ModelIndex> index;
   std::vector<Id> first_paths;
   uint64_t work = 0;
+  const Scene *scene = nullptr;
+  Id model_id = none;
+  std::optional<NodeGuidIndex> guids;
   explicit EmbeddedPathResolver(const Model &m) : model(m) {}
-  std::vector<Id> resolve(uint32_t kind, std::span<const NwfPath> paths) {
+  using Guid = std::array<uint8_t, 16>;
+  // A child occurs under exactly one parent. Index only sibling lists that
+  // need lookup by identity, and keep equal keys as distinct candidates.
+  template <class Key> struct ChildKeys {
+    std::vector<Key> keys;
+    std::vector<Id> ids;
+  };
+  std::unordered_map<Id, ChildKeys<Guid>> by_guid;
+  std::unordered_map<Id, ChildKeys<std::string_view>> by_name;
+
+  template <class Key, class Get>
+  std::span<const Id> lookup(std::unordered_map<Id, ChildKeys<Key>> &tables,
+                             Id parent, const Key &key,
+                             std::span<const Id> children, Get get) {
+    auto [it, fresh] = tables.try_emplace(parent);
+    auto &table = it->second;
+    if (fresh) {
+      std::vector<std::pair<Key, Id>> entries;
+      entries.reserve(children.size());
+      for (Id child : children)
+        if (auto value = get(child))
+          entries.emplace_back(*value, child);
+      std::sort(entries.begin(), entries.end());
+      table.keys.reserve(entries.size());
+      table.ids.reserve(entries.size());
+      for (const auto &[value, child] : entries) {
+        table.keys.push_back(value);
+        table.ids.push_back(child);
+      }
+    }
+    const auto [first, last] =
+        std::equal_range(table.keys.begin(), table.keys.end(), key);
+    return std::span(table.ids).subspan(first - table.keys.begin(),
+                                        last - first);
+  }
+
+  std::span<const Id> candidates(Id parent, const NwfPath &p) {
+    const auto children = path_children(model, *index, parent, p);
+    if (children.empty())
+      return {};
+    if (p.flags & 512) {
+      if (!scene || scene->version < 215)
+        return {};
+      if (!guids)
+        guids.emplace(*scene);
+      auto get = [&](Id id) { return guids->resolve(model_id, id).guid; };
+      if (children.size() == 1) {
+        const auto *id = get(children.front());
+        return id && *id == p.guid ? children : std::span<const Id>{};
+      }
+      return lookup(by_guid, parent, p.guid, children, get);
+    }
+    if ((p.flags & 4) && children.size() > 1)
+      return lookup(by_name, parent, std::string_view(p.name), children,
+                    [&](Id id) -> std::optional<std::string_view> {
+                      const auto ref = path_reference(model, id);
+                      const auto &object = resolve_object(model, ref);
+                      return resolve_string(model.graphs[ref.graph],
+                                            object.name);
+                    });
+    return children;
+  }
+  std::vector<Id> resolve(uint32_t kind, std::span<const NwfPath> paths,
+                          Id root = 0) {
     std::vector<Id> targets(paths.size(), none);
-    if (paths.empty() || model.paths.empty())
+    if (paths.empty() || root >= model.paths.size() || !kind)
       return targets;
-    if (kind != 0)
-      targets[0] = 0;
+    targets[0] = root;
     if (targets.size() > 1) {
       if (!index) {
         index.emplace(model);
@@ -75,11 +157,11 @@ struct EmbeddedPathResolver {
       work += paths.size();
       for (size_t i = 1; i < paths.size(); ++i) {
         const auto &p = paths[i];
-        if (p.parent >= i || targets[p.parent] == none || (p.flags & 512))
-          continue; // GUIDs require a model-specific index
-        const auto children = path_children(model, *index, targets[p.parent], p);
+        if (p.parent >= i || targets[p.parent] == none)
+          continue;
+        const auto children = candidates(targets[p.parent], p);
         if (children.size() > work)
-          break;
+          continue; // Later direct slots may still fit the remaining budget.
         work -= children.size();
         Id selected = none;
         for (auto child : children) {
@@ -342,22 +424,38 @@ const LegacyElementCopy *legacy_element_copy(const ObjectGraph &graph,
   return it != entries.end() && it->owner == id ? &*it : nullptr;
 }
 
-SavedElementTargets resolve_saved_element_paths(const Model &model,
-                                                const SavedItems &saved,
-                                                Id record) {
+namespace {
+SavedElementTargets saved_targets(detail::EmbeddedPathResolver &resolver,
+                                  const SavedItems &saved, Id record) {
+  const auto &model = resolver.model;
   const auto *local = legacy_element_copy(saved.objects, record);
   detail::require(local && record < saved.objects.objects.size(),
                   "expected a private element path table");
   SavedElementTargets out;
   const auto &o = saved.objects.objects[record];
-  out.complete = !model.paths.empty();
-  // Interpret the supplied model as the partition selected by the caller.
-  // Reuse one path index across the independent material sets.
-  detail::EmbeddedPathResolver resolver(model);
+  Id root = model.paths.empty() ? none : 0;
+  if (resolver.scene && root != none) {
+    if (local->partition) {
+      const auto &p = *local->partition;
+      detail::require(p.inline_size >= 0 &&
+                          p.nodes.size() == size_t(p.inline_size),
+                      "invalid saved partition descriptor");
+      if (p.nodes.empty())
+        root = none;
+      else if (p.nodes.size() > 1)
+        root = resolver.resolve(2, p.nodes).back();
+    }
+    // A matched group or geometry node cannot own a partition copy.
+    if (root != none && path_object(model, root).type != 32)
+      root = none;
+  }
+  out.partition_path = root;
+  out.complete = root != none;
+  // Reuse the partition lookup's hierarchy and GUID indices for every group.
   auto collect = [&](const auto &map, std::span<const Id> ids,
                      std::vector<Id> &dest) {
     detail::require(!map.paths.empty(), "empty element path table");
-    const auto targets = resolver.resolve(map.kind, map.paths);
+    const auto targets = resolver.resolve(map.kind, map.paths, root);
     dest.reserve(ids.size());
     for (Id id : ids) {
       Id target = id < targets.size() ? targets[id] : none;
@@ -381,5 +479,21 @@ SavedElementTargets resolve_saved_element_paths(const Model &model,
               out.materials.emplace_back());
   }
   return out;
+}
+} // namespace
+SavedElementTargets resolve_saved_element_paths(const Model &model,
+                                                const SavedItems &saved,
+                                                Id record) {
+  detail::EmbeddedPathResolver resolver(model);
+  return saved_targets(resolver, saved, record);
+}
+SavedElementTargets resolve_saved_element_paths(const Scene &scene, Id model,
+                                                const SavedItems &saved,
+                                                Id record) {
+  detail::require(model < scene.models.size(), "saved partition model index");
+  detail::EmbeddedPathResolver resolver(scene.models[model]);
+  resolver.scene = &scene;
+  resolver.model_id = model;
+  return saved_targets(resolver, saved, record);
 }
 } // namespace nwd

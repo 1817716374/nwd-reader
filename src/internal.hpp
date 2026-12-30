@@ -488,9 +488,9 @@ template <class F> bool saved_path_links(const SavedItems &saved, F accept) {
   if (saved.embedded_path_map()) {
     auto visit = [&](const LegacySelection &s) {
       for (const auto &p : s.paths)
-        if (!accept(p.map_id)) return false;
+        if (!accept(p.binding_id())) return false;
       for (const auto &p : s.node_paths)
-        if (!accept(p.map_id)) return false;
+        if (!accept(p.binding_id())) return false;
       return true;
     };
     for (const auto &item : saved.items) {
@@ -505,7 +505,7 @@ template <class F> bool saved_path_links(const SavedItems &saved, F accept) {
         if (!result->legacy_paths)
           return false;
         for (const auto &p : result->legacy_paths->sides)
-          if (!accept(p.map_id)) return false;
+          if (!accept(p.binding_id())) return false;
       }
     }
     return true;

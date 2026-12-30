@@ -2199,6 +2199,16 @@ class Loader {
     const auto owner = table.owner;
     const bool global = table.domain == NwfPathDomain::global;
     const bool set = table.domain == NwfPathDomain::appearance;
+    const LegacyClashMap *chains = nullptr;
+    if (table.domain == NwfPathDomain::product) {
+      const auto &source = out.sources[out.nodes[owner].source];
+      if (source.products && table.record < source.products->blocks.size())
+        if (auto *items = std::get_if<SavedItems>(
+                &source.products->blocks[table.record].value))
+          chains = items->inline_clash_map.get();
+    }
+    require(!chains || chains->inline_masks.size() == saved.size(),
+            "inline clash field mask count");
     table.profile = options.nwf_path_profile;
     const bool legacy = table.profile == PathLinkProfile::freedom_2013;
     const uint8_t unavailable = table.missing_state();
@@ -2272,7 +2282,7 @@ class Loader {
         auto &target = links[link];
         // A PathSet can contain several terminals for the same object.
         // Keep their wire slots independent, even though FindLink folds them.
-        if (set) {
+        if (set || chains) {
           target = {evidence, node, path, via, state, score};
           return;
         }
@@ -2467,7 +2477,7 @@ class Loader {
             if (legacy) {
               // The old reader compares the complete available key. A
               // resolvable GUID supersedes every other descriptor field.
-              auto mask = flags;
+              auto mask = chains ? chains->inline_masks[level.link] : flags;
               if (auto g = (mask & 512) ? path_guid(node, k) : nullptr) {
                 if (p.flags != 512 || *g != p.guid)
                   return;
@@ -2532,6 +2542,9 @@ class Loader {
         while (stack.size() > 1 && stack.back().link != p.parent)
           stack.pop_back();
         require(stack.back().link == p.parent, "NWF path partition ancestry");
+        // Each TempPath starts with a fresh implicit matcher.
+        if (chains && !p.parent)
+          stack.front().history = {};
         if (refresh && refresh < stack.size()) {
           // Revisit alternatives in their new order, including the levels
           // whose parent indices point into a reordered candidate list.
@@ -3070,7 +3083,10 @@ class Loader {
       }
     }
     auto resolve_table = [&](std::span<const NwfPath> paths, uint32_t flags,
-                             bool empty_root, bool local) {
+                             bool empty_root, bool local,
+                             std::span<const uint32_t> masks = {}) {
+      require(masks.empty() || masks.size() == paths.size(),
+              "inline clash mask count");
       Mapping mapping(paths.size());
       if (!empty_root && !paths.empty()) {
         require(leaves.size() <= options.reader.max_objects - root_visits,
@@ -3082,6 +3098,8 @@ class Loader {
       for (size_t i = 1; i < paths.size(); ++i) {
         const auto &p = paths[i];
         const auto reference = reference_root(p);
+        if (!masks.empty())
+          path_budget(1);
         if (reference) {
           if (*reference == none) {
             missing("NWF path " + std::to_string(i) + " " + p.name +
@@ -3115,6 +3133,8 @@ class Loader {
             continue;
           const auto &m = model(node);
           auto children = path_children(m, *indices.at(node), parent, p);
+          if (!masks.empty())
+            path_budget(1 + children.size());
           if (p.parent == 0 && p.type == 32 &&
               match(p, m, 0, node, *indices.at(node), false))
             found.emplace_back(node, 0);
@@ -3139,7 +3159,8 @@ class Loader {
         // bounds only to narrow an otherwise ambiguous structural match; some
         // exporters save aggregate-node bounds while others save direct-node
         // bounds, so a unique type/name/sibling match is retained as-is.
-        if ((flags & 16) && !(flags & 32) &&
+        const auto fields = masks.empty() ? flags : masks[i];
+        if ((fields & 16) && !(fields & 32) &&
             p.bounds.size() == 6 && ((p.flags & 256) || found.size() > 1)) {
           const bool include_descendants = !(p.flags & 256);
           std::erase_if(found, [&](const Location &candidate) {
@@ -3415,7 +3436,8 @@ class Loader {
     bind_saved_paths(owner, [&](Id block, const LegacySelectionMap *local,
                                 Id id) -> std::optional<Location> {
       if (local && local_block != block) {
-        local_mapping = resolve_table(local->paths, local->flags, !local->kind, true);
+        local_mapping = resolve_table(local->paths, local->flags, !local->kind,
+                                      true, local->inline_masks);
         local_block = block;
       }
       const auto &table = local ? local_mapping : mapping;

@@ -937,17 +937,17 @@ For stream versions 3–33, a node override record owns one path map and each ma
 #include <nwd/reader.hpp>
 
 std::optional<nwd::SavedElementTargets>
-private_targets(const nwd::Model &partition, const nwd::SavedItems &saved,
-                nwd::Id record) {
+private_targets(const nwd::Scene &scene, nwd::Id model,
+                const nwd::SavedItems &saved, nwd::Id record) {
   if (!nwd::legacy_element_copy(saved.objects, record))
     return std::nullopt;
-  return nwd::resolve_saved_element_paths(partition, saved, record);
+  return nwd::resolve_saved_element_paths(scene, model, saved, record);
 }
 ```
 
-调用方需先确定所属分区。版本 3–32 可从 `LegacyElementCopy::partition` 取得分区描述，压缩副本的内部偏移相对于解压后的副本。版本 33 直接读取副本。返回的 `nodes` 与 `node_map->links` 对齐，`materials[i]` 与 `saved_material_snapshot(...).groups[i].local_paths` 对齐。检查 `complete` 和每个结果，`nwd::none` 表示空目标或未能唯一匹配。旧版压缩布局仍需更多真实文件验证。
+传入来源场景和模型编号，先用 `partition_path` 确认分区。库在该分区内查找目标，按需复用同一模型的 GUID 表。仅传入 `Model` 的重载会把根路径当作已选分区，不能核对 GUID。版本 3–32 可从 `LegacyElementCopy::partition` 取得分区描述，压缩副本的内部偏移相对于解压后的副本。版本 33 直接读取副本。返回的 `nodes` 与 `node_map->links` 对齐，`materials[i]` 与 `saved_material_snapshot(...).groups[i].local_paths` 对齐。检查 `complete` 和每个结果，`nwd::none` 表示空目标或未能唯一匹配。旧版压缩布局仍需更多真实文件验证。
 
-Supply the model of the owning partition. Versions 3–32 expose a partition descriptor in `LegacyElementCopy::partition`. Inner offsets are relative to the decompressed copy. Version 33 stores the copy inline. The returned `nodes` follow `node_map->links`, and `materials[i]` follows `saved_material_snapshot(...).groups[i].local_paths`. Check both `complete` and the individual IDs. A null or unresolved target yields `nwd::none`. The early compressed layout still needs confirmation on original files.
+Pass the source scene and model ID. Check `partition_path` for the owning partition. Lookup stays within that partition and uses the source model’s GUID store when needed. The model-only overload assumes the selected partition is the root and cannot verify GUIDs. Versions 3–32 expose a partition descriptor in `LegacyElementCopy::partition`. Inner offsets are relative to the decompressed copy. Version 33 stores the copy inline. The returned `nodes` follow `node_map->links`, and `materials[i]` follows `saved_material_snapshot(...).groups[i].local_paths`. Check both `complete` and the individual IDs. A null or unresolved target yields `nwd::none`. The early compressed layout still needs confirmation on original files.
 
 ### 三维文字与样式 / 3D text and styles
 
@@ -1650,11 +1650,11 @@ For a decoded `LcAnSavedAnimationsElement`, call `auto rows = nwd::analyze_anima
 
 旧版碰撞块按文件版本读取。版本 68 前的测试选项保存在 `ClashTest::legacy_options`，包括未命名的原始枚举、忽略规则和两侧选择。版本 8–59 的独立定位信息可交给 `SelectionSetIndex::resolve()`。版本 76 起 `primitive_flags` 保留原始位，`effective_primitives(side)` 返回有效的低三位掩码。通过 `ClashResult::normalized_status(version)` 可将版本 113 前的结果状态映射到后续枚举，同时保留 `status` 原值。
 
-版本 3–35 的选择和结果使用块内路径表。用 `map_id` 查 `SavedItems::legacy_clash_map->paths`。启用 `Options::products` 后，`read_scene()` 会为可确认的模型生成平行的 `legacy_clash_targets`。先检查块状态、`associations_verified`、索引范围和 `none`。版本 3 前的内联描述保存在 `LegacyClashPath::nodes`，没有模型路径绑定。版本 200–222 的非空碰撞块和未知定位流配置会返回 `partial`。
+版本 3–35 的选择和结果使用块内路径表。用 `map_id` 查 `SavedItems::legacy_clash_map->paths`。启用 `Options::products` 后，`read_scene()` 会为可确认的模型生成平行的 `legacy_clash_targets`。先检查块状态、`associations_verified`、索引范围和 `none`。版本 0–2 的碰撞路径保留在 `LegacyClashPath::nodes`。库按块生成 `inline_clash_map`，每条链保留独立槽位。用 `binding_id()` 查询 `legacy_clash_targets` 或 NWF 的 `saved_path_binding`。原始 `map_id` 仍为空。空路径返回 `none`，仅有分区的路径返回槽位 0。版本 200–222 的非空碰撞块和未知定位流配置会返回 `partial`。
 
 For clash tests before file version 68, `legacy_options` preserves the original option words, ignore flags and selection data. The separate locators in versions 8–59 work with `SelectionSetIndex::resolve()`. Use `effective_primitives(side)` for the effective mask and `normalized_status(version)` for the later result status numbering. The serialized fields remain available.
 
-In versions 3–35, use `map_id` with the block-local `legacy_clash_map`. With product loading enabled, `read_scene()` supplies the parallel `legacy_clash_targets` for identified models. Check block status, `associations_verified`, bounds and `none` before indexing. Earlier inline paths retain their descriptors without a model binding. Nonempty clash payloads in versions 200–222 and unknown locator stream configurations return `partial`.
+In versions 3–35, use `map_id` with the block-local `legacy_clash_map`. With product loading enabled, `read_scene()` supplies the parallel `legacy_clash_targets` for identified models. Check block status, `associations_verified`, bounds and `none` before indexing. For versions 0–2, the library retains each original chain in `LegacyClashPath::nodes` and assigns independent slots in a derived `inline_clash_map`. Use `binding_id()` with `legacy_clash_targets` or the NWF `saved_path_binding`. The raw `map_id` stays unset. Empty paths yield `none` and a partition-only path uses slot 0. Nonempty clash payloads in versions 200–222 and unknown locator stream configurations return `partial`.
 
 启用产品数据后，可用 `ClashPathIndex index(project)` 和 `index.resolve(owner, block, item, side)` 查询每侧结果。NWF 的 `owner` 是文件引用节点，NWD/NWC 用模型节点。单独构造 `ClashPathIndex(scene)` 时传 `none`。`block` 和 `item` 分别指向 `ProductData::blocks` 和 `SavedItems::items`，`side` 为 0 或 1。保持源对象存活且不变。索引按需构建，同一模型的多次引用共享索引，默认累计上限为两千万条模型路径。
 

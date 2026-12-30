@@ -205,10 +205,10 @@ struct ClashPathIndex::Impl {
       return out;
     };
     if (result->legacy_paths) {
-      const auto &map = saved->legacy_clash_map;
-      if (!map)
+      const auto *map = saved->embedded_path_map();
+      if (!map || saved->legacy_selection_map)
         return {};
-      const Id id = result->legacy_paths->sides[side].map_id;
+      const Id id = result->legacy_paths->sides[side].binding_id();
       if (id > uint32_t(INT32_MAX) || (id == 0 && map->kind == 0))
         return {ClashPathStatus::empty};
       if (nwf)

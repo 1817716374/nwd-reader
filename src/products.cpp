@@ -498,9 +498,39 @@ SelectionLocator early_locator(Cursor &outer, std::string &root,
   outer.pos = r.pos;
   return out;
 }
+// A pre-3 clash has individual TempPath records, not a shared PathMap.
+// Preserve each descriptor and derive a separate chain of binding slots.
+// Only the aggregate root can be shared across chains.
+void index_inline_path(LegacyClashMap &map, LegacyClashPath &path) {
+  if (path.inline_size <= 0)
+    return;
+  require(path.nodes.size() == size_t(path.inline_size) &&
+              map.paths.size() + path.nodes.size() - 1 <= size_t(INT32_MAX) + 1,
+          "inline clash path index limit");
+  Id parent = 0;
+  for (size_t i = 1; i < path.nodes.size(); ++i) {
+    const auto slot = static_cast<Id>(map.paths.size());
+    auto &node = map.paths.emplace_back(path.nodes[i]);
+    node.parent = parent;
+    parent = slot;
+    map.inline_masks.push_back(path.flags);
+  }
+  if (parent) {
+    const auto &root = path.nodes.front();
+    auto &last = map.paths.back();
+    last.terminal = true;
+    last.bounds = root.bounds;
+    last.bounds_bit16 = root.bounds_bit16;
+    last.bounds_bit32 = root.bounds_bit32;
+    map.kind = 2;
+    map.flags |= path.flags;
+  }
+  path.inline_id = parent;
+}
 uint32_t clash(Cursor &r, SavedItem &s, uint32_t version, ObjectReader &objects,
                const Options &options, SavedItems *legacy = nullptr,
-               LegacyClashOptions *early = nullptr, uint64_t *budget = nullptr) {
+               LegacyClashOptions *early = nullptr, uint64_t *budget = nullptr,
+               LegacyClashMap *inline_map = nullptr) {
   const bool nw3 = legacy && version < 36;
   if (s.type == 50) {
     auto &v = s.clash.emplace<ClashTest>();
@@ -510,10 +540,17 @@ uint32_t clash(Cursor &r, SavedItem &s, uint32_t version, ObjectReader &objects,
       v.custom_test = r.string();
     else {
       for (size_t i = 0; i < 2; ++i) {
-        if (nw3)
-          early_selection(r, early->selections[i],
-                          legacy->legacy_clash_map.get(), *budget);
-        else
+        if (nw3) {
+          auto &selection = early->selections[i];
+          early_selection(r, selection, legacy->legacy_clash_map.get(),
+                          *budget);
+          if (inline_map) {
+            for (auto &path : selection.paths)
+              index_inline_path(*inline_map, path);
+            for (auto &path : selection.node_paths)
+              index_inline_path(*inline_map, path);
+          }
+        } else
           read_find_selection(r, v.selections[i], options.max_objects,
                               !legacy || version >= 60);
         v.self_intersect[i] = boolean(r);
@@ -585,8 +622,11 @@ uint32_t clash(Cursor &r, SavedItem &s, uint32_t version, ObjectReader &objects,
   std::shared_ptr<LegacyClashResult> paths;
   if (nw3) {
     paths = std::make_shared<LegacyClashResult>();
-    for (auto &side : paths->sides)
+    for (auto &side : paths->sides) {
       side = early_path(r, legacy->legacy_clash_map.get(), *budget, true);
+      if (inline_map)
+        index_inline_path(*inline_map, side);
+    }
     v.legacy_paths = paths;
   } else {
     for (auto &x : v.path_links)
@@ -657,7 +697,8 @@ uint32_t clash(Cursor &r, SavedItem &s, uint32_t version, ObjectReader &objects,
 void legacy_clash_items(Cursor &r, SavedItems &out, Id parent, uint32_t n,
                         uint32_t version, ObjectReader &objects,
                         const Options &options, uint64_t &budget,
-                        uint64_t &root_bytes, unsigned depth = 0) {
+                        uint64_t &root_bytes, LegacyClashMap *inline_map,
+                        unsigned depth = 0) {
   require(depth < 128, "legacy clash nesting limit");
   for (uint32_t i = 0; i < n; ++i) {
     require(out.items.size() < options.max_objects && out.items.size() < none,
@@ -680,12 +721,12 @@ void legacy_clash_items(Cursor &r, SavedItems &out, Id parent, uint32_t n,
     if (version < 68 && parent == none)
       early = std::make_shared<LegacyClashOptions>();
     auto children = clash(r, s, version, objects, options, &out, early.get(),
-                          &budget);
+                          &budget, inline_map);
     if (early)
       std::get<ClashTest>(s.clash).legacy_options = early;
     if (children)
       legacy_clash_items(r, out, id, children, version, objects, options,
-                         budget, root_bytes, depth + 1);
+                         budget, root_bytes, inline_map, depth + 1);
     if (early && version >= 8 && version < 60)
       for (size_t side = 0; side < 2; ++side)
         early->locators[side] =
@@ -1139,8 +1180,16 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     v.root_count = count(r, options.max_objects);
     uint64_t budget = options.max_objects;
     uint64_t root_bytes = std::min<uint64_t>(options.max_decoded_chunk, 1u << 26);
+    std::shared_ptr<LegacyClashMap> inline_map;
+    if (version < 3 && v.root_count) {
+      inline_map = std::make_shared<LegacyClashMap>();
+      inline_map->kind = 1;
+      inline_map->paths.emplace_back();
+      inline_map->inline_masks.push_back(0);
+      v.inline_clash_map = inline_map;
+    }
     legacy_clash_items(r, v, none, v.root_count, version, objects, options,
-                       budget, root_bytes);
+                       budget, root_bytes, inline_map.get());
     return;
   }
   if (kind == "LcOpNwdSpatialHierarchy") {
@@ -1808,7 +1857,8 @@ void detail::bind_product_paths(ProductBlock &block, std::string_view chunk,
           if constexpr (std::is_same_v<T, SavedItems>) {
             v.legacy_clash_targets.clear();
             v.legacy_selection_targets.clear();
-            bool have_paths = v.embedded_path_map() && !v.items.empty();
+            bool have_paths = v.embedded_path_map() && !v.inline_clash_map &&
+                              !v.items.empty();
             auto valid = saved_path_links(v, [&](Id id) {
               have_paths |= id != none;
               return true;

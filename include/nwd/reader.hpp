@@ -3476,6 +3476,10 @@ struct LegacyClashPath {
   uint32_t flags = 0;
   std::vector<NwfPath> nodes; // includes partition at index 0 if present
   std::optional<std::array<double, 6>> fragment_bounds;
+  // Before version 3, a derived slot in SavedItems::inline_clash_map.
+  // map_id always retains its original wire meaning.
+  Id inline_id = none;
+  Id binding_id() const noexcept { return inline_size < 0 ? map_id : inline_id; }
 };
 struct LegacyClashSelection {
   bool flag = false;
@@ -3506,6 +3510,9 @@ struct LegacyClashOptions {
 struct LegacyClashMap {
   uint32_t kind = 0, flags = 0;
   std::vector<NwfPath> paths;
+  // Pre-3 descriptors can each have a different field mask. When present,
+  // this vector parallels paths. flags is their union.
+  std::vector<uint32_t> inline_masks;
 };
 using LegacySelectionMap = LegacyClashMap;
 struct LegacyClashResult {
@@ -3739,13 +3746,18 @@ struct SavedItems {
   Id model = none;
   bool associations_verified = false, implicit_node_map = false;
   std::shared_ptr<const LegacyClashMap> legacy_clash_map; // versions 3..35
-  // Parallel to legacy_clash_map->paths after scene binding. The wire
+  // Parallel to the active clash table after scene binding. The wire
   // IDs never change. Missing, null and ambiguous targets stay none.
   std::vector<Id> legacy_clash_targets;
   std::shared_ptr<const LegacySelectionMap> legacy_selection_map;
   std::vector<Id> legacy_selection_targets; // parallel after scene binding
+  // Derived only for pre-3 clash blocks. Each inline chain has private slots
+  // after the common partition root. No on-disk PathLink is synthesized.
+  std::shared_ptr<const LegacyClashMap> inline_clash_map;
   const LegacySelectionMap *embedded_path_map() const noexcept {
-    return legacy_selection_map ? legacy_selection_map.get() : legacy_clash_map.get();
+    if (legacy_selection_map)
+      return legacy_selection_map.get();
+    return legacy_clash_map ? legacy_clash_map.get() : inline_clash_map.get();
   }
   // Direct membership only. The parent itself may have been superseded.
   bool in_loaded_list(const SavedItem &item) const {
@@ -3774,11 +3786,17 @@ struct SavedElementTargets {
   std::vector<Id> nodes;
   std::vector<std::vector<Id>> materials;
   bool complete = false;
+  Id partition_path = none; // resolved partition in the supplied model
 };
 // Supply the owning partition explicitly. Missing/ambiguous targets are none.
-// A nested partition must be resolved against its own scene first.
+// This overload treats path 0 as the already selected partition.
 SavedElementTargets resolve_saved_element_paths(const Model &, const SavedItems &,
                                                Id record);
+struct Scene;
+// Resolve the stored partition descriptor from a source model root, then
+// match private selectors below that occurrence. GUIDs use this scene's store.
+SavedElementTargets resolve_saved_element_paths(const Scene &, Id model,
+                                               const SavedItems &, Id record);
 // Saved viewpoint element (type 89). All IDs, including the returned
 // Appearance's material and asset, index SavedItems::objects.objects.
 // PathLink spans borrow the record's integers; no model binding is implied.
@@ -4960,7 +4978,8 @@ struct NwfAppearanceBinding {
   bool multiple_paths = false;
 };
 // The block selects the namespace. With a SavedItems::embedded_path_map(),
-// path_link is the original local map ID, including signed null markers.
+// path_link is the local map ID, including signed null markers. For a pre-3
+// inline clash use LegacyClashPath::binding_id() in the derived table.
 struct SavedPathBinding {
   Id owner = none, block = none, path_link = none;
   ProductBindingStatus status = ProductBindingStatus::unresolved;
