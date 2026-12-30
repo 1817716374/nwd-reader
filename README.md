@@ -432,6 +432,12 @@ NWF 匹配诊断优先用位 16 的路径盒评分。仅有位 32 时使用节�
 
 NWF diagnostics score the bit 16 path box first and use the node box for bit 32 alone. Spatial filtering checks placed fragments separately. Bit 32 still needs wider validation on original files. The default strict bindings remain independent.
 
+**旧版 NW3 几何引用 / Legacy NW3 geometry references**
+
+内联分区中的类型 62、80、81 分别将三角带、点集、折线与引用字段保存为一个对象。原始类型保留在 `Object::type`。`geometry_arena->references` 和 `geometry_arena->primitives` 使用同一 `owner`。内部图元没有单独的对象号，因此 `inline_geometry` 为 `nwd::none`。通过 `model.geometry_references[instance.geometry_reference].geometry` 取得复用的几何索引。类型 87 是空载荷的缓存节点，只保留对象身份。
+
+In inline partitions, types 62, 80 and 81 combine a reference and an anonymous triangle strip, point set or line strip. `Object::type` retains the original type. The reference and primitive entries in the geometry arena have the same `owner`. The primitive has no separate object ID, so `inline_geometry` is `nwd::none`. Use `model.geometry_references[instance.geometry_reference].geometry` to find the shared geometry. Its projected type is 94, 96 or 95 respectively. Cache node 87 retains its identity with an empty body.
+
 **顶点颜色和几何记录 / Vertex colors and geometry records**
 
 `Model::geometry_compression` 保存本模型的原始配置，缺块时为空。版本 26 起 `reserved_byte` 保存第 8 字节。使用 `attribute_value(array, slot)` 按顶点槽读取颜色。类型 56 保存 RGB 三个浮点数，返回值的第四项是空位，不能当作透明度。类型 57 保存 RGBA 浮点数组、共享浮点值表或打包值表。常规打包分量除以 `2^bits - 1`，与类型 58 的字节扩展规则不同。三种颜色的原始枚举均保存在 `flag`。检查 `finite` 可发现非有限分量。

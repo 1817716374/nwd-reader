@@ -656,8 +656,11 @@ public:
               geometry_owner(arena.special, value.inline_geometry).data.type ==
                   type,
               "geometry object has no completed payload");
-        } else
+        } else {
+          require(type >= 94 && type <= 96,
+                  "expected inline primitive, not a geometry reference");
           (void)geometry_owner(arena.primitives, value.inline_geometry);
+        }
         o.references.push_back({graph_id, value.inline_geometry});
       }
       value.user_fields_present = version >= 2;
@@ -771,13 +774,31 @@ public:
       arena.special.push_back(std::move(value));
       break;
     }
+    case 62:
+    case 80:
+    case 81:
     case 94:
     case 95:
     case 96: {
-      geometry_arena();
+      auto &arena = geometry_arena();
+      const bool nw3 = o.type == 62 || o.type == 80 || o.type == 81;
+      if (nw3) {
+        // NW3 stores one GeomRef with an anonymous primitive. Its user
+        // fields precede the primitive body. Neither a nested object header
+        // nor a trailing data ID belongs to this record.
+        GeometryReferenceObject reference;
+        reference.owner = index;
+        reference.user_fields_present = version >= 2;
+        reference.checksum_present = version >= 5;
+        reference.fields = read_geometry_reference_user(r, version);
+        arena.references.push_back(std::move(reference));
+      }
       GeometryPrimitiveObject value;
       value.owner = index;
-      value.type = o.type;
+      value.type = o.type == 62   ? 94
+                   : o.type == 80 ? 96
+                   : o.type == 81 ? 95
+                                  : o.type;
       value.coordinates = object();
       require(value.coordinates == none ||
                   graph.objects[value.coordinates].type == 60,
@@ -787,18 +808,17 @@ public:
         attribute = object();
         o.references.push_back({graph_id, attribute});
       }
-      auto &arena = *graph.geometry_arena;
       const auto n = value.coordinates == none
                          ? 0
                          : geometry_owner(arena.coordinates, value.coordinates)
                                .indices.size();
-      if (o.type == 96) {
+      if (value.type == 96) {
         value.vertex_count = static_cast<uint32_t>(n);
         if (version >= 14)
           value.flags = r.u32();
         require(value.flags <= 1, "point-set boolean field");
       } else {
-        auto strips = read_geometry_strips(r, o.type, *geometry_context,
+        auto strips = read_geometry_strips(r, value.type, *geometry_context,
                                            static_cast<uint32_t>(n),
                                            options.max_objects, true);
         value.lengths = std::move(strips.lengths);
@@ -899,6 +919,9 @@ public:
       value.geometry_reference = object();
       require(value.geometry_reference != none &&
                   (graph.objects[value.geometry_reference].type == 93 ||
+                   graph.objects[value.geometry_reference].type == 62 ||
+                   graph.objects[value.geometry_reference].type == 80 ||
+                   graph.objects[value.geometry_reference].type == 81 ||
                    (version < 23 &&
                     graph.objects[value.geometry_reference].type == 12)),
               "core shape geometry reference type");
@@ -1351,11 +1374,12 @@ public:
               "Protein schema parent type");
       break;
     }
+    case 87:
     case 186:
     case 187:
       // Registered cache nodes inherit empty ReadContents/WriteContents.
       // Keep the ordinary graph identity, never synthesize a primitive.
-      if (version < 443 || !geometry_context)
+      if ((o.type != 87 && version < 443) || !geometry_context)
         throw UnsupportedLayout("unverified cache-node stream context");
       break;
     case 185: {

@@ -39,6 +39,9 @@ void project_inline_model(Model &model, uint32_t version,
   for (Id id = 0; id < graph.objects.size(); ++id) {
     switch (graph.objects[id].type) {
     case 12:
+    case 62:
+    case 80:
+    case 81:
       add(projection->geometry_references, id);
       [[fallthrough]];
     case 94:
@@ -187,6 +190,9 @@ void project_inline_model(Model &model, uint32_t version,
         require(source.data_id && source.data_id <= store_count,
                 "inline geometry reference outside source store");
         ref.geometry = source.data_id - 1;
+      } else if (graph.objects[binding.owner].type != 93) {
+        // Anonymous NW3 primitive and its reference share one wire identity.
+        ref.geometry = mapped(projection->geometries, binding.owner);
       } else
         ref.geometry = mapped(projection->geometries, source.inline_geometry);
     }
