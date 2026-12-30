@@ -31,11 +31,20 @@ static int run(const std::filesystem::path &file) {
     options.index_nwf_paths = true;
     auto project = nwd::load_project(file, options);
     for (const auto &table : project.nwf_path_tables) {
-      size_t missing = 0;
-      for (const auto &match : table.links)
+      size_t missing = 0, reordered = 0, different = 0;
+      const auto &node = project.nodes.at(table.owner);
+      const auto &saved = project.sources.at(node.source).nwf->paths;
+      for (size_t i = 0; i < table.links.size(); ++i) {
+        const auto &match = table.links[i];
         missing += match.state == 6;
+        different += match.guid_difference;
+        if (match.source_sibling != nwd::none && saved[i].sibling >= 0)
+          reordered += match.source_sibling != nwd::Id(saved[i].sibling);
+      }
       std::cout << "NWF owner " << table.owner << ", path slots "
-                << table.links.size() << ", no projected target " << missing
+                << table.links.size() << ", reordered children " << reordered
+                << ", differing GUID prefixes " << different
+                << ", no projected target " << missing
                 << '\n';
     }
     if (!project.appearance_candidates.empty()) {

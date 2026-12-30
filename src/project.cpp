@@ -478,6 +478,89 @@ std::vector<LogicalPathBounds> build_logical_bounds(
   }
   return result;
 }
+// A saved group learns pairs of (saved slot, source slot) in insertion
+// order. This state belongs to the current path stack, never to a shared
+// model. History changes traversal priority, not candidate eligibility.
+struct SiblingHistory {
+  using Order = NwfSiblingOrder;
+  struct Pair {
+    Id saved, source;
+  };
+  std::vector<Pair> pairs;
+  void record(Id ordinal, Id source, uint8_t state) {
+    for (auto &pair : pairs)
+      if (pair.saved == ordinal) {
+        if (state <= 4)
+          pair.source = source;
+        return;
+      }
+    pairs.push_back({ordinal, source});
+  }
+
+  // Reuse scratch space across groups. Never index a source vector with
+  // a saved number or a prediction until it has passed the range check.
+  template <class Visit>
+  void visit(int32_t ordinal, size_t count, std::vector<Order> &marks,
+             std::vector<Id> &deferred, Visit emit) const {
+    if (ordinal < 0 || pairs.empty()) {
+      if (ordinal >= 0 && Id(ordinal) < count)
+        emit(Id(ordinal), Order::saved);
+      for (Id j = 0; j < count; ++j)
+        if (j != Id(ordinal))
+          emit(j, Order::remaining);
+      return;
+    }
+    marks.assign(count, Order::unavailable);
+    deferred.clear();
+    auto take = [&](int64_t j, Order order) {
+      if (j < 0 || uint64_t(j) >= count)
+        return;
+      const auto slot = static_cast<Id>(j);
+      if (marks[slot] != Order::unavailable)
+        return;
+      marks[slot] = order;
+      if (order == Order::deferred)
+        deferred.push_back(slot);
+      else
+        emit(slot, order);
+    };
+    auto predict = [&](Pair pair, Order order) {
+      take(int64_t(ordinal) - pair.saved + pair.source, order);
+    };
+    predict(pairs.back(), Order::predicted);
+    take(ordinal, Order::saved);
+    const Pair *lower = nullptr, *upper = nullptr;
+    for (const auto &pair : pairs) {
+      if (pair.saved <= Id(ordinal)) {
+        if (!lower || pair.saved > lower->saved)
+          lower = &pair;
+      } else if (!upper || pair.saved < upper->saved) {
+        upper = &pair;
+      }
+      if (pair.saved != Id(ordinal))
+        take(pair.source, Order::deferred);
+    }
+    if (lower && lower->saved == Id(ordinal)) {
+      take(lower->source, Order::previous);
+    } else {
+      if (lower)
+        predict(*lower, Order::lower);
+      if (upper)
+        predict(*upper, Order::upper);
+      // With no lower neighbour the native scan starts at slot one.
+      const size_t begin = lower ? size_t(lower->source) + 1 : 1;
+      const size_t end =
+          upper ? std::min<size_t>(count, upper->source) : count;
+      for (size_t j = begin; j < end; ++j)
+        take(j, Order::interval);
+    }
+    for (Id j = 0; j < count; ++j)
+      take(j, Order::remaining);
+    for (auto it = deferred.rbegin(); it != deferred.rend(); ++it)
+      emit(*it, Order::deferred);
+  }
+};
+
 class Loader {
   ProjectOptions options;
   Project out;
@@ -2037,7 +2120,6 @@ class Loader {
       if (scope[i] != none)
         partitions[scope[i]].push_back(i);
 
-    std::vector<std::vector<Id>> chains(saved.size());
     for (const auto &[node, requests] : partitions) {
       const auto &source = out.sources[out.nodes[node].source];
       if (source.studio || !source.scene)
@@ -2238,42 +2320,84 @@ class Loader {
         }
         return box_similarity(saved_box, actual, factor, nullptr);
       };
+      using Order = NwfSiblingOrder;
+      struct Candidate {
+        Id path, parent = none, slot = none; // parent indexes the previous level
+        Order order = Order::unavailable;
+        bool different = false;
+      };
+      struct Level {
+        Id link;
+        SiblingHistory history;
+        std::vector<Candidate> paths;
+      };
+      // The wire tree is depth first. Discard closed subtrees immediately.
+      // A parent can stay open for several terminal requests. Its history
+      // may change even if its own source path was already assigned.
+      std::vector<Level> stack;
+      std::vector<Order> marks;
+      std::vector<Id> deferred;
+      auto extend = [&](size_t depth) {
+        auto &level = stack[depth];
+        const auto &p = saved[level.link];
+        auto &paths = level.paths;
+        paths.clear();
+        if (!p.parent && p.type == 32) {
+          paths.push_back({0});
+          return;
+        }
+        const auto &parent = stack[depth - 1];
+        for (Id j = 0; j < parent.paths.size(); ++j) {
+          const auto &base = parent.paths[j];
+          const auto children = index.children(base.path);
+          path_budget(1 + children.size());
+          if (p.sibling >= 0)
+            path_budget(parent.history.pairs.size());
+          auto visit = [&](Id slot, Order order) {
+            const auto k = children[m.fragment_version < 37
+                                        ? children.size() - 1 - slot : slot];
+            if (canonical[k] != k ||
+                ((p.flags & 256) && path_object(m, k).type != 22) ||
+                !match_path_fields(p, m, k, index, false, 256))
+              return;
+            bool different = base.different;
+            if (p.flags & 512) {
+              // Mixed-field structural passes require GUID availability.
+              // Pure GUID keys and partitions always require equality.
+              const auto *g = path_guid(node, k);
+              if (!g)
+                return;
+              if (*g != p.guid) {
+                if (p.flags == 512 || path_object(m, k).type == 32)
+                  return;
+                different = true;
+              }
+            }
+            paths.push_back({k, j, slot, order, different});
+          };
+          parent.history.visit(p.sibling, children.size(), marks, deferred, visit);
+        }
+      };
+      stack.push_back({0, {}, {{0}}});
       constexpr double tolerance = 1e-10;
+      size_t refresh = 0;
       for (Id link : requests) {
         const auto &p = saved[link];
-        auto &paths = chains[link];
-        if (!p.parent && p.type == 32) {
-          paths.push_back(0);
-        } else {
-          // Try the saved child first, then the remaining source siblings.
-          auto extend = [&](Id parent) {
-            auto children = index.children(parent);
-            path_budget(children.size());
-            const auto hint = path_children(m, index, parent, p);
-            auto visit = [&](Id k) {
-              if (canonical[k] == k &&
-                  match_path_fields(p, m, k, index, false, 256) &&
-                  matches_node_guid(p, node, k))
-                paths.push_back(k);
-            };
-            const Id first = hint.size() == 1 ? hint.front() : none;
-            if (first != none)
-              visit(first);
-            for (size_t j = 0; j < children.size(); ++j) {
-              const auto k = children[m.fragment_version < 37
-                                          ? children.size() - 1 - j : j];
-              if (k != first)
-                visit(k);
-            }
-          };
-          if (!p.parent)
-            extend(0);
-          else
-            for (Id parent : chains[p.parent])
-              extend(parent);
+        while (stack.size() > 1 && stack.back().link != p.parent)
+          stack.pop_back();
+        require(stack.back().link == p.parent, "NWF path partition ancestry");
+        if (refresh && refresh < stack.size()) {
+          // Revisit alternatives in their new order, including the levels
+          // whose parent indices point into a reordered candidate list.
+          for (size_t depth = refresh; depth < stack.size(); ++depth)
+            extend(depth);
         }
+        refresh = 0;
+        stack.push_back({link, {}, {}});
+        extend(stack.size() - 1);
         if (!p.terminal)
           continue;
+        auto &paths = stack.back().paths;
         auto &entry = links[link];
         entry.evidence = E::unmatched;
         std::vector<Id> hits;
@@ -2290,18 +2414,19 @@ class Loader {
               hits.push_back(k);
           }
         }
+        // Spatial candidates require a complete structural chain. Prefer
+        // equal GUIDs, then retry with the mixed-field presence rule.
+        // Tied spatial shortcuts without a usable chain stay ambiguous.
         Id spatial = none;
         if (!hits.empty()) {
-          // Buckets are in ascending source-path order. Refuse to choose
-          // arbitrarily between tied occurrences.
-          for (Id k : paths) {
-            if (!std::binary_search(hits.begin(), hits.end(), k))
+          for (Id i = 0; i < paths.size(); ++i) {
+            const auto &candidate = paths[i];
+            if (!std::binary_search(hits.begin(), hits.end(), candidate.path))
               continue;
-            if (spatial != none) {
-              entry.evidence = E::ambiguous;
+            if (spatial == none || !candidate.different)
+              spatial = i;
+            if (!candidate.different)
               break;
-            }
-            spatial = k;
           }
           if (spatial == none) {
             if (hits.size() == 1)
@@ -2313,8 +2438,6 @@ class Loader {
           by_guid(link);
         }
 
-        // A shortcut does not map its ancestors. Reconstruct a complete
-        // structural chain separately when the saved parent is still absent.
         const bool shortcut = entry.state == 2 || entry.state == 3;
         const bool retry = shortcut && p.parent && links[p.parent].path == none;
         if ((!shortcut || retry) && entry.evidence != E::displaced &&
@@ -2322,46 +2445,72 @@ class Loader {
           Id best = none;
           double score = 0;
           uint8_t state = 6;
-          const bool restrict_chain = spatial != none;
-          // An incomplete path can supply its deepest resolved prefix.
-          // Never put the prefix into the missing terminal's own slot.
-          Id tip = link;
-          while (tip && chains[tip].empty()) {
+          bool first_near = false;
+          const bool restricted = spatial != none;
+          size_t depth = stack.size() - 1;
+          while (depth && stack[depth].paths.empty()) {
             path_budget(1);
-            tip = saved[tip].parent;
+            --depth;
           }
-          for (Id k : chains[tip]) {
-            path_budget(1);
-            if (restrict_chain && k != spatial)
-              continue;
-            auto ratio = similarity(p, k, false, tip != link);
-            if (!ratio) {
-              if (!shortcut && tip == link)
-                entry.evidence = E::unavailable;
-              continue;
-            }
-            double value = *ratio;
-            if (restrict_chain || !(saved[tip].flags & 256))
-              value += .001;
-            if (best != none && (score <= 1. - tolerance || value > score ||
-                                 (!restrict_chain && value > 1. - tolerance)))
-              state = 5;
-            if (best == none || value > score) {
-              best = k;
+          if (depth) {
+            const auto &level = stack[depth];
+            const bool prefix = level.link != link;
+            for (Id i = 0; i < level.paths.size(); ++i) {
+              path_budget(1);
+              if (restricted && i != spatial)
+                continue;
+              auto ratio = similarity(p, level.paths[i].path, false, prefix);
+              if (!ratio) {
+                if (!shortcut && !prefix)
+                  entry.evidence = E::unavailable;
+                continue;
+              }
+              double value = *ratio;
+              if (restricted || !(saved[level.link].flags & 256))
+                value += .001;
+              const bool close = !restricted && value > 1. - tolerance;
+              if (best == none) {
+                first_near = close;
+                state = 4;
+              } else {
+                if (state == 4 && (!first_near || value > score || close))
+                  state = 5;
+                if (value <= score)
+                  continue;
+                if (!first_near && close)
+                  state = 4;
+              }
+              best = i;
               score = value;
               if (value > 1.001 - tolerance) {
                 state = 1;
                 break;
               }
-              if (state == 6)
-                state = 4;
             }
           }
           if (best != none) {
-            for (Id i = tip, k = best; i; i = saved[i].parent) {
+            // Learn the winning chain before reverse-claim arbitration.
+            // GUID and fragment-only shortcuts do not train the history.
+            for (size_t j = depth; j; --j) {
               path_budget(1);
-              assign(i, k, link, E::structure, state, score);
-              k = m.paths[k].parent;
+              const auto &level = stack[j];
+              const auto &winner = level.paths[best];
+              const auto i = level.link;
+              if (winner.slot != none && saved[i].sibling >= 0) {
+                auto &history = stack[j - 1].history;
+                path_budget(1 + history.pairs.size());
+                history.record(Id(saved[i].sibling), winner.slot, state);
+                if (level.paths.size() > 1 && j + 1 < stack.size())
+                  refresh = j;
+              }
+              assign(i, winner.path, link, E::structure, state, score);
+              auto &target = links[i];
+              if (target.via == link && target.evidence == E::structure) {
+                target.source_sibling = winner.slot;
+                target.sibling_order = winner.order;
+                target.guid_difference = winner.different;
+              }
+              best = winner.parent;
             }
           }
         }

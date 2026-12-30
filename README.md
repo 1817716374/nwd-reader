@@ -463,6 +463,10 @@ if (const auto *map = nwd::nwf_path_table(project, owner)) {
 
 For an in-range ID, inspect `map->links[id]`. The pair `node, path` identifies an occurrence and source path. An aggregate root carries only its project node. `via` identifies the saved link supplying the match, possibly a descendant. `score` ranks claims and `evidence` distinguishes unavailable, ambiguous and displaced targets. These estimated states are computed at load time. Diagnostics default to off and leave existing bindings unchanged. Missing references, converted 3DS geometry, singular frames and repeated identities can limit matching.
 
+对结构匹配，比较原始 `NwfPath::sibling` 和 `NwfPathMatch::source_sibling` 可发现同级顺序变化。后者为 `nwd::none` 时没有可用的子序号。`sibling_order` 说明该位置是由同一父组的历史偏移推算、直接按保存序号找到，还是在后续遍历中找到。多个候选同分时，遍历顺序会影响结果。`guid_difference` 为真表示匹配路径中至少有一个多字段节点的 GUID 与保存值不同。即使状态为 1，也应复核此类关联。
+
+For a structural match, compare `NwfPath::sibling` with `NwfPathMatch::source_sibling` to detect reordered children. The latter is `nwd::none` when no child slot is available. `sibling_order` indicates whether the slot came from a previous offset under the same parent, the saved ordinal or a later search step. Traversal order can break ties. A true `guid_difference` flags a different GUID on a mixed-field node along the matched path. Review these associations even for state 1.
+
 `single_path_state` 处理单个状态。`filter_path_states` 按请求顺序处理列表并返回保留位置和汇总状态。现代模式丢弃 6，模式位 `1` 还会丢弃 5。旧版 `freedom_2013` 仅接受旧版状态 0–5，列表丢弃 5，模式位 `2` 另丢弃 4。请勿将上表直接传给旧版过滤器。
 
 Use `single_path_state` for a single state. `filter_path_states` returns retained positions and an aggregate state. Modern lists drop 6 and also drop 5 when mode bit `1` is set. The `freedom_2013` profile expects legacy input states 0–5. Its lists drop 5 and also drop 4 with mode bit `2`. Do not feed modern projections into the legacy filter.

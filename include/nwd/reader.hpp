@@ -4279,12 +4279,21 @@ enum class NwfPathEvidence {
   unavailable, null_root, aggregate, structure, fragments_and_bounds, guid,
   ambiguous, unmatched, displaced
 };
+// Priority of the chosen child within its source group, before scoring.
+// "deferred" denotes a slot already paired with a different saved ordinal.
+enum class NwfSiblingOrder : uint8_t {
+  unavailable, predicted, saved, previous, lower, upper, interval, remaining,
+  deferred
+};
 struct NwfPathMatch {
   NwfPathEvidence evidence = NwfPathEvidence::unavailable;
   Id node = none, path = none; // model occurrence and source path
   Id via = none; // saved link supplying this result (may be a descendant)
   uint8_t state = 6; // conservative projection, unavailable also maps to 6
   double score = 0; // arbitration score, not a confidence or probability
+  Id source_sibling = none; // original child vector order, structural results only
+  NwfSiblingOrder sibling_order = NwfSiblingOrder::unavailable;
+  bool guid_difference = false; // different GUID on this structural prefix
 };
 struct NwfPathTable {
   Id owner = none;
