@@ -36,6 +36,7 @@ struct PrimitiveElement {
 class PrimitiveView {
   uint32_t type_ = 0;
   Id count_ = 0;
+  StripEncoding encoding_;
   std::span<const float> xyz_;
   std::span<const Id> positions_, lengths_, indices_;
   const AttributeArray *uv_ = nullptr, *normal_ = nullptr, *color_ = nullptr;
@@ -51,7 +52,9 @@ public:
   std::span<const float> coordinates() const noexcept { return xyz_; }
   std::span<const Id> coordinate_indices() const noexcept { return positions_; }
   std::span<const Id> strip_lengths() const noexcept { return lengths_; }
-  // Empty for implicit strip streams. Unused shared suffixes are excluded.
+  StripEncoding strip_encoding() const noexcept { return encoding_; }
+  // Implicit sources may have a compatibility vector or an empty span.
+  // Shared suffixes are excluded. Use strip_encoding() for wire presence.
   std::span<const Id> strip_indices() const noexcept { return indices_; }
   const AttributeArray *uv() const noexcept { return uv_; }
   const AttributeArray *normal() const noexcept { return normal_; }

@@ -1012,6 +1012,10 @@ void inspect_geometry(const nwd::Geometry &geometry) {
 }
 ```
 
+- `Geometry::strip_encoding` 和 `PrimitiveView::strip_encoding()` 保留带长与索引的存储方式。用 `implicit()` 判断是否按顶点槽顺序取值。`Indices::absent` 表示没有索引字段，其他编码下 `saved_index_count == 0` 表示字段为空。显式写入的顺序索引仍按显式索引处理。
+- `Geometry::strip_encoding` and `PrimitiveView::strip_encoding()` describe how strip lengths and indices were stored. Check `implicit()` for implicit vertex order. `Indices::absent` means the field was omitted. For other encodings, `saved_index_count == 0` means it was empty. Explicit sequential indices remain explicit.
+- 场景读取默认展开隐式索引。设置 `options.expand_implicit_strip_indices = false`（工程使用 `project_options.reader.expand_implicit_strip_indices = false`）可让这些带的 `strip_indices` 保持为空，直接用 `PrimitiveView` 遍历或用 `triangle_indices()` 生成三角形。单条记录接口 `decode_primitive_record()` 仍展开索引。
+- Scene reads expand implicit indices by default. Set `options.expand_implicit_strip_indices = false` or `project_options.reader.expand_implicit_strip_indices = false` to leave `strip_indices` empty for those strips. Traverse them with `PrimitiveView` or generate triangles with `triangle_indices()`. The standalone `decode_primitive_record()` still expands implicit indices.
 - 对每份共享几何构造一次 `PrimitiveView`。也可传入带图元的 `GeometryObjectView`，直接读取共享数组的有效前缀。视图借用源数据，请保持源对象存活且不修改。遍历无需展开索引数组，位置保留几何局部坐标。项目放置使用 `project_world_matrix()`。
 - Build one `PrimitiveView` per shared geometry. It also accepts a `GeometryObjectView` with a primitive and uses the active prefix of shared arrays. Keep the borrowed source alive and unchanged. Traversal needs no expanded index buffer. Positions are local to the geometry. Use `project_world_matrix()` for placement.
 - 类型 94、95、96 分别返回三角形、线段和点。`ordinal` 从零计数，保留带内重复项，三角形已按奇偶顺序调整绕向。`strip` 是带号，点集使用 `none`。`offset` 是带内起始位置或点序号。`repeated_slot` 与 `repeated_position_index` 分别判断顶点槽和位置索引重复。后者用于复现 `triangle_indices()` 的过滤规则，无法判断共线或近似重合。

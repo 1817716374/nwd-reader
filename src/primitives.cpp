@@ -49,9 +49,10 @@ std::optional<CircularGeometry> circular_geometry(const Geometry &g) noexcept {
   return result;
 }
 PrimitiveView::PrimitiveView(const Geometry &g)
-    : type_(g.type), xyz_(g.coordinates), positions_(g.coordinate_indices),
+    : type_(g.type), encoding_(g.strip_encoding), xyz_(g.coordinates),
+      positions_(g.coordinate_indices),
       lengths_(g.strip_lengths), indices_(g.strip_indices) {
-  validate(false, false);
+  validate(indices_.empty() && encoding_.implicit(), false);
   for (const auto &a : g.attributes)
     attach(a);
 }
@@ -59,6 +60,7 @@ PrimitiveView::PrimitiveView(const GeometryObjectView &view) {
   require(view.primitive, "expected a primitive object");
   const auto &p = *view.primitive;
   type_ = p.type;
+  encoding_ = p.strip_encoding;
   if (view.coordinates) {
     xyz_ = view.coordinates->values;
     require(p.vertex_count <= view.coordinates->indices.size(),

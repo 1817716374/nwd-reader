@@ -750,6 +750,7 @@ public:
       auto &primitive = value.primitive;
       primitive.owner = index;
       primitive.type = 94;
+      primitive.strip_encoding.lengths = StripEncoding::Lengths::int32;
       primitive.coordinates = value.references[0];
       primitive.attributes = {value.references[3], value.references[1],
                               value.references[2]};
@@ -967,6 +968,7 @@ public:
         value.lengths = std::move(strips.lengths);
         value.indices = std::move(strips.indices);
         value.implicit_indices = strips.implicit_indices;
+        value.strip_encoding = strips.encoding;
         uint64_t used = 0;
         for (auto length : value.lengths)
           used += length;

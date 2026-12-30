@@ -1,12 +1,18 @@
 #include "internal.hpp"
 #include "geometry_stream.hpp"
+#include <type_traits>
 namespace nwd::detail {
-static std::vector<int32_t> indices(Cursor &r, uint32_t n) {
+template <class T = int32_t>
+static std::vector<T> indices(Cursor &r, uint32_t n,
+                              uint32_t limit = UINT32_MAX) {
   require(n <= 100000000, "index count limit");
-  std::vector<int32_t> out;
+  // Each command produces at most 64 entries. Reject impossible counts before
+  // allocating. Literals and back-references never advance the sequence.
+  require((n + 63) / 64 <= r.data.size() - r.pos, "truncated index commands");
+  std::vector<T> out;
   out.reserve(n);
-  int64_t highest = -1;
-  auto append = [&](int32_t x, size_t count) {
+  uint32_t next = 0;
+  auto append = [&](T x, size_t count) {
     if (count > n - out.size())
       r.fail("index run exceeds declared count");
     out.insert(out.end(), count, x);
@@ -15,8 +21,10 @@ static std::vector<int32_t> indices(Cursor &r, uint32_t n) {
     unsigned t = r.byte();
     if (t < 64) {
       require(t + 1 <= n - out.size(), "sequential run overrun");
+      if constexpr (std::is_unsigned_v<T>)
+        require(next + t < limit, "geometry index outside palette");
       for (unsigned j = 0; j <= t; ++j)
-        out.push_back(static_cast<int32_t>(++highest));
+        out.push_back(static_cast<T>(next++));
     } else if (t < 128) {
       unsigned d = t - 64;
       require(d && d <= out.size(), "invalid short index back-reference");
@@ -24,38 +32,28 @@ static std::vector<int32_t> indices(Cursor &r, uint32_t n) {
     } else if (t < 192) {
       require(!out.empty(), "repeat without previous index");
       append(out.back(), t - 127);
-    } else if (t >= 0xd0 && t < 0xe0)
-      out.push_back(-static_cast<int32_t>(t - 0xd0 + 1));
-    else if (t >= 0xe0 && t < 0xf0) {
+    } else if (t >= 0xd0 && t < 0xe0) {
+      if constexpr (std::is_unsigned_v<T>)
+        r.fail("geometry index outside palette");
+      else
+        out.push_back(-static_cast<int32_t>(t - 0xd0 + 1));
+    } else if (t >= 0xe0 && t < 0xf0) {
       unsigned d = (t - 0xe0) * 256 + r.byte();
       require(d && d <= out.size(), "invalid long index back-reference");
       out.push_back(out[out.size() - d]);
-    } else if (t == 0xf0) {
-      uint32_t v = r.byte();
-      v = (v << 8) | r.byte();
-      out.push_back(static_cast<int32_t>(v));
-    } else if (t == 0xf1) {
+    } else if (t == 0xf0 || t == 0xf1) {
       uint32_t v = 0;
-      for (int j = 0; j < 4; ++j)
+      const int bytes = t == 0xf0 ? 2 : 4;
+      for (int j = 0; j < bytes; ++j)
         v = (v << 8) | r.byte();
       require(v <= INT32_MAX, "literal index overflow");
-      out.push_back(static_cast<int32_t>(v));
+      if constexpr (std::is_unsigned_v<T>)
+        require(v < limit, "geometry index outside palette");
+      out.push_back(static_cast<T>(v));
     } else
-      r.fail("unsupported index opcode " + std::to_string(t));
+      r.fail("invalid index opcode " + std::to_string(t));
   }
   r.align(4);
-  return out;
-}
-static std::vector<uint32_t> unsigned_indices(Cursor &r, uint32_t n,
-                                              uint32_t limit) {
-  auto input = indices(r, n);
-  std::vector<uint32_t> out;
-  out.reserve(n);
-  for (auto x : input) {
-    require(x >= 0 && static_cast<uint32_t>(x) < limit,
-            "geometry index outside palette");
-    out.push_back(static_cast<uint32_t>(x));
-  }
   return out;
 }
 CoordinatePayload read_coordinate_payload(Cursor &r, bool raw,
@@ -135,36 +133,25 @@ CoordinatePayload read_coordinate_payload(Cursor &r, bool raw,
       out.indices[i] = i;
   } else {
     out.indices =
-        unsigned_indices(r, static_cast<uint32_t>(count), palette_count);
+        indices<uint32_t>(r, static_cast<uint32_t>(count), palette_count);
   }
   return out;
 }
-static std::vector<uint32_t> packed(Cursor &r, uint64_t limit) {
+static std::vector<uint32_t> packed(Cursor &r, uint64_t limit,
+                                    StripEncoding &encoding, uint32_t groups) {
   uint32_t bits = r.byte(), count = r.u32();
   require(bits <= 32, "invalid packed bit width");
   require(count <= limit, "packed array resource limit");
+  encoding.packed_length_bits = static_cast<uint8_t>(bits);
+  encoding.packed_length_count = count;
   size_t nw = (static_cast<uint64_t>(bits) * count + 31) / 32;
   auto raw = r.raw(nw * 4);
-  std::vector<uint32_t> words(nw);
-  if (nw)
-    std::memcpy(words.data(), raw.data(), raw.size());
-  std::vector<uint32_t> out(count);
-  if (!bits)
-    return out;
-  for (uint64_t i = 0; i < count; ++i) {
-    uint64_t bit = i * bits;
-    size_t w = bit / 32;
-    unsigned shift = static_cast<unsigned>(bit % 32);
-    uint64_t mask = bits == 32 ? UINT32_MAX : ((1ull << bits) - 1);
-    uint64_t v = words[w];
-    if (shift + bits <= 32)
-      v >>= (32 - shift - bits);
-    else {
-      v = (v << 32) | words[w + 1];
-      v >>= (64 - shift - bits);
-    }
-    out[i] = static_cast<uint32_t>(v & mask);
-  }
+  // Consume the full wire array, materialize only the active prefix.
+  require(count >= groups, "strip length palette too small");
+  std::vector<uint32_t> out(groups);
+  if (bits)
+    for (uint64_t i = 0; i < groups; ++i)
+      out[i] = packed_bits(raw, i * bits, bits);
   return out;
 }
 GeometryStripPayload read_geometry_strips(Cursor &r, uint32_t type,
@@ -174,8 +161,9 @@ GeometryStripPayload read_geometry_strips(Cursor &r, uint32_t type,
                                           bool retain_unused_entries) {
   require(type == 94 || type == 95, "invalid strip geometry type");
   const bool narrow = context.version >= 75;
-  auto count = [&](bool compressed) {
+  auto count = [&](bool compressed, int32_t &saved) {
     const int64_t value = r.read<int32_t>();
+    saved = static_cast<int32_t>(value);
     require(compressed || value >= 0, "negative raw strip count");
     const auto n = uint64_t(value < 0 ? -value : value);
     require(n <= max_entries && n <= 100000000, "strip array resource limit");
@@ -200,27 +188,32 @@ GeometryStripPayload read_geometry_strips(Cursor &r, uint32_t type,
   };
   GeometryStripPayload out;
   const bool compressed_lengths = (context.compression.flags & 0x10) != 0;
-  const auto groups = count(compressed_lengths);
+  auto &encoding = out.encoding;
+  using L = StripEncoding::Lengths;
+  using I = StripEncoding::Indices;
+  int32_t saved_groups = 0;
+  const auto groups = count(compressed_lengths, saved_groups);
+  encoding.negative_length_count = saved_groups < 0;
+  encoding.lengths =
+      compressed_lengths ? L::packed : narrow ? L::uint16 : L::int32;
   if (compressed_lengths) {
-    out.lengths = packed(r, max_entries);
-    // Native length readers copy the first `groups` values; their reduced
-    // palette path ultimately fails its bounds check. Do not invent mapping.
-    require(out.lengths.size() >= groups, "strip length palette too small");
-    out.lengths.resize(groups);
+    out.lengths = packed(r, max_entries, encoding, groups);
   } else {
     out.lengths = raw(groups);
   }
   if (type == 94 && context.version >= 20) {
     const bool compressed_indices = (context.compression.flags & 0x20) != 0;
-    const auto n = count(compressed_indices);
+    encoding.indices =
+        compressed_indices ? I::commands : narrow ? I::uint16 : I::int32;
+    const auto n = count(compressed_indices, encoding.saved_index_count);
     if (n) {
       out.implicit_indices = false;
       out.indices =
           compressed_indices
-              ? unsigned_indices(
+              ? indices<uint32_t>(
                     r, n, retain_unused_entries ? UINT32_MAX : vertex_count)
               : raw(n);
-      if (!retain_unused_entries)
+      if (!compressed_indices && !retain_unused_entries)
         for (auto index : out.indices)
           require(index < vertex_count, "strip index outside vertex array");
     }
@@ -513,9 +506,11 @@ static Geometry geometry_record(std::span<const uint8_t> data,
   standalone.compression.flags = raw_strips ? 0 : 0x30;
   auto strips = read_geometry_strips(r, g.type, context ? *context : standalone,
                                      n, max_entries);
+  g.strip_encoding = strips.encoding;
   g.strip_lengths = std::move(strips.lengths);
   g.strip_indices = std::move(strips.indices);
-  if (strips.implicit_indices) {
+  if (strips.implicit_indices &&
+      (!limits || limits->expand_implicit_strip_indices)) {
     g.strip_indices.resize(n);
     for (uint32_t j = 0; j < n; ++j)
       g.strip_indices[j] = j;
@@ -586,17 +581,24 @@ std::vector<uint32_t> triangle_indices(const Geometry &g) {
   uint64_t total = 0;
   for (auto n : g.strip_lengths)
     total += n;
-  detail::require(total == g.strip_indices.size(),
+  const bool implicit = g.strip_indices.empty() && g.strip_encoding.implicit();
+  const auto count =
+      implicit ? g.coordinate_indices.size() : g.strip_indices.size();
+  detail::require(total == count && count < none,
                   "strip lengths do not cover indices");
-  for (auto index : g.strip_indices)
+  const auto slot = [&](size_t i) {
+    return implicit ? static_cast<Id>(i) : g.strip_indices[i];
+  };
+  for (size_t i = 0; i < count; ++i) {
+    const auto index = slot(i);
     detail::require(index < g.coordinate_indices.size() &&
                         g.coordinate_indices[index] < g.coordinates.size() / 3,
                     "triangle vertex outside coordinate palette");
+  }
   size_t p = 0;
   for (auto n : g.strip_lengths) {
     for (uint32_t j = 0; j + 2 < n; ++j) {
-      uint32_t a = g.strip_indices[p + j], b = g.strip_indices[p + j + 1],
-               c = g.strip_indices[p + j + 2];
+      uint32_t a = slot(p + j), b = slot(p + j + 1), c = slot(p + j + 2);
       if (j % 2)
         std::swap(a, b);
       if (g.coordinate_indices[a] != g.coordinate_indices[b] &&
@@ -675,7 +677,7 @@ void read_geometry(Model &model, std::span<const uint8_t> file, const Chunk &c,
             context
                 ? contextual_record(data, *context, o.normal_bits, limit, &o)
                 : geometry_record(data, bits, raw, raw, nullptr, limit,
-                                  wire_version, use_shared_nodes);
+                                  wire_version, use_shared_nodes, &o);
       } catch (const Error &e) {
         throw Error("record " + std::to_string(i + 1) + ": " + e.what());
       }

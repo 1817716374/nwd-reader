@@ -312,7 +312,8 @@ void project_inline_model(Model &model, uint32_t version,
     for (auto count : p.lengths)
       used += count;
     require(used <= options.max_objects, "inline primitive index limit");
-    budget(static_cast<size_t>(used), sizeof(uint32_t));
+    if (!p.implicit_indices || options.expand_implicit_strip_indices)
+      budget(static_cast<size_t>(used), sizeof(uint32_t));
     for (Id attribute : p.attributes)
       if (attribute != none) {
         const auto &a = owned(arena.attributes, attribute).data;
@@ -369,14 +370,17 @@ void project_inline_model(Model &model, uint32_t version,
       g.coordinate_quantization = coordinates.quantization;
     } else
       require(p.vertex_count == 0, "inline vertices without coordinates");
+    g.strip_encoding = p.strip_encoding;
     g.strip_lengths = p.lengths;
     size_t used = 0;
     for (auto length : p.lengths)
       used += length;
     if (p.implicit_indices) {
-      g.strip_indices.resize(used);
-      for (size_t j = 0; j < used; ++j)
-        g.strip_indices[j] = static_cast<uint32_t>(j);
+      if (options.expand_implicit_strip_indices) {
+        g.strip_indices.resize(used);
+        for (size_t j = 0; j < used; ++j)
+          g.strip_indices[j] = static_cast<uint32_t>(j);
+      }
     } else {
       require(used <= p.indices.size(), "inline strip index prefix");
       g.strip_indices.assign(p.indices.begin(), p.indices.begin() + used);

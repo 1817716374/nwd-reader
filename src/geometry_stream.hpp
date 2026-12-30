@@ -151,6 +151,7 @@ struct GeometryStripPayload {
   // No serialized indices before version20, for lines, or for an empty index
   // array. Keep that fact separate from the derived sequential vertex list.
   bool implicit_indices = true;
+  StripEncoding encoding;
 };
 
 GeometryStripPayload read_geometry_strips(Cursor &, uint32_t type,

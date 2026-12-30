@@ -43,6 +43,9 @@ struct Options {
   uint64_t max_objects = 20000000;
   // Unknown by default. Test one consistent combination per NWF path.
   std::optional<InlineDisplayOptions> inline_display;
+  // Keep the compatibility index vector by default. When false, omit
+  // derived 0..n-1 strip indices. Explicit indices are always retained.
+  bool expand_implicit_strip_indices = true;
 };
 struct Chunk {
   std::string name;
@@ -1044,6 +1047,20 @@ struct BillboardFields {
   // Only standalone page roots own this graph. Nested objects borrow it.
   std::shared_ptr<const ObjectGraph> record_graph;
 };
+// Original strip framing, independent of the projected index vector.
+struct StripEncoding {
+  enum class Lengths : uint8_t { absent, int32, uint16, packed };
+  enum class Indices : uint8_t { absent, int32, uint16, commands };
+  Lengths lengths = Lengths::absent;
+  Indices indices = Indices::absent;
+  uint8_t packed_length_bits = 0;
+  bool negative_length_count = false;
+  uint32_t packed_length_count = 0; // includes unused packed entries
+  int32_t saved_index_count = 0; // signed wire value, before prefix selection
+  constexpr bool implicit() const noexcept {
+    return lengths != Lengths::absent && saved_index_count == 0;
+  }
+};
 struct Geometry {
   uint32_t type = 0, flags = 0;
   std::string text;
@@ -1058,6 +1075,7 @@ struct Geometry {
   std::shared_ptr<const TextGeometryFields> text_fields;
   std::shared_ptr<const BillboardFields> billboard; // type 101
   std::shared_ptr<const PlotGeometryFields> plot; // types 172 and 175
+  StripEncoding strip_encoding;
 };
 struct GeometrySpecialObject {
   Id owner = none;
@@ -1082,6 +1100,7 @@ struct GeometryPrimitiveObject {
                                none}; // serialized UV, normal, color
   std::vector<uint32_t> lengths, indices;
   bool implicit_indices = true;
+  StripEncoding strip_encoding;
 };
 struct GeometryReferenceObject;
 struct GeometryShapeObject;
