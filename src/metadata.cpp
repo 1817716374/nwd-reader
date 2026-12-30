@@ -428,6 +428,56 @@ class GraphReader {
     graph.animation_objects[slot] = std::move(out);
   }
 
+  // Track identities only while reading an inline object stream. The same
+  // subtree may appear on several expanded paths but its body is read once.
+  std::vector<Id> spatial_parents;
+  void check_inline_parent(Id object, Id owner, Id child, size_t offset) {
+    auto &report = *graph.legacy_spatial_attachments;
+    if (!report.first_conflict && object < spatial_parents.size() &&
+        spatial_parents[object] != none)
+      report.first_conflict = LegacySpatialConflict{
+          object, spatial_parents[object], owner, child, offset};
+  }
+  void attach_inline(Id object, Id owner) {
+    auto &report = *graph.legacy_spatial_attachments;
+    if (report.first_conflict)
+      return;
+    if (object >= spatial_parents.size())
+      spatial_parents.resize(size_t(object) + 1, none);
+    auto &first = spatial_parents[object];
+    if (first == none) {
+      first = owner;
+      ++report.distinct_objects;
+    } else {
+      ++report.delayed_reuses;
+    }
+  }
+  void inline_spatial_children(Object &o, Id owner) {
+    if (!graph.legacy_spatial_attachments)
+      graph.legacy_spatial_attachments.emplace();
+    const auto n = count();
+    // A non-null child needs at least a reference token and an object ID.
+    require(n <= (r.data.size() - r.pos) / 8, "truncated legacy spatial list");
+    o.children.reserve(n);
+    for (Id j = 0; j < n; ++j) {
+      r.align(4);
+      const auto offset = r.pos;
+      const auto child = object();
+      require(child != none, "null legacy spatial child");
+      const auto type = graph.objects[child].type;
+      require(o.type == 2 ? type == 13 : type == 1 || type == 2 || type == 13,
+              "legacy spatial child type");
+      check_inline_parent(child, owner, j, offset);
+      // A group constructs a one-shape leaf before reading its next child.
+      if (o.type == 1 && type == 13)
+        attach_inline(child, owner);
+      o.children.push_back(child);
+    }
+    // SetChildren runs once after the whole list. No second parent check.
+    for (const Id child : o.children)
+      if (o.type == 2 || graph.objects[child].type != 13)
+        attach_inline(child, owner);
+  }
   Id spatial_child(Id parent_tag) {
     require(++depth < 512, "spatial child recursion limit");
     struct Guard {
@@ -979,19 +1029,8 @@ public:
     case 2: {
       if (version >= 28)
         spatial_child_list(index);
-      else {
-        auto n = count();
-        o.children.reserve(n);
-        for (uint32_t j = 0; j < n; ++j) {
-          auto child = object();
-          require(child != none, "null legacy spatial child");
-          const auto type = graph.objects[child].type;
-          require(o.type == 2 ? type == 13
-                              : type == 1 || type == 2 || type == 13,
-                  "legacy spatial child type");
-          o.children.push_back(child);
-        }
-      }
+      else
+        inline_spatial_children(o, index);
       break;
     }
     case 13: {
@@ -1189,8 +1228,10 @@ public:
                       graph.objects[o.class_name].type == 52,
                   "old geometry class name type");
         }
-      } else if (!(root_partition && id == 100 && o.type == 32 &&
+      } else if (!(root_partition && depth == 1 && o.type == 32 &&
                    version >= 28)) {
+        // Only the stream root has a separate logical hierarchy. A nested
+        // partition still carries children even if its wire ID is 100.
         n = count();
         o.children.reserve(n);
         for (uint32_t j = 0; j < n; ++j)
@@ -1211,11 +1252,18 @@ public:
           legacy.emplace();
           legacy->owner = index;
           legacy->path_links_ready_offset = r.pos;
+          if (!graph.legacy_spatial_attachments)
+            graph.legacy_spatial_attachments.emplace();
           legacy->spatial_root = ref();
           const auto spatial = legacy->spatial_root.object;
           require(spatial == none || graph.objects[spatial].type == 1 ||
                       graph.objects[spatial].type == 2,
                   "legacy partition spatial root type");
+          if (spatial != none) {
+            check_inline_parent(spatial, index, none,
+                                *legacy->path_links_ready_offset);
+            attach_inline(spatial, index);
+          }
         }
         n = count();
         for (uint32_t j = 0; j < n; ++j)

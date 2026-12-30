@@ -503,6 +503,19 @@ const T *plot_fields(const ObjectGraph &graph, Id owner) noexcept {
   auto *p = plot_record(graph, owner);
   return p ? std::get_if<T>(&p->fields) : nullptr;
 }
+// Inline (wire 0..27) spatial references use graph-local Object IDs.
+// For direct shapes, owner names the saved group, not its implicit leaf.
+struct LegacySpatialConflict {
+  Id object = none, first_owner = none, owner = none;
+  Id child = none; // index in owner.children, or none for a partition root
+  uint64_t stream_offset = 0; // object token in the decoded containing stream
+};
+struct LegacySpatialAttachments {
+  // Completed attachments before the first failed parent check. A delayed
+  // attachment may reuse an object checked before its first parent was set.
+  uint64_t distinct_objects = 0, delayed_reuses = 0;
+  std::optional<LegacySpatialConflict> first_conflict;
+};
 struct LegacyElementCopy;
 struct ObjectGraph {
   std::vector<std::string> strings;
@@ -521,6 +534,9 @@ struct ObjectGraph {
   std::vector<LegacyNodeRecord> legacy_nodes; // version0, associate by owner ID
   std::vector<PlotRecord> plot_records; // sparse, ordered by owner ID
   std::vector<LegacyElementCopy> legacy_element_copies; // sorted by owner
+  // Present when the reader encountered an inline spatial list or root.
+  // An attachment conflict does not remove records or change object IDs.
+  std::optional<LegacySpatialAttachments> legacy_spatial_attachments;
 };
 struct Path {
   Id parent = none, object = none;

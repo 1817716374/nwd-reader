@@ -8,6 +8,9 @@
 
 namespace nwd::detail {
 
+// Shared by separate spatial blocks and tagged metadata child lists.
+bool bind_native_fragment_slots(const Model &, uint32_t, SpatialHierarchy &);
+
 struct FragmentAffine {
   double linear[3][3]{};
   double translation[3]{};

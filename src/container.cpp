@@ -174,8 +174,10 @@ std::optional<std::array<double, 6>> native_fragment_bounds(
   return transformed;
 }
 
-bool bind_native_fragment_slots(const Model &model, uint32_t version,
-                                SpatialHierarchy &tree) {
+} // namespace
+
+bool detail::bind_native_fragment_slots(const Model &model, uint32_t version,
+                                        SpatialHierarchy &tree) {
   tree.fragment_instances.clear();
   tree.fragment_slots_verified = false;
   if (version < 28 || version > 448 || model.inline_projection ||
@@ -224,7 +226,6 @@ bool bind_native_fragment_slots(const Model &model, uint32_t version,
   tree.fragment_mapping_diagnostic.clear();
   return true;
 }
-} // namespace
 
 struct Document::Impl {
   Options options;
@@ -821,7 +822,7 @@ Scene Document::read_scene_impl(std::optional<std::string_view> selected) const 
         // Only expose the slot mapping when the full input sequence
         // survives the native bounds checks and every slot is in range.
         tree->associations_verified = true;
-        bind_native_fragment_slots(model, version(), *tree);
+        detail::bind_native_fragment_slots(model, version(), *tree);
       }
       if (!tree->associations_verified) {
         b.status = ProductStatus::partial;

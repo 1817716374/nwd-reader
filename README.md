@@ -1877,6 +1877,34 @@ void check_attachments(const nwd::Scene& scene, nwd::Id model,
 }
 ```
 
+### 内联空间树和元数据子表 / Inline trees and metadata child lists
+
+格式版本 0–27 的 `model.graphs[0].legacy_spatial_attachments` 按原始读取顺序记录挂接情况。静态叶和组在子表结束时统一挂接，组直接引用的形状及分区根会立即挂接。`delayed_reuses` 统计延迟挂接时已获得父项的对象被再次挂接的次数。共享子树只读取一次。遇到冲突时，`first_conflict` 保留对象号、首次和本次所属对象号、子项索引及解压后流内的字节偏移。对象号均为当前图的索引，分区根的 `child` 为 `nwd::none`。
+
+For wire versions 0–27, `model.graphs[0].legacy_spatial_attachments` records parent checks in read order. Static lists attach their children at the end, except for shapes directly wrapped by a group. Partition roots also attach immediately. `delayed_reuses` counts attachments of previously checked objects that have since acquired a parent. Reusing a subtree does not replay its children. The first conflict identifies the object, first and current owners, child index and byte offset in the decoded stream. Object IDs are graph-local. A partition root has `child == nwd::none`.
+
+格式版本 28 起，启用 `Options::metadata` 后，可按需索引分区、逻辑树和属性页中的空间子表。每张表的根通过 `list_owner` 指向当前图的 `objects`，其余节点通过 `spatial_child` 指向 `spatial_children`。槽位按所属模型的片段表校验。校验失败时保留原槽号，实例和路径为 `nwd::none`，原因见 `mapping_diagnostic()`。挂接检查只覆盖当前图，无法推断其他流的运行时挂接状态。
+
+From wire version 28, enable `Options::metadata` to index tagged spatial lists in the partition, logical hierarchy and property pages on demand. Each list root references `objects` through `list_owner`. Other occurrences reference `spatial_children` through `spatial_child`. Slots are checked against the owning model's fragment table. If validation fails, the raw slot survives, instance and path are `nwd::none`, and `mapping_diagnostic()` explains the failure. Parent checks are local to this graph and exclude runtime state from other streams.
+
+```cpp
+#include <nwd/spatial.hpp>
+
+template<class Emit>
+void visit_spatial_lists(const nwd::Scene& scene, nwd::Id model, Emit emit) {
+    const auto& graphs = scene.models.at(model).graphs;
+    for (nwd::Id g = 0; g < graphs.size(); ++g) {
+        if (graphs[g].spatial_child_lists.empty()) continue;
+        auto index = nwd::SpatialIndex::for_graph(scene, model, g);
+        for (nwd::Id i = 0; i < index.size(); ++i) {
+            auto item = index.at(i);
+            if (item.is_fragment())
+                emit(g, item.spatial_child, item.slot, item.instance, item.path);
+        }
+    }
+}
+```
+
 ## 支持范围与错误处理
 
 产品数据通过 `Document::read_products()` 单独读取，也可设置 `Options.products = true`，从 `Scene.products` 或 `ProjectSource.products` 获取。它默认关闭，便于只读取模型数据的调用方控制耗时与内存。
