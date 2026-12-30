@@ -624,9 +624,17 @@ void inspect(const nwd::DwfxSheet& sheet, nwd::Id visual) {
 
 Call `auto text = nwd::dwfx_text(sheet);` once per shared sheet when needed. Each font entry is read once per query. `text.runs` parallels `sheet.glyphs`. Check `run.status` before using `run.first` and `run.count` to access code points, glyph IDs, advances, left bearings, pair adjustments and available TrueType boxes in `text.glyphs`. Glyph zero marks a missing character. A nonzero `run.missing` leaves `design_bounds` empty.
 
-`origin` 和 `anchor` 分别是以纸张中心为原点的基线起点与 ePlot 对齐点。对齐宽度包含左侧边距。`design_bounds` 使用字体设计单位，以左侧基线起点为原点，Y 轴向上。它计入受支持的水平 `kern` 字偶间距。当前支持 Unicode `cmap` 格式 4 和 12。带显式 `Indices`、非零双向级别或侧排的文字保留原始 XML。查询不执行复杂文字整形、字体替换或样式模拟。
+`origin` 和 `anchor` 分别是以纸张中心为原点的基线起点与 ePlot 对齐点。对齐宽度包含左侧边距。`design_bounds` 使用字体设计单位，以左侧基线起点为原点，Y 轴向上。它计入受支持的水平 `kern` 字偶间距。当前支持 Unicode `cmap` 格式 4 和 12。仅对未指定 `Indices` 的从左到右水平文字计算 `anchor` 和 `design_bounds`，两者使用模拟样式前的字体度量。
 
-`origin` and `anchor` give the baseline start and ePlot alignment point in centered paper coordinates. Alignment width includes left bearings. `design_bounds` uses font units from the left baseline origin with positive Y up, including supported horizontal `kern` pairs. Unicode `cmap` formats 4 and 12 are supported. Runs with explicit `Indices`, nonzero bidi levels or sideways layout remain available through XML. The query does not perform complex shaping, font substitution or style simulation.
+`origin` and `anchor` give the baseline start and ePlot alignment point in centered paper coordinates. Alignment width includes left bearings. `design_bounds` uses font units from the left baseline origin with positive Y up, including supported horizontal `kern` pairs. Unicode `cmap` formats 4 and 12 are supported. For horizontal left-to-right runs without `Indices`, `anchor` and `design_bounds` use the original font metrics before style simulation.
+
+通过 `run.first_mapping` 和 `run.mapping_count` 读取 `text.mappings`，即使缺少字体也可以查到有效映射。每个字形保留所属簇的 UTF-16 区间和段内字形区间。连字可能对应多个字符，一个字符也可能拆成多个字形。缺少原文时 `first_unit` 为 `nwd::none`。簇无法对应单个 Unicode 标量时 `codepoint` 为 `nwd::none`。显式 `Indices` 中的宽度和偏移以百分之一 em 为单位，省略值与零值可区分。无效映射返回 `invalid_run`。
+
+Use `run.first_mapping` and `run.mapping_count` to access `text.mappings` even when the font is missing. Each glyph carries the UTF-16 range and run-relative glyph range of its cluster. A ligature can cover several characters, and one character can produce several glyphs. Without source text, `first_unit` is `nwd::none`. Clusters without a single Unicode scalar have `codepoint == nwd::none`. Explicit `Indices` widths and offsets use hundredths of an em. Omitted values remain distinct from zero. Invalid mappings report `invalid_run`.
+
+对 `ready` 段，`glyph.local_origin` 包含偏移，`glyph.local_advance` 是前进距离，两者均使用图元变换前的局部单位。奇数 `bidi_level` 向左前进，以右侧为原点。侧排字形以旋转前的顶部中心为原点。显式宽度优先。默认宽度计入模拟粗体的增量，侧排优先读取 `vmtx`。查询不替换字体，也不执行复杂文字整形或绘制。
+
+On `ready` runs, `glyph.local_origin` includes offsets and `glyph.local_advance` gives the pen distance, both in local units before visual transforms. Odd `bidi_level` values advance left from the right edge. Sideways glyphs use the top center before rotation. Explicit widths take precedence. Default widths account for simulated bold and prefer `vmtx` for sideways glyphs. The query performs no font substitution, complex shaping or rendering.
 
 从 `sheet.renditions[visual]` 的 `font_state` 和 `layer_change` 分别索引 `sheet.font_states` 和 `sheet.layers`，先排除 `nwd::none`。字体记录按字段继承。图层重用同一编号的既有名称，冲突时返回 `conflict`。`weight` 保存 W2X 逻辑线宽，XPS 的 `StrokeThickness` 可独立查询。
 

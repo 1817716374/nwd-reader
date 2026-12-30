@@ -164,13 +164,27 @@ struct DwfxFontMetrics {
   enum class Kerning { absent, horizontal, unsupported };
   Kerning kerning = Kerning::absent; // legacy kern table only
 };
+// One record per glyph. Members of a cluster share both ranges. Unit
+// offsets start after any leading XPS "{}" escape. first_unit is none
+// without source text. first_glyph is relative to this run's mapping slice.
+struct DwfxGlyphMapping {
+  Id first_unit = none, unit_count = 1, first_glyph = 0, glyph_count = 1;
+  Id glyph = none; // explicit font index, otherwise use the character map
+  uint32_t codepoint = none; // only when the cluster has one Unicode scalar
+  // Explicit XPS values in hundredths of an em. Omitted and zero differ.
+  std::optional<double> advance, u_offset, v_offset;
+};
 struct DwfxGlyphMetric {
-  uint32_t codepoint = 0;
+  uint32_t codepoint = 0;          // none if no single source scalar
   uint16_t glyph = 0, advance = 0; // glyph zero is the font's missing character
   int16_t left_bearing = 0, kern_before = 0;
   // TrueType glyph header box relative to its origin. Empty for spaces
   // or if the font has no supported outline table.
   std::optional<std::array<int16_t, 4>> box;
+  // XPS local origin with offsets applied (left, right for RTL, or top
+  // center for sideways runs) and unsigned pen increment in local units.
+  std::array<double, 2> local_origin{};
+  double local_advance = 0;
 };
 struct DwfxTextRun {
   enum class Status {
@@ -178,7 +192,8 @@ struct DwfxTextRun {
     missing_font,
     unsupported_font,
     invalid_font,
-    unsupported_run
+    unsupported_run,
+    invalid_run
   };
   enum class Align { unknown, left, center, right };
   Status status = Status::missing_font;
@@ -195,11 +210,20 @@ struct DwfxTextRun {
   // Union of glyph boxes in font units from the left baseline, Y up.
   // Uses horizontal kern pairs when available. No missing-glyph fallback.
   std::optional<std::array<int64_t, 4>> design_bounds;
+  // Mappings survive missing or unsupported fonts. Glyph metrics are
+  // available only on ready runs, in the same order as these mappings.
+  Id first_mapping = 0, mapping_count = 0;
+  uint32_t bidi_level = 0;
+  bool sideways = false, indexed = false;
+  double local_advance = 0; // total pen distance, before visual transforms
+  enum class Style { normal, bold, italic, bold_italic };
+  Style style = Style::normal;
 };
 struct DwfxText {
   std::vector<DwfxFontMetrics> fonts;
   std::vector<DwfxGlyphMetric> glyphs;
   std::vector<DwfxTextRun> runs; // parallel to sheet.glyphs
+  std::vector<DwfxGlyphMapping> mappings;
 };
 DwfxText dwfx_text(const DwfxSheet &, uint64_t max_glyphs = 4000000,
                    uint64_t max_font_bytes = 64ull << 20);
