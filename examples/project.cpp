@@ -1,6 +1,17 @@
 #include <nwd/reader.hpp>
 #include <nwd/studio.hpp>
 #include <iostream>
+static void print_record(const nwd::ModelRecord &record) {
+  using Scope = nwd::ModelRecordScope;
+  switch (record.scope) {
+  case Scope::geometry: std::cout << "geometry " << record.index; break;
+  case Scope::geometry_page: std::cout << "page " << record.index; break;
+  case Scope::metadata: std::cout << "graph " << record.index; break;
+  case Scope::shared_nodes: std::cout << "shared"; break;
+  }
+  if (record.object != nwd::none)
+    std::cout << " object " << record.object;
+}
 static const char *content_status(
     nwd::ExternalGeometryFile::ContentStatus status) {
   using Status = nwd::ExternalGeometryFile::ContentStatus;
@@ -136,8 +147,8 @@ static int run(const std::filesystem::path &file) {
         continue;
       const auto &model =
           project.sources[node.source].scene->models[node.model];
-      nwd::ModelIndex index(model); // Reuse for all structural-tree queries.
-      if (!project.sources[node.source].studio) {
+      if (!model.paths.empty() && !project.sources[node.source].studio) {
+        nwd::ModelIndex index(model);
         const auto boxes = nwd::logical_bounds(model, index);
         const auto &root = boxes.front().path;
         if (root.status == nwd::LogicalBoxStatus::available)
@@ -209,10 +220,18 @@ static int run(const std::filesystem::path &file) {
                 << r.archive << '/' << r.object << " " << r.property_name
                 << " = " << r.raw_path << " (" << r.status << ", "
                 << (r.bytes ? r.bytes->size() : 0) << " bytes)\n";
+    for (const auto &r : project.plot_resources) {
+      std::cout << "drawing source/model " << r.source << '/' << r.model << ' ';
+      print_record(r.record);
+      std::cout << " " << r.status << ", file bytes "
+                << (r.bytes ? r.bytes->size() : 0) << ", pixel bytes "
+                << (r.pixels ? r.pixels->size() : 0) << '\n';
+    }
     for (const auto &g : project.external_geometry_files) {
-      std::cout << "external source/model/geometry " << g.source << '/'
-                << g.model << '/' << g.geometry << ": " << g.reference->status
-                << ", content " << content_status(g.content_status);
+      std::cout << "external source/model " << g.source << '/' << g.model << ' ';
+      print_record(g.record);
+      std::cout << " " << g.reference->status << ", content "
+                << content_status(g.content_status);
       if (g.rcs && g.rcs_voxel != nwd::none) {
         const auto &voxel = g.rcs->index().voxels.at(g.rcs_voxel);
         std::cout << ", RCS voxel " << g.rcs_voxel << ", "

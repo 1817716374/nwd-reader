@@ -290,6 +290,7 @@ struct PlotTransform {
 struct PlotShape {
   uint32_t flag = 0;
   Reference transform, geometry;
+  bool is_transparent() const noexcept { return flag != 0; }
 };
 struct PlotRepresentation {
   Reference appearance;
@@ -298,6 +299,7 @@ struct PlotRepresentation {
 struct PlotAppearance {
   Reference viewport, canvas, style, font; // font only for 177
   std::optional<uint32_t> path_mode;
+  std::optional<uint32_t> fill_rule() const noexcept { return path_mode; }
 };
 struct PlotFigure {
   PlotLink style;
@@ -305,6 +307,8 @@ struct PlotFigure {
 };
 struct PlotFigureStyle {
   uint32_t flag = 0, filled = 0, polyline_connect_rule = 0;
+  bool is_closed() const noexcept { return flag != 0; }
+  bool is_filled() const noexcept { return filled != 0; }
 };
 struct PlotPathGeometry {
   uint32_t fill_rule = 0;
@@ -313,6 +317,7 @@ struct PlotPathGeometry {
 struct PlotConic {
   std::array<double, 2> center{};
   double radius = 0; // major radius for ellipses and arcs
+  // Arc start/end angles and conic rotation are in radians.
   std::optional<double> minor_radius, start_angle, end_angle, rotation;
   std::optional<uint32_t> sweep_direction;
   uint32_t stroked = 0;
@@ -344,6 +349,8 @@ struct PlotTextStyle {
   uint32_t sideways = 0, right_to_left = 0;
   std::optional<uint32_t> outline;
   PlotStyle style;
+  double em_height() const noexcept { return dimensions[0]; }
+  double character_spacing() const noexcept { return dimensions[1]; }
 };
 struct PlotPathStyle {
   PlotLink fill, stroke;
@@ -352,6 +359,7 @@ struct PlotPathStyle {
 struct PlotCanvas {
   uint32_t flag = 0;
   PlotStyle style;
+  bool anti_alias_edges() const noexcept { return flag != 0; }
 };
 struct PlotViewport {
   PlotMatrix transform;
@@ -362,11 +370,25 @@ struct PlotFont {
   int32_t parameter = 0, traits = 0;
   uint32_t weight = 0, charset = 0, pitch = 0, family = 0;
   std::optional<PlotLink> embedded;
+  int32_t point_size() const noexcept { return parameter; }
 };
 struct PlotEmbeddedFont {
   std::vector<uint8_t> bytes;
-  std::array<Id, 4> strings{}; // wire order; first two change order at 219
+  std::array<Id, 4> strings{none, none, none, none}; // wire order
   std::array<uint32_t, 3> parameters{};
+  // Before 219 the leading wide string was tested as a media type.
+  // The modern identifier is absent in those records.
+  bool legacy_layout = false;
+  Id font_type() const noexcept { return strings[legacy_layout ? 1 : 0]; }
+  Id identifier() const noexcept { return legacy_layout ? none : strings[1]; }
+  Id legacy_media_type() const noexcept {
+    return legacy_layout ? strings[0] : none;
+  }
+  Id canonical_name() const noexcept { return strings[2]; }
+  Id log_font_name() const noexcept { return strings[3]; }
+  uint32_t request_type() const noexcept { return parameters[0]; }
+  uint32_t privilege() const noexcept { return parameters[1]; }
+  uint32_t character_set_type() const noexcept { return parameters[2]; }
 };
 struct PlotStroke {
   Reference brush;
@@ -376,6 +398,17 @@ struct PlotStroke {
   PlotPairs dashes, variable_thickness;
   uint32_t adaptive_patterns = 0;
   double pattern_scale = 0;
+  uint8_t dash_end_cap() const noexcept { return caps & 3; }
+  uint8_t dash_start_cap() const noexcept { return (caps >> 2) & 3; }
+  uint8_t end_cap() const noexcept { return (caps >> 4) & 3; }
+  uint8_t start_cap() const noexcept { return caps >> 6; }
+  double dash_offset() const noexcept { return parameters[0]; }
+  double join_miter_limit() const noexcept { return parameters[1]; }
+  double join_miter_angle() const noexcept { return parameters[2]; }
+  double consistent_thickness() const noexcept { return parameters[3]; }
+  bool is_thickness_variable() const noexcept {
+    return !variable_thickness.empty();
+  }
 };
 struct PlotSolidBrush { PlotColor rgba{}; };
 struct PlotVertexColorBrush {};
@@ -386,8 +419,9 @@ struct PlotGradientStop {
 struct PlotGradient {
   PlotMatrix transform;
   double opacity = 0;
+  // Linear: start XY, end XY. Radial: center XY, gradient origin XY.
   std::array<double, 4> points{};
-  std::optional<std::array<double, 2>> radii;
+  std::optional<std::array<double, 2>> radii; // radial major, minor
   std::vector<PlotGradientStop> stops;
   uint32_t spread = 0;
 };
@@ -399,10 +433,17 @@ struct PlotHatch {
 struct PlotHatchPattern {
   std::array<double, 5> parameters{}; // spacing at index 3
   PlotPairs dashes;
+  std::array<double, 2> origin() const noexcept {
+    return {parameters[0], parameters[1]};
+  }
+  double angle() const noexcept { return parameters[2]; }
+  double spacing() const noexcept { return parameters[3]; }
+  double skew() const noexcept { return parameters[4]; }
 };
 struct PlotTile {
   PlotMatrix transform;
   double opacity = 0;
+  // Both source and destination store origin XY followed by size XY.
   std::array<double, 4> destination{};
   uint32_t mode = 0;
   double offset = 0;
@@ -413,9 +454,10 @@ struct PlotGeometryBrush {
   Reference resource;
 };
 struct PlotResource {
-  double parameter = 0;
+  double parameter = 0; // reserved value retained verbatim
   PlotPairs points;
   std::vector<Reference> shapes;
+  const PlotPairs &snap_points() const noexcept { return points; }
 };
 struct PlotImageHeader {
   uint32_t rows = 0, columns = 0, format = 0;
@@ -1004,7 +1046,7 @@ struct Geometry {
 };
 struct GeometrySpecialObject {
   Id owner = none;
-  Geometry data; // billboard101, text103, circle104, cylinder105 or external181
+  Geometry data; // 101, 103..105, drawing 172/175 or external 181
 };
 // Shared object records keep graph-local identity; no copied per-primitive
 // coordinate or attribute arrays. Owners and references index ObjectGraph.
@@ -4917,6 +4959,36 @@ struct ProjectFileReference {
   std::vector<Id> resource_blocks;
   std::optional<FileUrlClassification> protein_classification;
 };
+// IDs are local to one Model. A page index addresses Model::geometries,
+// a metadata index addresses Model::graphs. Shared nodes have no table index.
+enum class ModelRecordScope { geometry, geometry_page, metadata, shared_nodes };
+struct ModelRecord {
+  ModelRecordScope scope = ModelRecordScope::geometry;
+  Id index = none, object = none; // direct geometry has no graph object
+  bool operator==(const ModelRecord &) const = default;
+};
+// Borrowed. Returns null for direct geometry or an invalid graph/object.
+const ObjectGraph *record_graph(const Model &, ModelRecord) noexcept;
+const ExternalGeometry *external_descriptor(const Model &, ModelRecord) noexcept;
+
+struct PlotResourceFile {
+  Id source = none, model = none;
+  ModelRecord record;
+  enum class Kind { image, font } kind = Kind::image;
+  // Encoded file or font and raw pixels are independent. Neither replaces
+  // the other. Consult the image header for pixel format and row layout.
+  std::shared_ptr<const std::vector<uint8_t>> bytes, pixels;
+  std::shared_ptr<const ProjectFileReference> reference; // legacy filename
+  std::string status, diagnostic;
+};
+enum class PlotLinkField { figure_style, fill, stroke, text_brush, font };
+struct PlotLinkIssue {
+  Id source = none, model = none;
+  ModelRecord record;
+  PlotLinkField field = PlotLinkField::figure_style;
+  PlotLink link;
+  PlotLinkStatus status = PlotLinkStatus::unavailable;
+};
 struct ExternalGeometryFile {
   Id source = none, model = none, geometry = none;
   std::shared_ptr<const ProjectFileReference> reference;
@@ -4936,6 +5008,9 @@ struct ExternalGeometryFile {
     failed
   } content_status = ContentStatus::not_applicable;
   std::string diagnostic;
+  // geometry is a page or projected slot, or none for graph-only records.
+  // record identifies the exact descriptor, including nested page objects.
+  ModelRecord record;
 };
 struct TextureFile {
   Id source = none, model = none, asset = none;
@@ -5040,6 +5115,8 @@ struct Project {
   std::vector<NwfAppearanceCandidate> appearance_candidates;
   std::vector<NwfPathTable> nwf_path_tables; // global maps, sorted by owner
   std::vector<NwfPathTable> nwf_local_path_tables; // owner, domain, record
+  std::vector<PlotResourceFile> plot_resources;
+  std::vector<PlotLinkIssue> plot_link_issues;
 };
 // One dictionary lookup in one source layer. A hit with an empty list
 // explicitly clears that value. Different blocks are never merged by name.

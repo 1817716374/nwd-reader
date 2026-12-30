@@ -278,6 +278,7 @@ void GraphReader::plot(Object &o, Id index) {
   }
   case 117: {
     auto &f = value.emplace<PlotEmbeddedFont>();
+    f.legacy_layout = version < 219;
     bytes(f.bytes, r.u32());
     f.strings[0] = str();
     f.strings[1] = str();

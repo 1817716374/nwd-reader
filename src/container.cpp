@@ -555,6 +555,7 @@ Scene Document::read_scene() const {
         fields.exact();
         out.parsed_chunks[found->second] = true;
       }
+      std::optional<size_t> shared_page;
       if (inline_model) {
         const auto prefix = m.name.empty() ? "" : m.name + "\\";
         auto find_optional =
@@ -623,28 +624,42 @@ Scene Document::read_scene() const {
         const auto shared_name = m.name.empty()
                                      ? "LcOpNwdSharedNodes"
                                      : m.name + "\\LcOpNwdSharedNodes";
-        const bool use_shared = std::any_of(
-            out.chunks.begin(), out.chunks.end(),
-            [&](const Chunk &chunk) { return chunk.name == shared_name; });
-        auto page_context = geometry_context;
-        if (!page_context)
-          page_context.emplace();
-        page_context->version = version();
-        page_context->schemas = out.schemas;
-        page_context->use_shared_nodes = use_shared;
-        read_geometry(m, impl_->file, c, impl_->options,
-                      &*page_context, version(), use_shared);
+        for (size_t i = 0; i < out.chunks.size(); ++i)
+          if (out.chunks[i].name == shared_name) {
+            require(!shared_page, "duplicate shared-nodes chunk");
+            shared_page = i;
+          }
+        const bool use_shared = shared_page.has_value();
+        if (!geometry_context)
+          geometry_context.emplace();
+        auto &context = *geometry_context;
+        context.version = version();
+        context.paged = true;
+        context.schemas = out.schemas;
+        context.use_shared_nodes = use_shared;
+        read_geometry(m, impl_->file, c, impl_->options, &context, version(),
+                      use_shared);
+        context.geometry_record_count = static_cast<Id>(m.geometries.size());
       }
       size_t external_count = 0, invalid_attributes = 0;
+      size_t invalid_quantized_coordinates = 0;
+      auto inspect_graph = [&](const ObjectGraph &graph) {
+        if (!graph.geometry_arena)
+          return;
+        const auto &arena = *graph.geometry_arena;
+        for (const auto &item : arena.special)
+          external_count += bool(item.data.external);
+        for (const auto &a : arena.attributes)
+          invalid_attributes += !a.data.finite;
+        for (const auto &c : arena.coordinates)
+          if (c.quantization && !c.quantization->finite)
+            ++invalid_quantized_coordinates;
+      };
       for (auto &g : m.geometries) {
-        if (g.billboard && g.billboard->record_graph) {
-          const auto child = page_billboard_leaf(g);
-          if (child.special && child.special->external)
-            ++external_count;
-          for (const auto *attribute : child.attributes)
-            if (attribute && !attribute->finite)
-              ++invalid_attributes;
-        }
+        if (const auto *graph = page_graph(g))
+          inspect_graph(*graph);
+        if (g.coordinate_quantization && !g.coordinate_quantization->finite)
+          ++invalid_quantized_coordinates;
         for (const auto &a : g.attributes)
           if (!a.finite)
             ++invalid_attributes;
@@ -657,30 +672,31 @@ Scene Document::read_scene() const {
           g.external = std::move(e);
         }
       }
-      if (external_count)
-        out.warnings.push_back(
-            m.name + ": " + std::to_string(external_count) +
-            " external geometry descriptors retained; point/mesh coordinates "
-            "not decoded from external descriptors; schema properties and "
-            "bounds decoded");
       out.parsed_chunks[static_cast<size_t>(&c - out.chunks.data())] = true;
-      if (invalid_attributes)
-        out.warnings.push_back(m.name + ": " +
-                               std::to_string(invalid_attributes) +
-                               " vertex attribute arrays contain non-finite "
-                               "source values or decoded results; values "
-                               "retained and flagged");
-      size_t invalid_quantized_coordinates = 0;
-      for (const auto &g : m.geometries)
-        if (g.coordinate_quantization && !g.coordinate_quantization->finite)
-          ++invalid_quantized_coordinates;
-      if (invalid_quantized_coordinates)
-        out.warnings.push_back(
-            m.name + ": " + std::to_string(invalid_quantized_coordinates) +
-            " quantized coordinate arrays contain non-finite fields or "
-            "results; values retained and flagged");
+      auto report_geometry = [&] {
+        if (external_count)
+          out.warnings.push_back(
+              m.name + ": " + std::to_string(external_count) +
+              " external geometry descriptors retained; point/mesh coordinates "
+              "not decoded from external descriptors; schema properties and "
+              "bounds decoded");
+        if (invalid_attributes)
+          out.warnings.push_back(m.name + ": " +
+                                 std::to_string(invalid_attributes) +
+                                 " vertex attribute arrays contain non-finite "
+                                 "source values or decoded results; values "
+                                 "retained and flagged");
+        if (invalid_quantized_coordinates)
+          out.warnings.push_back(
+              m.name + ": " + std::to_string(invalid_quantized_coordinates) +
+              " quantized coordinate arrays contain non-finite fields or "
+              "results; values retained and flagged");
+      };
       out.timing.geometry_ms += elapsed(phase);
       if (inline_model) {
+        // Graph 0 is already projected into the geometry table above.
+        inspect_graph(m.shared_nodes);
+        report_geometry();
         out.models.emplace_back(std::move(m));
         continue;
       }
@@ -709,16 +725,22 @@ Scene Document::read_scene() const {
       const bool has_partition = has_chunk("LcOpNwdPartition");
       const bool has_hierarchy = has_chunk("LcOpNwdLogicalHierarchy");
       if (impl_->options.metadata) {
+        phase = std::chrono::steady_clock::now();
+        // The shared table is independent of partition and hierarchy chunks.
+        // Decode its own links locally before reading graphs that index it.
+        if (shared_page) {
+          require(out.chunks[*shared_page].flags == 1, "shared-nodes encoding");
+          read_shared_nodes(m, read_chunk(*shared_page), version(),
+                            impl_->options, &*geometry_context);
+          out.parsed_chunks[*shared_page] = true;
+        }
         if (has_partition && has_hierarchy) {
-          phase = std::chrono::steady_clock::now();
           read_metadata(m, impl_->file, out.chunks, version(), impl_->options,
-                        out.parsed_chunks,
-                        geometry_context ? &*geometry_context : nullptr,
-                        out.schemas, legacy.get());
+                        out.parsed_chunks, &*geometry_context, out.schemas,
+                        legacy.get());
           for (Id schema : m.schema_references)
             require(schema == none || schema < out.schemas.size(),
                     "partition schema reference outside global table");
-          out.timing.metadata_ms += elapsed(phase);
           for (auto &instance : m.instances)
             require(instance.path < m.paths.size(),
                     "instance path outside logical hierarchy");
@@ -736,7 +758,12 @@ Scene Document::read_scene() const {
               "; raw instance path IDs are retained without hierarchy "
               "association");
         }
+        out.timing.metadata_ms += elapsed(phase);
       }
+      for (const auto &graph : m.graphs)
+        inspect_graph(graph);
+      inspect_graph(m.shared_nodes);
+      report_geometry();
       out.models.emplace_back(std::move(m));
     }
   require(!out.models.empty(),

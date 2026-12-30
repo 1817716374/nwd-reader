@@ -50,25 +50,59 @@ inline bool special_geometry_type(uint32_t type) {
   return type == 101 || type == 103 || type == 104 || type == 105 ||
          type == 172 || type == 175 || type == 181;
 }
-// An inline-model child already has its own Model::geometries slot.
-// A billboard page owns a private graph instead. Follow only that chain.
-inline GeometryObjectView page_billboard_leaf(const Geometry &root) {
-  const auto &fields = *root.billboard;
-  auto child = geometry_object_view(*fields.record_graph, fields.child.object);
-  size_t remaining = fields.record_graph->objects.size();
-  while (child.special && child.special->billboard) {
-    require(remaining != 0, "cyclic billboard chain");
-    --remaining;
-    child = billboard_child(child);
-  }
-  return child;
+inline const ObjectGraph *page_graph(const Geometry &g) noexcept {
+  if (g.plot)
+    return g.plot->record_graph.get();
+  if (g.billboard)
+    return g.billboard->record_graph.get();
+  return g.text_fields ? g.text_fields->record_graph.get() : nullptr;
 }
-inline const ExternalGeometry *page_external(const Geometry &root) {
-  if (root.billboard && root.billboard->record_graph) {
-    const auto child = page_billboard_leaf(root);
-    return child.special ? child.special->external.get() : nullptr;
+
+// Enumerate definitions once, not every path through aliased brushes or
+// shared roots. A page owns one graph even when it nests more geometries.
+template <class External, class Drawing>
+void visit_model_resources(const Model &m, External external, Drawing drawing) {
+  auto visit = [&](const ObjectGraph &graph, ModelRecord where) {
+    if (graph.geometry_arena) {
+      for (const auto &item : graph.geometry_arena->special) {
+        if (!item.data.external)
+          continue;
+        where.object = item.owner;
+        Id gid = where.scope == ModelRecordScope::geometry_page ? where.index
+                                                               : none;
+        if (where.scope == ModelRecordScope::metadata && !where.index &&
+            m.inline_projection) {
+          const auto &table = m.inline_projection->geometries;
+          const auto it = std::lower_bound(
+              table.begin(), table.end(), item.owner,
+              [](const InlineObjectBinding &b, Id id) { return b.owner < id; });
+          if (it != table.end() && it->owner == item.owner)
+            gid = it->value;
+        }
+        external(where, gid, *item.data.external);
+      }
+    }
+    for (const auto &p : graph.plot_records) {
+      where.object = p.owner;
+      drawing(where, graph, p);
+    }
+  };
+  // Projected historical records already occur in graph 0. Only visit
+  // actual geometry-store pages here, preserving their wire order.
+  size_t count = m.geometries.size();
+  if (m.inline_projection && !m.inline_projection->geometries.empty())
+    count = m.inline_projection->geometries.front().value;
+  require(count <= m.geometries.size(), "inline projection geometry range");
+  for (Id i = 0; i < count; ++i) {
+    const auto &g = m.geometries[i];
+    if (g.external)
+      external(ModelRecord{ModelRecordScope::geometry, i}, i, *g.external);
+    if (auto *graph = page_graph(g))
+      visit(*graph, {ModelRecordScope::geometry_page, i});
   }
-  return root.external.get();
+  for (Id i = 0; i < m.graphs.size(); ++i)
+    visit(m.graphs[i], {ModelRecordScope::metadata, i});
+  visit(m.shared_nodes, {ModelRecordScope::shared_nodes});
 }
 inline void read_external_header(Cursor &r, ExternalGeometry &e) {
   e.loader = r.string(&e.null_strings[0]);

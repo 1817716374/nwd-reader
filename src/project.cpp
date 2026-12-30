@@ -1043,134 +1043,229 @@ class Loader {
     }
     return found->second;
   }
-  void external_files() {
+  void drawing_resource(Id sid, Id mid, ModelRecord where,
+                        const ObjectGraph &graph, const PlotRecord &record) {
+    const auto &scene = out.sources[sid].scene;
+    auto check = [&](PlotLinkField field, const PlotLink &link) {
+      const auto hit = resolve_plot_link(scene->models[mid], graph, link);
+      if (hit.status == PlotLinkStatus::resolved ||
+          hit.status == PlotLinkStatus::null_value)
+        return;
+      require(out.plot_link_issues.size() < options.reader.max_objects,
+              "drawing link issue limit");
+      out.plot_link_issues.push_back({sid, mid, where, field, link, hit.status});
+      missing(hit.status == PlotLinkStatus::wrong_type
+                  ? "drawing style reference has the wrong class"
+                  : "drawing style reference is unavailable");
+    };
+    const auto &fields = record.fields;
+    if (auto *figure = std::get_if<PlotFigure>(&fields)) {
+      check(PlotLinkField::figure_style, figure->style);
+      return;
+    }
+    if (auto *path = std::get_if<PlotPathStyle>(&fields)) {
+      check(PlotLinkField::fill, path->fill);
+      check(PlotLinkField::stroke, path->stroke);
+      return;
+    }
+    if (auto *text = std::get_if<PlotTextStyle>(&fields)) {
+      check(PlotLinkField::text_brush, text->brush);
+      return;
+    }
+    if (auto *style = std::get_if<PlotFont>(&fields)) {
+      if (style->embedded)
+        check(PlotLinkField::font, *style->embedded);
+      return;
+    }
+    const auto *image = std::get_if<PlotImageBrush>(&fields);
+    const auto *font = std::get_if<PlotEmbeddedFont>(&fields);
+    if (!image && !font)
+      return;
+    require(out.plot_resources.size() < options.reader.max_objects,
+            "drawing resource limit");
+    PlotResourceFile result;
+    result.source = sid;
+    result.model = mid;
+    result.record = where;
+    if (font) {
+      result.kind = PlotResourceFile::Kind::font;
+      result.bytes = {scene, &font->bytes};
+      result.status = "embedded_font";
+    } else {
+      if (!image->pixels.empty())
+        result.pixels = {scene, &image->pixels};
+      if (image->embedded_file != none) {
+        const auto &file = graph.embedded_files.at(image->embedded_file);
+        require(file.owner == where.object, "drawing image owner mismatch");
+        result.bytes = {scene, &file.bytes};
+        result.status = "embedded_file";
+      } else if (image->legacy_filename != none) {
+        // The legacy stream saves a plain wide filename, without ReadXRef.
+        const auto &name = graph.strings.at(image->legacy_filename);
+        if (!options.load_textures) {
+          result.status = "disabled";
+        } else {
+          result.reference = file_reference(sid, name, 2);
+          result.status = result.reference->status;
+          try {
+            result.bytes = reference_bytes(*result.reference);
+          } catch (const std::exception &e) {
+            result.status = "resource_read_error";
+            result.diagnostic = e.what();
+          }
+          if (!result.bytes && !result.pixels)
+            missing("drawing image " + result.status + ": " + name);
+        }
+      } else {
+        result.status = result.pixels ? "pixels" : "no_data";
+      }
+    }
+    out.plot_resources.push_back(std::move(result));
+  }
+  void model_resources() {
     for (Id sid = 0; sid < out.sources.size(); ++sid) {
       const auto &source = out.sources[sid];
       if (!source.scene)
         continue;
       for (Id mid = 0; mid < source.scene->models.size(); ++mid) {
         const auto &model = source.scene->models[mid];
-        for (Id gid = 0; gid < model.geometries.size(); ++gid) {
-          const auto *external = page_external(model.geometries[gid]);
-          if (!external)
-            continue;
-          auto reference = file_reference(sid, external->source_path, 0,
-                                          external->null_strings[2]);
-          ExternalGeometryFile entry;
-          entry.source = sid;
-          entry.model = mid;
-          entry.geometry = gid;
-          entry.reference = reference;
-          if (!options.load_external_rcs) {
-            entry.content_status =
-                ExternalGeometryFile::ContentStatus::disabled;
-            entry.diagnostic = "external geometry loading is disabled";
-            missing("external geometry loading disabled: " +
-                    external->source_path);
-          } else if (reference->status != "resolved") {
-            entry.content_status =
-                ExternalGeometryFile::ContentStatus::unresolved;
-            entry.diagnostic = reference->diagnostic;
-            missing("external geometry reference " + reference->status +
-                    ": " + external->source_path);
-          } else {
-            std::string extension = reference->file.extension().string();
-            std::transform(extension.begin(), extension.end(),
-                           extension.begin(), [](unsigned char c) {
-                             return static_cast<char>(std::tolower(c));
-                           });
-            std::string saved_extension;
-            const auto separator = external->source_path.find_last_of("/\\");
-            const auto dot = external->source_path.find_last_of('.');
-            if (dot != std::string::npos &&
-                (separator == std::string::npos || dot > separator))
-              saved_extension = external->source_path.substr(dot);
-            std::transform(saved_extension.begin(), saved_extension.end(),
-                           saved_extension.begin(), [](unsigned char c) {
-                             return static_cast<char>(std::tolower(c));
-                           });
-            if (extension != ".rcs" && saved_extension != ".rcs") {
-              entry.content_status =
-                  ExternalGeometryFile::ContentStatus::unsupported;
-              entry.diagnostic = "external geometry resource is not RCS";
-              missing("unsupported external geometry resource: " +
-                      external->loader + "/" + external->format + ": " +
-                      external->source_path);
-            } else {
-              const auto cache_key = key(reference->file);
-              auto [it, inserted] =
-                  external_rcs_cache.try_emplace(cache_key);
-              if (inserted) {
-                try {
-                  it->second.reader = std::make_shared<const RcsReader>(
-                      reference->file, options.max_external_rcs_voxels);
-                } catch (const std::exception &e) {
-                  it->second.diagnostic = e.what();
-                }
+        visit_model_resources(
+            model,
+            [&](ModelRecord where, Id gid, const ExternalGeometry &descriptor) {
+              if (!options.resolve_external_geometry) {
+                missing("external geometry resolution disabled: " +
+                        descriptor.source_path);
+                return;
               }
-              entry.rcs = it->second.reader;
-              if (!entry.rcs) {
-                entry.content_status =
-                    ExternalGeometryFile::ContentStatus::failed;
-                entry.diagnostic = it->second.diagnostic;
-                missing("external RCS could not be indexed: " +
-                        external->source_path + ": " + entry.diagnostic);
-              } else {
-                std::optional<int32_t> descriptor_index;
-                bool ambiguous_index = false;
-                unsigned index_fields = 0;
-                if (external->schema < source.scene->schemas.size()) {
-                  const auto &fields =
-                      source.scene->schemas[external->schema].root.children;
-                  const auto count =
-                      std::min(fields.size(), external->properties.children.size());
-                  for (size_t i = 0; i < count; ++i) {
-                    if (fields[i].name != "index")
-                      continue;
-                    if (++index_fields > 1) {
-                      ambiguous_index = true;
-                      break;
-                    }
-                    if (fields[i].type == 2 &&
-                        external->properties.children[i].type == 2)
-                      descriptor_index =
-                          external->properties.children[i].integer;
-                  }
-                }
-                const auto &voxels = entry.rcs->index().voxels;
-                if (ambiguous_index) {
-                  entry.content_status = ExternalGeometryFile::ContentStatus::
-                      descriptor_index_ambiguous;
-                  entry.diagnostic = "schema contains multiple index fields";
-                } else if (!descriptor_index) {
-                  entry.content_status = ExternalGeometryFile::ContentStatus::
-                      descriptor_index_missing;
-                  entry.diagnostic =
-                      "RCS descriptor index is absent or not an int32 field";
-                } else if (*descriptor_index < 0 ||
-                           static_cast<uint64_t>(*descriptor_index) >=
-                               voxels.size()) {
-                  entry.content_status = ExternalGeometryFile::ContentStatus::
-                      descriptor_index_invalid;
-                  entry.diagnostic =
-                      "RCS descriptor index is outside the voxel table";
-                } else {
-                  entry.rcs_voxel =
-                      static_cast<Id>(*descriptor_index);
-                  entry.content_status =
-                      ExternalGeometryFile::ContentStatus::loaded;
-                }
-                if (entry.content_status !=
-                    ExternalGeometryFile::ContentStatus::loaded)
-                  missing("external RCS descriptor association failed: " +
-                          external->source_path + ": " + entry.diagnostic);
+              require(out.external_geometry_files.size() <
+                          options.reader.max_objects,
+                      "external geometry record limit");
+              external_file(sid, mid, gid, where, &descriptor);
+            },
+            [&](ModelRecord where, const ObjectGraph &g, const PlotRecord &p) {
+              drawing_resource(sid, mid, where, g, p);
+            });
+      }
+    }
+  }
+  void external_file(Id sid, Id mid, Id gid, ModelRecord where,
+                     const ExternalGeometry *external) {
+    const auto &source = out.sources[sid];
+    auto reference = file_reference(sid, external->source_path, 0,
+                                    external->null_strings[2]);
+    ExternalGeometryFile entry;
+    entry.source = sid;
+    entry.model = mid;
+    entry.geometry = gid;
+    entry.record = where;
+    entry.reference = reference;
+    if (!options.load_external_rcs) {
+      entry.content_status =
+          ExternalGeometryFile::ContentStatus::disabled;
+      entry.diagnostic = "external geometry loading is disabled";
+      missing("external geometry loading disabled: " +
+              external->source_path);
+    } else if (reference->status != "resolved") {
+      entry.content_status =
+          ExternalGeometryFile::ContentStatus::unresolved;
+      entry.diagnostic = reference->diagnostic;
+      missing("external geometry reference " + reference->status +
+              ": " + external->source_path);
+    } else {
+      std::string extension = reference->file.extension().string();
+      std::transform(extension.begin(), extension.end(),
+                     extension.begin(), [](unsigned char c) {
+                       return static_cast<char>(std::tolower(c));
+                     });
+      std::string saved_extension;
+      const auto separator = external->source_path.find_last_of("/\\");
+      const auto dot = external->source_path.find_last_of('.');
+      if (dot != std::string::npos &&
+          (separator == std::string::npos || dot > separator))
+        saved_extension = external->source_path.substr(dot);
+      std::transform(saved_extension.begin(), saved_extension.end(),
+                     saved_extension.begin(), [](unsigned char c) {
+                       return static_cast<char>(std::tolower(c));
+                     });
+      if (extension != ".rcs" && saved_extension != ".rcs") {
+        entry.content_status =
+            ExternalGeometryFile::ContentStatus::unsupported;
+        entry.diagnostic = "external geometry resource is not RCS";
+        missing("unsupported external geometry resource: " +
+                external->loader + "/" + external->format + ": " +
+                external->source_path);
+      } else {
+        const auto cache_key = key(reference->file);
+        auto [it, inserted] =
+            external_rcs_cache.try_emplace(cache_key);
+        if (inserted) {
+          try {
+            it->second.reader = std::make_shared<const RcsReader>(
+                reference->file, options.max_external_rcs_voxels);
+          } catch (const std::exception &e) {
+            it->second.diagnostic = e.what();
+          }
+        }
+        entry.rcs = it->second.reader;
+        if (!entry.rcs) {
+          entry.content_status =
+              ExternalGeometryFile::ContentStatus::failed;
+          entry.diagnostic = it->second.diagnostic;
+          missing("external RCS could not be indexed: " +
+                  external->source_path + ": " + entry.diagnostic);
+        } else {
+          std::optional<int32_t> descriptor_index;
+          bool ambiguous_index = false;
+          unsigned index_fields = 0;
+          if (external->schema < source.scene->schemas.size()) {
+            const auto &fields =
+                source.scene->schemas[external->schema].root.children;
+            const auto count =
+                std::min(fields.size(), external->properties.children.size());
+            for (size_t i = 0; i < count; ++i) {
+              if (fields[i].name != "index")
+                continue;
+              if (++index_fields > 1) {
+                ambiguous_index = true;
+                break;
               }
+              if (fields[i].type == 2 &&
+                  external->properties.children[i].type == 2)
+                descriptor_index =
+                    external->properties.children[i].integer;
             }
           }
-          out.external_geometry_files.push_back(std::move(entry));
+          const auto &voxels = entry.rcs->index().voxels;
+          if (ambiguous_index) {
+            entry.content_status = ExternalGeometryFile::ContentStatus::
+                descriptor_index_ambiguous;
+            entry.diagnostic = "schema contains multiple index fields";
+          } else if (!descriptor_index) {
+            entry.content_status = ExternalGeometryFile::ContentStatus::
+                descriptor_index_missing;
+            entry.diagnostic =
+                "RCS descriptor index is absent or not an int32 field";
+          } else if (*descriptor_index < 0 ||
+                     static_cast<uint64_t>(*descriptor_index) >=
+                         voxels.size()) {
+            entry.content_status = ExternalGeometryFile::ContentStatus::
+                descriptor_index_invalid;
+            entry.diagnostic =
+                "RCS descriptor index is outside the voxel table";
+          } else {
+            entry.rcs_voxel =
+                static_cast<Id>(*descriptor_index);
+            entry.content_status =
+                ExternalGeometryFile::ContentStatus::loaded;
+          }
+          if (entry.content_status !=
+              ExternalGeometryFile::ContentStatus::loaded)
+            missing("external RCS descriptor association failed: " +
+                    external->source_path + ": " + entry.diagnostic);
         }
       }
     }
+    out.external_geometry_files.push_back(std::move(entry));
   }
   Id source(const std::filesystem::path &file, std::string_view selector,
             bool studio_reference) {
@@ -3560,13 +3655,6 @@ class Loader {
           }
         }
         out.nodes.push_back(std::move(n));
-        if (!options.resolve_external_geometry)
-          for (const auto &g : m.geometries)
-            if (const auto *external = page_external(g)) {
-              missing("external geometry resolution disabled: " +
-                      external->source_path);
-              break;
-            }
       }
       if (out.nodes.size() == first_model)
         missing("referenced partition not found: " + partition + " in " +
@@ -4014,8 +4102,7 @@ public:
     }
     visit(f, 0, 0, {}, options.nwf_context_namespace);
     prepare_appearance_resets();
-    if (options.resolve_external_geometry)
-      external_files();
+    model_resources();
     if (options.reader.products)
       presenter_resources();
     if (options.load_textures)

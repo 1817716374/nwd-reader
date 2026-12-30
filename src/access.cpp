@@ -1,4 +1,4 @@
-#include "internal.hpp"
+#include "geometry_stream.hpp"
 #include "xref_string.hpp"
 namespace nwd {
 struct FileProtocolContext::Impl {
@@ -412,6 +412,44 @@ GeometryResultView resolve_geometry_result(const Model &model,
     }
   }
   return out;
+}
+const ObjectGraph *record_graph(const Model &m, ModelRecord record) noexcept {
+  const ObjectGraph *graph = nullptr;
+  switch (record.scope) {
+  case ModelRecordScope::geometry:
+    return nullptr;
+  case ModelRecordScope::geometry_page:
+    if (record.index < m.geometries.size())
+      graph = detail::page_graph(m.geometries[record.index]);
+    break;
+  case ModelRecordScope::metadata:
+    if (record.index < m.graphs.size())
+      graph = &m.graphs[record.index];
+    break;
+  case ModelRecordScope::shared_nodes:
+    if (record.index == none)
+      graph = &m.shared_nodes;
+    break;
+  }
+  return graph && record.object < graph->objects.size() ? graph : nullptr;
+}
+const ExternalGeometry *external_descriptor(const Model &m,
+                                            ModelRecord record) noexcept {
+  if (record.scope == ModelRecordScope::geometry)
+    return record.index < m.geometries.size() && record.object == none
+               ? m.geometries[record.index].external.get()
+               : nullptr;
+  const auto *graph = record_graph(m, record);
+  if (!graph || !graph->geometry_arena ||
+      graph->objects[record.object].type != 181)
+    return nullptr;
+  const auto &table = graph->geometry_arena->special;
+  const auto it = std::lower_bound(
+      table.begin(), table.end(), record.object,
+      [](const GeometrySpecialObject &item, Id id) { return item.owner < id; });
+  return it != table.end() && it->owner == record.object
+             ? it->data.external.get()
+             : nullptr;
 }
 GeometryObjectView geometry_object_view(const ObjectGraph &graph, Id owner) {
   using detail::require;

@@ -497,6 +497,39 @@ For a standalone page root, pass `*geometry.plot->record_graph` and `geometry.pl
 
 `decode_plot_record(bytes, version, shared_nodes)` reads one complete drawing record into an owning graph. Set the third argument according to the source stream’s shared-node mode. Legacy text dimensions and newer corner coordinates remain distinct. Pixel bytes retain legacy row padding. Use `embedded_file` to index the graph’s `embedded_files` when the index differs from `nwd::none`.
 
+**图纸与外部文件 / Drawing and external files**
+
+`Project::plot_resources` 按源模型中的对象定义列出图像画笔和嵌入字体。重复的图形或 NWF 引用共享资源，引用出现位置仍保存在图形列表和项目节点中。`bytes` 指向文件内容，`pixels` 指向图像头描述的原始像素，两者可以同时存在。关闭 `load_textures` 会跳过旧版文件名的查找，已读入的嵌入数据仍可用。检查 `status` 和 `Project::plot_link_issues` 可定位未找到的图片、无效样式索引和类型不匹配。
+
+`Project::plot_resources` lists image brushes and embedded fonts once per definition in each source model. Repeated figures and NWF references share resources. The figure lists and project nodes retain occurrences. `bytes` holds file content and `pixels` holds raw image data described by the header. Both can be present. Disabling `load_textures` skips legacy filename lookups while keeping embedded data available. Inspect `status` and `Project::plot_link_issues` for missing images, invalid style indices and class mismatches.
+
+外部几何可能位于共享表、属性页或嵌套画笔内。使用 `record` 定位具体描述符。同一页可包含多个描述符，仅存在于对象图中的记录可能没有 `geometry` 编号。检查图纸样式时，可通过 `is_closed()`、`em_height()`、`character_spacing()`、`dash_offset()` 等接口读取原始字段。嵌入字体的 `identifier()` 在保存版本 219 以前返回 `nwd::none`，旧版首个字符串保留在 `legacy_media_type()`。
+
+External geometry may live in shared nodes, property pages or nested brushes. Use `record` to locate a specific descriptor. A single page can contain several descriptors, and graph-only records may lack a `geometry` index. Drawing style accessors include `is_closed()`, `em_height()`, `character_spacing()` and `dash_offset()`. For embedded fonts before wire version 219, `identifier()` returns `nwd::none` and `legacy_media_type()` preserves the leading string.
+
+```cpp
+void inspect_resources(const nwd::Project& project) {
+    for (const auto& file : project.external_geometry_files) {
+        const auto& source = project.sources.at(file.source);
+        const auto& model = source.scene->models.at(file.model);
+        if (auto* desc = nwd::external_descriptor(model, file.record)) {
+            const auto& path = desc->source_path;
+            (void)path;
+        }
+    }
+    for (const auto& file : project.plot_resources) {
+        const auto& model = project.sources.at(file.source).scene->models.at(file.model);
+        if (auto* graph = nwd::record_graph(model, file.record)) {
+            auto* image = nwd::plot_fields<nwd::PlotImageBrush>(*graph, file.record.object);
+            if (image && file.pixels) {
+                auto* header = nwd::plot_fields<nwd::PlotImageHeader>(*graph, image->header.object);
+                (void)header;
+            }
+        }
+    }
+}
+```
+
 **几何节点与属性引用 / Geometry nodes and attribute references**
 
 用 `geometry_node_type(node.type)` 识别几何叶节点。类型 22 和 99 共用节点布局，`Object::type` 保留各自的编号。保存版本低于 31 时，`legacy_geometry_node_fields(node)` 返回文件记录的包围盒和图元计数。低于 22 时，节点尾部的名称和类名仍可通过 `name` 和 `class_name` 读取。

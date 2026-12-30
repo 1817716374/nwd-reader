@@ -1690,15 +1690,8 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
     return data;
   };
   auto raw = [&](const std::string &suffix) { return raw_chunk(find(suffix)); };
-  const auto shared_name =
-      (model.name.empty() ? "" : model.name + "\\") +
-      "LcOpNwdSharedNodes";
-  const Chunk *shared_chunk = nullptr;
-  for (const auto &chunk : chunks)
-    if (chunk.name == shared_name) {
-      require(shared_chunk == nullptr, "duplicate shared-nodes chunk");
-      shared_chunk = &chunk;
-    }
+  // The container reads the independent shared table first. Its presence
+  // selects shared links even if the table contains zero roots.
   // Attribute GeomRefs use this model's page table. The graph IDs in
   // partition, hierarchy and property pages remain independent.
   auto local = context ? *context : GeometryStreamContext{};
@@ -1706,11 +1699,6 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
   local.paged = true;
   local.schemas = schemas;
   local.geometry_record_count = static_cast<uint32_t>(model.geometries.size());
-  if (shared_chunk) {
-    parsed[static_cast<size_t>(shared_chunk - chunks.data())] = true;
-    read_shared_nodes(model, raw_chunk(*shared_chunk), version, options, &local);
-    local.use_shared_nodes = true;
-  }
   model.graphs.resize(2);
   auto part = raw("LcOpNwdPartition");
   read_partition(model, part, version, options, &local, schemas);
