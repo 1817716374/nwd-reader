@@ -60,6 +60,11 @@ struct GridCurve {
 // returns nullopt. A coincident pair of arc endpoints does not imply a turn.
 std::optional<GridCurve> grid_curve(const GridSegment &) noexcept;
 
+// Only for fully decoded grids. Native enum-only entries retain a slot.
+inline bool grid_null_segment(const GridSegment &s) noexcept {
+  return s.type != 2 && s.type != 5 && s.points.empty();
+}
+
 // Borrows one immutable source system. The default view uses source units.
 // A transformed view keeps the same raw system and uses placed coordinates.
 class GridSystemView {
@@ -93,6 +98,27 @@ public:
   std::array<double, 3> point_at(Id level,
                                  const std::array<double, 2> &xy) const;
 };
+
+// Reader samples cover the two ends and parameter midpoint of each segment.
+// Analytic bounds additionally include projected arc extrema.
+enum class GridBoundsMode { reader_samples, analytic };
+enum class GridNoLines { plane_diagonal, empty };
+struct GridBoundsOptions {
+  GridBoundsMode mode = GridBoundsMode::reader_samples;
+  GridNoLines no_lines = GridNoLines::plane_diagonal;
+  bool skip_null_segments = false;
+  uint64_t max_levels = 1'000'000, max_lines = 1'000'000,
+           max_segments = 1'000'000;
+};
+struct GridBounds {
+  std::array<double, 3> minimum{1, 1, 1}, maximum{};
+  // The reader uses only X for the empty test. With no lines the modern
+  // fallback assigns the two plane points directly, even on rotated planes.
+  bool empty() const noexcept { return minimum[0] > maximum[0]; }
+};
+GridBounds grid_level_bounds(const GridSystemView &, Id level,
+                             GridBoundsOptions = {});
+GridBounds grid_system_bounds(const GridSystemView &, GridBoundsOptions = {});
 
 // One entry per matching project node and product block. A SceneSet may
 // already contain systems also present in referenced files. Keep both.
@@ -150,6 +176,7 @@ struct GridIntersectionOptions {
   // Also test t + 2*pi if a normalized angle precedes a wrapped arc.
   // Off by default to preserve the saved reader's direct interval test.
   bool unwrap_arc_parameters = false;
+  bool skip_null_segments = false; // preserve original segment indices
 };
 struct GridIntersectionArm {
   Id line = none, segment = none; // segment index within this line

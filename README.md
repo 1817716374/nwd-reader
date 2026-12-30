@@ -1725,6 +1725,31 @@ Inspect non-`bound` entries for missing or ambiguous namespaces, unselected cont
 
 Pass placed XY coordinates to `view.point_at`. Queries and results for `GridIntersectionIndex index(view)` use root units. Multiply positions once by `meters_per_unit()` to convert to meters. The view already accounts for reference placement. Use `view.transformed(matrix)` for an additional column-major affine transform.
 
+### 轴网范围和空段 / Grid bounds and null segments
+
+`grid_level_bounds(view, level)` 计算指定楼层的范围，`grid_system_bounds(view)` 汇总所有楼层，均使用视图单位。默认按每段的起点、参数中点、终点计算。圆弧的极值可能落在三个采样点之外，用于空间筛选时可选 `analytic`，它会补算各坐标轴上的圆弧极值。先检查 `empty()` 再使用结果。
+
+Use `grid_level_bounds(view, level)` for one saved level and `grid_system_bounds(view)` for all levels. Both use view units. The default samples the start, parameter midpoint and end. For spatial queries, `analytic` adds the projected arc extrema that three samples may miss. Check `empty()` before using the result.
+
+```cpp
+#include <nwd/grid.hpp>
+
+nwd::GridBounds geometry_bounds(nwd::GridSystemView view) {
+    nwd::GridBoundsOptions options;
+    options.mode = nwd::GridBoundsMode::analytic;
+    options.skip_null_segments = true;
+    return nwd::grid_system_bounds(view, options);
+}
+```
+
+没有任何轴线时，默认取楼层平面的 (0, 0) 和 (10, 10) 两点，按原顺序写入最小、最大角。旋转后角点可能倒序，`empty()` 沿用读取器的 X 轴判断。设置 `no_lines = nwd::GridNoLines::empty` 可选用旧版的空范围。`analytic` 只包括实际几何。已有轴线但没有参与该楼层的曲线时，范围始终为空。
+
+With no grid lines, the default assigns plane points (0, 0) and (10, 10) directly to the two corners. Rotation can reverse individual coordinates. The reader's empty test uses X alone. Set `no_lines = nwd::GridNoLines::empty` for the legacy behavior. Analytic mode always omits this fallback. A level with lines present but no contributing segments has empty bounds.
+
+在已支持的流版本中，至版本 450 为止，轴网段类型 5 和 2 分别带有直线和圆弧数据。其他编号按仅含类型的空槽读取，保留原序号并在 `ProductBlock::diagnostic` 中报告。后续结构校验失败或更高版本遇到未知段时，块为 `partial`，保留首个未知编号后的字节。在 `decoded` 块中用 `grid_null_segment` 识别空槽。范围和交点查询默认拒绝参与计算的空槽。两种查询均可显式设置 `skip_null_segments = true`，交点中的段序号仍对应原始数组。资源限额包含跳过的槽位。
+
+In supported streams through version 450, types 5 and 2 carry line and arc data. Other segment codes occupy a slot with just the type. The decoder preserves the index and reports these slots in `ProductBlock::diagnostic`. An invalid suffix or an unknown type in a later stream yields a `partial` block with bytes following the first unknown code retained. Use `grid_null_segment` on decoded records. Bounds and intersection queries reject participating null slots by default. Both options structs accept `skip_null_segments = true`. Skipped slots still count toward resource limits and intersection arms keep the saved segment indices.
+
 ## 支持范围与错误处理
 
 产品数据通过 `Document::read_products()` 单独读取，也可设置 `Options.products = true`，从 `Scene.products` 或 `ProjectSource.products` 获取。它默认关闭，便于只读取模型数据的调用方控制耗时与内存。

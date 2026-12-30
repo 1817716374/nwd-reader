@@ -1570,42 +1570,82 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
       remaining -= n;
       return n;
     };
-    for (auto n = grid_count(); n; --n) {
-      auto &s = v.systems.emplace_back();
-      s.label = r.string(&s.label_is_null);
-      for (auto &x : s.frame)
-        x = r.read<double>();
-      for (auto c = grid_count(); c; --c) {
-        auto &l = s.lines.emplace_back();
-        l.label = r.string(&l.label_is_null);
-        for (auto &x : l.parameters)
+    struct Checkpoint {
+      size_t pos, systems, lines, segments;
+      uint32_t type;
+    } first{};
+    uint64_t slots = 0;
+    try {
+      for (auto n = grid_count(); n; --n) {
+        auto &s = v.systems.emplace_back();
+        s.label = r.string(&s.label_is_null);
+        for (auto &x : s.frame)
           x = r.read<double>();
-        for (auto &x : l.flags)
-          x = r.byte();
-        for (auto k = grid_count(); k; --k) {
-          auto &segment = l.segments.emplace_back();
-          segment.type = r.u32();
-          if (segment.type != 5 && segment.type != 2)
-            throw Unsupported("grid segment type " +
-                              std::to_string(segment.type));
-          for (unsigned i = 0; i < (segment.type == 5 ? 2u : 3u); ++i) {
-            auto &point = segment.points.emplace_back();
-            for (auto &x : point)
-              x = r.read<double>();
+        for (auto c = grid_count(); c; --c) {
+          auto &l = s.lines.emplace_back();
+          l.label = r.string(&l.label_is_null);
+          for (auto &x : l.parameters)
+            x = r.read<double>();
+          for (auto &x : l.flags)
+            x = r.byte();
+          for (auto k = grid_count(); k; --k) {
+            auto &segment = l.segments.emplace_back();
+            segment.type = r.u32();
+            if (segment.type != 5 && segment.type != 2) {
+              // Known writers emit only the enum. Both readers keep a null
+              // curve at this index. Never assume that layout for future types.
+              if (version > 450)
+                throw Unsupported("grid segment type " +
+                                  std::to_string(segment.type));
+              if (!slots)
+                first = {r.pos, v.systems.size(), s.lines.size(),
+                         l.segments.size(), segment.type};
+              ++slots;
+              continue;
+            }
+            for (unsigned i = 0; i < (segment.type == 5 ? 2u : 3u); ++i) {
+              auto &point = segment.points.emplace_back();
+              for (auto &x : point)
+                x = r.read<double>();
+            }
           }
         }
+        for (auto c = grid_count(); c; --c) {
+          auto &level = s.levels.emplace_back();
+          level.label = r.string(&level.label_is_null);
+          level.elevation = r.read<double>();
+        }
+        if (version >= 401)
+          s.locked_level = r.read<int32_t>();
       }
-      for (auto c = grid_count(); c; --c) {
-        auto &level = s.levels.emplace_back();
-        level.label = r.string(&level.label_is_null);
-        level.elevation = r.read<double>();
+      if (version >= 401) {
+        v.active_system = r.read<int32_t>();
+        v.render_mode = r.read<int32_t>();
       }
-      if (version >= 401)
-        s.locked_level = r.read<int32_t>();
-    }
-    if (version >= 401) {
-      v.active_system = r.read<int32_t>();
-      v.render_mode = r.read<int32_t>();
+      if (slots) {
+        r.exact();
+        b.diagnostic = "grid segments without curve data: " +
+                       std::to_string(slots) + ", first type " +
+                       std::to_string(first.type);
+      }
+    } catch (const Error &e) {
+      if (!slots)
+        throw;
+      // An extension or malformed suffix cannot establish the boundary.
+      // Expose only the prefix and keep the original bytes after its tag.
+      r.pos = first.pos;
+      v.systems.resize(first.systems);
+      auto &s = v.systems.back();
+      s.lines.resize(first.lines);
+      auto &segments = s.lines.back().segments;
+      segments.resize(first.segments);
+      s.levels.clear();
+      s.locked_level.reset();
+      v.active_system.reset();
+      v.render_mode.reset();
+      throw Unsupported("grid segment type " +
+                        std::to_string(segments.back().type) +
+                        ", invalid suffix: " + e.what());
     }
   } else if (kind == "LcTlGUISettingsElement") {
     auto &v = b.value.emplace<TimeLinerGui>();
