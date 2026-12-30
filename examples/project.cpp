@@ -28,7 +28,16 @@ static int run(const std::filesystem::path &file) {
     // options.accept_studio_bounds = true; // See the 3DS matching policy.
     // Optional review of unresolved NWF material links, without applying them.
     options.appearance_recovery = nwd::NwfAppearanceRecovery::inspect;
+    options.index_nwf_paths = true;
     auto project = nwd::load_project(file, options);
+    for (const auto &table : project.nwf_path_tables) {
+      size_t missing = 0;
+      for (const auto &match : table.links)
+        missing += match.state == 6;
+      std::cout << "NWF owner " << table.owner << ", path slots "
+                << table.links.size() << ", no projected target " << missing
+                << '\n';
+    }
     if (!project.appearance_candidates.empty()) {
       size_t eligible = 0;
       for (const auto &candidate : project.appearance_candidates)

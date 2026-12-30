@@ -415,6 +415,42 @@ NWF 路径表可使用全表统一字段或逐条字段。`NwfPath.flags` 返回
 
 NWF path records can inherit a fixed field mask or carry their own. `NwfPath.sibling` indexes the original child list. When loading a source model with a format version below 37, `load_project()` accounts for reversed sibling numbering without changing model path IDs.
 
+**NWF 全局路径匹配诊断 / Global NWF path diagnostics**
+
+设置 `ProjectOptions::index_nwf_paths = true`，再用 `nwf_path_table(project, owner)` 查询所选上下文的全局路径表。`owner` 是工程中的 NWF 节点编号。没有表时返回空指针。表与 `NwfData::paths` 共用索引，不能用内嵌路径集的编号查询。`NwfPath::terminal` 标记负深度记录，即使文件没有包围盒也能识别。
+
+Enable `ProjectOptions::index_nwf_paths` to inspect the selected global map for each NWF occurrence. Look it up by project node ID. A missing table returns a null pointer. Only use global IDs from the same context. Embedded maps have separate numbering. A negative depth sets `NwfPath::terminal`, even without bounds.
+
+```cpp
+// links contains global IDs from one saved list, in the original order.
+if (const auto *map = nwd::nwf_path_table(project, owner)) {
+    std::vector<uint8_t> states;
+    for (auto id : links)
+        states.push_back(map->state(id));
+    auto kept = nwd::filter_path_states(
+        states, nwd::PathLinkProfile::exporter_2017_manage_2026, 1);
+    // kept.slots indexes links, including repeated entries and nulls.
+}
+```
+
+| 状态 / State | 现代读取器的推算结果 / Modern projection |
+| --- | --- |
+| 0 | 空引用 / Null link |
+| 1 | 根或高分结构匹配 / Root or high-scoring structural match |
+| 2 | 片段校验值序列与包围盒 / Ordered fragment checksums and bounds |
+| 3 | GUID 关联 / GUID lookup |
+| 4 | 结构候选 / Structural candidate |
+| 5 | 有竞争的结构候选 / Competing structural candidates |
+| 6 | 无可用目标 / No projected target |
+
+`map->links[id]` 的 `node` 和 `path` 分别指向模型出现和来源路径，聚合根只给出工程节点。`via` 指明提供结果的保存编号，可能来自后代。`score` 用于冲突排序。请结合 `evidence` 判断缺失、歧义或冲突。状态由加载过程推算，默认关闭，不改变原有绑定。缺少引用、转换的 3DS、仅有位 32 的逻辑包围盒及部分重复身份仍可能无法匹配。
+
+For an in-range ID, inspect `map->links[id]`. The pair `node, path` identifies an occurrence and source path. An aggregate root carries only its project node. `via` identifies the saved link supplying the match, possibly a descendant. `score` ranks claims and `evidence` distinguishes unavailable, ambiguous and displaced targets. These estimated states are computed at load time. Diagnostics default to off and leave existing bindings unchanged. Missing references, converted 3DS geometry, bit-32-only logical bounds and repeated identities can limit matching.
+
+`single_path_state` 处理单个状态。`filter_path_states` 按请求顺序处理列表并返回保留位置和汇总状态。现代模式丢弃 6，模式位 `1` 还会丢弃 5。旧版 `freedom_2013` 仅接受旧版状态 0–5，列表丢弃 5，模式位 `2` 另丢弃 4。请勿将上表直接传给旧版过滤器。
+
+Use `single_path_state` for a single state. `filter_path_states` returns retained positions and an aggregate state. Modern lists drop 6 and also drop 5 when mode bit `1` is set. The `freedom_2013` profile expects legacy input states 0–5. Its lists drop 5 and also drop 4 with mode bit `2`. Do not feed modern projections into the legacy filter.
+
 匹配模型子路径时，`NwfPath.entity`（掩码 `0x08`）对应节点上的第一个稳定 64 位数字标识，`NwfPath.source`（`0x80`）对应第一个稳定名称属性的字符串。两者同时存在时必须分别匹配。请勿将 `source` 当作引用文件路径。
 
 For model child paths, `NwfPath.entity` (mask `0x08`) identifies the first stable 64-bit numeric attribute on the node. `NwfPath.source` (`0x80`) holds the string from the first stable name attribute. Both must match when present. Use the reference record for file paths.

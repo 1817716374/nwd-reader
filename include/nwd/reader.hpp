@@ -3107,6 +3107,7 @@ struct NwfPath {
   // Six-value terminal bounds are retained by their global PathMap mask bit.
   // `bounds` above remains the original concatenated wire-order projection.
   std::optional<std::array<double, 6>> bounds_bit16, bounds_bit32;
+  bool terminal = false; // negative depth in a PathMap/PathSet stream
 };
 struct SelectionLocatorPath {
   std::string root;
@@ -4259,6 +4260,36 @@ public:
 // Applies only to unresolved native NWF appearance links. It never
 // relaxes transforms, saved selections or the shared PathMap.
 enum class NwfAppearanceRecovery { disabled, inspect, apply_unique };
+// Runtime PathLink states are computed, never read from a list of IDs.
+// Select the consumer explicitly. The NWF projection uses the modern profile.
+enum class PathLinkProfile { freedom_2013, exporter_2017_manage_2026 };
+struct PathLinkSelection {
+  uint8_t state = 1;
+  std::vector<size_t> slots; // retained input positions, including null links
+};
+// Input states are in request order (one per link), not a table indexed by ID.
+uint8_t single_path_state(uint8_t state, PathLinkProfile, uint32_t mode);
+PathLinkSelection filter_path_states(std::span<const uint8_t> states,
+                                     PathLinkProfile, uint32_t mode);
+
+enum class NwfPathEvidence {
+  unavailable, null_root, aggregate, structure, fragments_and_bounds, guid,
+  ambiguous, unmatched, displaced
+};
+struct NwfPathMatch {
+  NwfPathEvidence evidence = NwfPathEvidence::unavailable;
+  Id node = none, path = none; // model occurrence and source path
+  Id via = none; // saved link supplying this result (may be a descendant)
+  uint8_t state = 6; // conservative projection, unavailable also maps to 6
+  double score = 0; // arbitration score, not a confidence or probability
+};
+struct NwfPathTable {
+  Id owner = none;
+  std::vector<NwfPathMatch> links; // same indices as NwfData::paths
+  uint8_t state(Id link) const {
+    return link == none ? 0 : link < links.size() ? links[link].state : 6;
+  }
+};
 struct ProjectOptions {
   Options reader;
   // Exact root NWF namespace. Nested references use their own partition
@@ -4282,6 +4313,8 @@ struct ProjectOptions {
   // Candidates are exposed in Project::studio_bindings even when disabled.
   bool accept_studio_bounds = false;
   NwfAppearanceRecovery appearance_recovery = NwfAppearanceRecovery::disabled;
+  // Diagnostic projection only. Does not apply matches to project bindings.
+  bool index_nwf_paths = false;
 };
 struct StudioData; // Optional 3DS source records, see nwd/studio.hpp
 struct ProjectSource {
@@ -4635,7 +4668,9 @@ struct Project {
   std::vector<StudioBinding> studio_bindings;
   // At most one per (owner, link), shared by repeated material slots.
   std::vector<NwfAppearanceCandidate> appearance_candidates;
+  std::vector<NwfPathTable> nwf_path_tables; // sorted by owner
 };
+const NwfPathTable *nwf_path_table(const Project &, Id owner);
 const SavedPathBinding *saved_path_binding(const Project &, Id owner, Id block,
                                            Id path_link);
 Project load_project(const std::filesystem::path &, ProjectOptions = {});

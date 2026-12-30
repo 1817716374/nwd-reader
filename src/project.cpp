@@ -1147,11 +1147,12 @@ class Loader {
       const NwfPath &path, Id project_node, Id path_id,
       const ModelIndex &model_index, double path_unit_scale,
       bool include_descendants, bool legacy_fragments,
-      std::map<Id, std::vector<PathBoundsCacheEntry>> &cache) {
+      std::map<Id, std::vector<PathBoundsCacheEntry>> &cache,
+      bool diagnostic = false) {
     // The first six values (global PathMap bit 16) have been verified as
-    // bounds in the owning NWF's linear units. The second six-value block
-    // (bit 32) has not been assigned semantics yet.
-    if (path.bounds.size() != 6)
+    // bounds in the owning NWF's linear units. Bit 32 instead targets a
+    // node's logical box. Only the diagnostic pass handles a dual-box entry.
+    if (path.bounds.size() != 6 && !(diagnostic && path.bounds_bit16))
       return true;
     if (!(path_unit_scale > 0) || !std::isfinite(path_unit_scale))
       return false;
@@ -1181,6 +1182,8 @@ class Loader {
         const auto current = pending.back();
         pending.pop_back();
         const auto instances = model_index.instances(current);
+        if (diagnostic)
+          path_budget(1 + instances.size());
         Matrix common{};
         std::array<float, 6> local{};
         for (const auto instance : instances) {
@@ -1272,24 +1275,31 @@ class Loader {
   }
   // Candidate boxes and the normal PathMap checks use the same metric frame.
   // Compare sums of edge lengths, with a separate zero-size point case.
-  static void compare_boxes(NwfAppearanceCandidate &c,
-                            const std::array<double, 6> &saved,
-                            const std::array<double, 6> &actual, double scale) {
+  static std::optional<double> box_similarity(
+      const std::array<double, 6> &saved, const std::array<double, 6> &actual,
+      double scale, std::optional<double> *max_error) {
     double a = 0, b = 0, joined = 0, error = 0;
     for (unsigned axis = 0; axis < 3; ++axis) {
       const double lo = saved[axis] * scale, hi = saved[axis + 3] * scale;
       const double x = actual[axis], y = actual[axis + 3];
       if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi || x > y)
-        return;
+        return {};
       a += hi - lo;
       b += y - x;
       joined += std::max(hi, y) - std::min(lo, x);
       error = std::max({error, std::abs(lo - x), std::abs(hi - y)});
     }
     if (!std::isfinite(joined) || !std::isfinite(error))
-      return;
-    c.max_error_meters = error;
-    c.bounds_similarity = joined ? std::min(a, b) / joined : 1.;
+      return {};
+    if (max_error)
+      *max_error = error;
+    return joined ? std::min(a, b) / joined : 1.;
+  }
+  static void compare_boxes(NwfAppearanceCandidate &c,
+                            const std::array<double, 6> &saved,
+                            const std::array<double, 6> &actual, double scale) {
+    c.bounds_similarity =
+        box_similarity(saved, actual, scale, &c.max_error_meters);
   }
 
   using Location = std::pair<Id, Id>;
@@ -1588,6 +1598,309 @@ class Loader {
       }
     }
   }
+  uint64_t path_match_work = 0;
+  void path_budget(size_t count) {
+    require(count <= options.reader.max_objects - path_match_work,
+            "NWF path matching traversal limit");
+    path_match_work += count;
+  }
+  // Work in one project occurrence at a time. Only the requested GUIDs and
+  // checksum buckets need reverse lookups. Structural candidates stay local
+  // to their saved parent, even if two references share a scene.
+  void project_paths(
+      Id owner, const NwfData &data, const std::vector<Id> &scope, double scale,
+      const std::map<Id, const ModelIndex *> &indices,
+      std::map<Id, std::vector<PathBoundsCacheEntry>> &boxes,
+      std::map<const Model *, std::vector<Id>> &first_paths) {
+    using E = NwfPathEvidence;
+    const auto &saved = data.paths;
+    path_budget(saved.size());
+    auto &table = out.nwf_path_tables.emplace_back();
+    table.owner = owner;
+    auto &links = table.links;
+    links.resize(saved.size());
+    if (!data.path_map_kind) {
+      links[0] = {E::null_root, none, none, 0, 0, 0};
+      return;
+    }
+    links[0] = {E::aggregate, owner, none, 0, 1, 1};
+    std::map<Id, std::vector<Id>> partitions;
+    for (Id i = 1; i < saved.size(); ++i)
+      if (scope[i] != none)
+        partitions[scope[i]].push_back(i);
+
+    std::vector<std::vector<Id>> chains(saved.size());
+    for (const auto &[node, requests] : partitions) {
+      const auto &source = out.sources[out.nodes[node].source];
+      if (source.studio || !source.scene)
+        continue;
+      const auto &m = model(node);
+      const auto &index = *indices.at(node);
+      if (m.paths.empty())
+        continue;
+      path_budget(m.paths.size());
+      auto [it, fresh] = first_paths.try_emplace(&m);
+      if (fresh)
+        it->second = first_source_paths(m);
+      const auto &canonical = it->second;
+      std::map<Guid, std::vector<Id>> guids;
+      using Key = std::pair<size_t, uint32_t>;
+      std::map<Key, std::vector<Id>> buckets;
+      for (Id link : requests) {
+        const auto &p = saved[link];
+        if ((p.flags & 512) && p.guid != Guid{})
+          guids.try_emplace(p.guid);
+        if (p.terminal && p.bounds_bit16 && !p.fragment_checksums.empty())
+          buckets.try_emplace(Key{p.fragment_checksums.size(),
+                                  p.fragment_checksums.front()});
+      }
+      for (Id k = 1; k < m.paths.size(); ++k) {
+        if (canonical[k] != k)
+          continue;
+        if (!guids.empty())
+          if (auto g = path_guid(node, k))
+            if (auto pos = guids.find(*g); pos != guids.end())
+              pos->second.push_back(k);
+        if (buckets.empty() || m.fragment_version < 5)
+          continue;
+        const auto instances = index.instances(k);
+        if (instances.empty())
+          continue;
+        const bool reverse = m.fragment_version < 28 && m.inline_projection;
+        const auto instance = reverse ? instances.back() : instances.front();
+        auto ref = m.instances.at(instance).geometry_reference;
+        if (ref >= m.geometry_references.size())
+          continue;
+        auto word = m.geometry_references[ref].checksum;
+        if (m.fragment_version < 79 && !word)
+          word = 1;
+        if (auto pos = buckets.find({instances.size(), word}); pos != buckets.end())
+          pos->second.push_back(k);
+      }
+
+      // A source path can have only one saved owner. Equal scores keep the
+      // first claimant. A shortcut supplies just the requested link.
+      std::map<Id, Id> claimed;
+      auto assign = [&](Id link, Id path, Id via, E evidence, uint8_t state,
+                        double score) {
+        auto &target = links[link];
+        if (target.path != none && state != 4)
+          return;
+        auto [pos, inserted] = claimed.try_emplace(path, link);
+        if (!inserted) {
+          if (pos->second == link)
+            return;
+          auto &other = links[pos->second];
+          if (score <= other.score) {
+            if (target.path == none)
+              target.evidence = E::displaced;
+            return;
+          }
+          other = {E::displaced, none, none, other.via, 6, 0};
+          pos->second = link;
+        }
+        if (target.path != none)
+          claimed.erase(target.path);
+        target = {evidence, node, path, via, state, score};
+      };
+      auto by_guid = [&](Id link) {
+        auto pos = guids.find(saved[link].guid);
+        if (pos == guids.end() || pos->second.empty())
+          return false;
+        const auto &hits = pos->second;
+        Id path = hits.front();
+        if (hits.size() > 1) {
+          // Match ancestor GUIDs in order, allowing intervening groups.
+          // Keep a separate upward cursor for each occurrence.
+          path_budget(hits.size());
+          std::vector<Location> remaining;
+          for (Id hit : hits)
+            remaining.emplace_back(hit, hit);
+          for (Id i = saved[link].parent; i && remaining.size() > 1;
+               i = saved[i].parent) {
+            path_budget(1);
+            if (!(saved[i].flags & 512) || saved[i].guid == Guid{} ||
+                (!saved[i].parent && saved[i].type == 32))
+              continue;
+            for (auto &[hit, cursor] : remaining) {
+              while (cursor != none) {
+                path_budget(1);
+                const auto *g = path_guid(node, cursor);
+                if (g && *g == saved[i].guid)
+                  break;
+                cursor = m.paths[cursor].parent;
+              }
+            }
+            std::erase_if(remaining, [](const auto &item) {
+              return item.second == none;
+            });
+          }
+          if (remaining.size() != 1) {
+            links[link].evidence = E::ambiguous;
+            return false;
+          }
+          path = remaining.front().first;
+        }
+        assign(link, path, link, E::guid, 3, 0);
+        return true;
+      };
+      auto similarity = [&](const NwfPath &p, Id path,
+                            bool intersect = false,
+                            bool prefix = false) -> std::optional<double> {
+        if (!p.bounds_bit16)
+          return p.bounds_bit32 ? std::nullopt : std::optional<double>(1.);
+        if (!(scale > 0) || !std::isfinite(scale))
+          return {};
+        matches_path_bounds(p, node, path, index, scale,
+                            prefix || !(p.flags & 256), false, boxes, true);
+        const auto &box = boxes.at(node).at(path);
+        if (!box.valid)
+          return {};
+        const auto &saved_box = *p.bounds_bit16;
+        if (intersect)
+          for (unsigned a = 0; a < 3; ++a)
+            if (saved_box[a] * scale > box.bounds[a + 3] ||
+                saved_box[a + 3] * scale < box.bounds[a])
+              return {};
+        return box_similarity(saved_box, box.bounds, scale, nullptr);
+      };
+      constexpr double tolerance = 1e-10;
+      for (Id link : requests) {
+        const auto &p = saved[link];
+        auto &paths = chains[link];
+        if (!p.parent && p.type == 32) {
+          paths.push_back(0);
+        } else {
+          // Try the saved child first, then the remaining source siblings.
+          auto extend = [&](Id parent) {
+            auto children = index.children(parent);
+            path_budget(children.size());
+            const auto hint = path_children(m, index, parent, p);
+            auto visit = [&](Id k) {
+              if (canonical[k] == k &&
+                  match_path_fields(p, m, k, index, false, 256) &&
+                  matches_node_guid(p, node, k))
+                paths.push_back(k);
+            };
+            const Id first = hint.size() == 1 ? hint.front() : none;
+            if (first != none)
+              visit(first);
+            for (size_t j = 0; j < children.size(); ++j) {
+              const auto k = children[m.fragment_version < 37
+                                          ? children.size() - 1 - j : j];
+              if (k != first)
+                visit(k);
+            }
+          };
+          if (!p.parent)
+            extend(0);
+          else
+            for (Id parent : chains[p.parent])
+              extend(parent);
+        }
+        if (!p.terminal)
+          continue;
+        auto &entry = links[link];
+        entry.evidence = E::unmatched;
+        std::vector<Id> hits;
+        if (p.bounds_bit16 && !p.fragment_checksums.empty()) {
+          const auto &bucket = buckets.at({p.fragment_checksums.size(),
+                                           p.fragment_checksums.front()});
+          path_budget(bucket.size());
+          for (Id k : bucket) {
+            path_budget(p.fragment_checksums.size());
+            if (!match_path_fields(p, m, k, index, false, ~256u))
+              continue;
+            auto ratio = similarity(p, k, true);
+            if (ratio && *ratio > 1. - tolerance)
+              hits.push_back(k);
+          }
+        }
+        Id spatial = none;
+        if (!hits.empty()) {
+          // Buckets are in ascending source-path order. Refuse to choose
+          // arbitrarily between tied occurrences.
+          for (Id k : paths) {
+            if (!std::binary_search(hits.begin(), hits.end(), k))
+              continue;
+            if (spatial != none) {
+              entry.evidence = E::ambiguous;
+              break;
+            }
+            spatial = k;
+          }
+          if (spatial == none) {
+            if (hits.size() == 1)
+              assign(link, hits.front(), link, E::fragments_and_bounds, 2, .001);
+            else
+              entry.evidence = E::ambiguous;
+          }
+        } else {
+          by_guid(link);
+        }
+
+        // A shortcut does not map its ancestors. Reconstruct a complete
+        // structural chain separately when the saved parent is still absent.
+        const bool shortcut = entry.state == 2 || entry.state == 3;
+        const bool retry = shortcut && p.parent && links[p.parent].path == none;
+        if ((!shortcut || retry) && entry.evidence != E::displaced &&
+            (hits.empty() || entry.evidence != E::ambiguous)) {
+          Id best = none;
+          double score = 0;
+          uint8_t state = 6;
+          const bool restrict_chain = spatial != none;
+          // An incomplete path can supply its deepest resolved prefix.
+          // Never put the prefix into the missing terminal's own slot.
+          Id tip = link;
+          while (tip && chains[tip].empty()) {
+            path_budget(1);
+            tip = saved[tip].parent;
+          }
+          for (Id k : chains[tip]) {
+            path_budget(1);
+            if (restrict_chain && k != spatial)
+              continue;
+            auto ratio = similarity(p, k, false, tip != link);
+            if (!ratio) {
+              if (!shortcut && tip == link)
+                entry.evidence = E::unavailable;
+              continue;
+            }
+            double value = *ratio;
+            if (restrict_chain || !(saved[tip].flags & 256))
+              value += .001;
+            if (best != none && (score <= 1. - tolerance || value > score ||
+                                 (!restrict_chain && value > 1. - tolerance)))
+              state = 5;
+            if (best == none || value > score) {
+              best = k;
+              score = value;
+              if (value > 1.001 - tolerance) {
+                state = 1;
+                break;
+              }
+              if (state == 6)
+                state = 4;
+            }
+          }
+          if (best != none) {
+            for (Id i = tip, k = best; i; i = saved[i].parent) {
+              path_budget(1);
+              assign(i, k, link, E::structure, state, score);
+              k = m.paths[k].parent;
+            }
+          }
+        }
+        if (entry.state != 1) {
+          for (Id i = p.parent; i; i = saved[i].parent) {
+            path_budget(1);
+            if (links[i].path == none && (saved[i].parent || saved[i].type != 32))
+              by_guid(i);
+          }
+        }
+      }
+    }
+  }
   void bind(Id owner, size_t end, bool ancestor_snapshot) {
     const auto source_id = out.nodes[owner].source;
     auto data = out.sources[source_id].nwf;
@@ -1737,7 +2050,8 @@ class Loader {
     const bool need_global = have_transforms || have_product_selectors ||
                              have_saved_paths || global_appearances ||
                              have_texture_targets;
-    if (!need_global && !have_embedded) {
+    const bool review = options.index_nwf_paths && !data->paths.empty();
+    if (!need_global && !have_embedded && !review) {
       unresolved_products();
       bind_saved_paths(owner, no_saved_target);
       return;
@@ -1823,6 +2137,27 @@ class Loader {
       return index;
     };
     std::map<const Model *, std::vector<Id>> first_paths;
+    if (review) {
+      std::vector<Id> scope(data->paths.size(), none);
+      for (Id i = 1; i < scope.size(); ++i) {
+        const auto &p = data->paths[i];
+        if (p.parent)
+          scope[i] = scope[p.parent];
+        else if (p.type == 32) {
+          const auto r = reference_root(p);
+          if (r && *r != none && !reference_models[*r].multiple)
+            scope[i] = reference_models[*r].only;
+        } else if (leaves.size() == 1 && data->references.size() == 1)
+          scope[i] = leaves.front();
+      }
+      project_paths(owner, *data, scope, path_unit_scale, indices,
+                    path_bounds_cache, first_paths);
+      if (!need_global && !have_embedded) {
+        unresolved_products();
+        bind_saved_paths(owner, no_saved_target);
+        return;
+      }
+    }
     auto resolve_table = [&](std::span<const NwfPath> paths, uint32_t flags,
                              bool empty_root, bool local) {
       Mapping mapping(paths.size());
@@ -2840,6 +3175,8 @@ public:
       const auto [owner, node, instance] = key;
       out.transform_overrides.push_back({owner, node, instance, value});
     }
+    std::sort(out.nwf_path_tables.begin(), out.nwf_path_tables.end(),
+              [](const auto &a, const auto &b) { return a.owner < b.owner; });
     std::sort(out.saved_path_bindings.begin(), out.saved_path_bindings.end(),
               [](const auto &a, const auto &b) {
                 return std::tie(a.owner, a.block, a.path_link) <
@@ -2876,6 +3213,33 @@ std::optional<uint8_t> project_root_overrides(const Project &p, Id occurrence,
 Project load_project(const std::filesystem::path &path,
                      ProjectOptions options) {
   return Loader(std::move(options)).run(path);
+}
+const NwfPathTable *nwf_path_table(const Project &p, Id owner) {
+  const auto &tables = p.nwf_path_tables;
+  const auto it = std::lower_bound(tables.begin(), tables.end(), owner,
+      [](const auto &table, Id key) { return table.owner < key; });
+  return it != tables.end() && it->owner == owner ? &*it : nullptr;
+}
+uint8_t single_path_state(uint8_t state, PathLinkProfile profile, uint32_t mode) {
+  const bool legacy = profile == PathLinkProfile::freedom_2013;
+  detail::require(state <= (legacy ? 5 : 6), "invalid path match state");
+  return !legacy && state == 5 && (mode & 1) ? 6 : state;
+}
+PathLinkSelection filter_path_states(std::span<const uint8_t> states,
+                                     PathLinkProfile profile, uint32_t mode) {
+  const bool legacy = profile == PathLinkProfile::freedom_2013;
+  const uint8_t missing = legacy ? 5 : 6;
+  PathLinkSelection result;
+  for (size_t i = 0; i < states.size(); ++i) {
+    const auto state = single_path_state(states[i], profile, mode);
+    if (state == missing || (legacy && state == 4 && (mode & 2)))
+      continue;
+    result.state = std::max(result.state, state);
+    result.slots.push_back(i);
+  }
+  if (result.slots.size() != states.size())
+    result.state = result.slots.empty() ? missing : missing - 1;
+  return result;
 }
 const SavedPathBinding *saved_path_binding(const Project &project, Id owner,
                                            Id block, Id path_link) {

@@ -433,7 +433,8 @@ static void read_path_tree(Cursor &r, uint32_t &kind, uint32_t &flags,
     NwfPath p;
     p.parent = stack.back();
     read_path_identity(r, p, flags, remaining);
-    if (signed_depth < 0)
+    p.terminal = signed_depth < 0;
+    if (p.terminal)
       read_path_bounds(r, p, flags);
     auto id = static_cast<Id>(paths.size());
     paths.push_back(std::move(p));
