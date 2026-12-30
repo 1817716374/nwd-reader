@@ -919,6 +919,36 @@ Call `auto graph = nwd::asset_graph(asset);` once per shared version 2 JSON asse
 
 `graph.uris[i]` corresponds to `graph.description.uris[i]`. The latter's `owner`, `parameter` and `ordinal` identify the property value. Matches use exact nonempty aliases within one asset and retain all duplicates. Use `match.first` and `match.count` to select entries in `graph.candidates`, then index `graph.files` by each entry. Exactly one of `file` and `embedded` indexes `asset.files` or `asset.embedded_files`, respectively. For external slots, check `TextureFile::status` for actual availability.
 
+#### 材质参数和纹理坐标 / Material values and texture coordinates
+
+需要类型化参数时，对每份共享 JSON 资产调用一次 `nwd::asset_values(asset)`。结果的 `graph` 包含完整材质图，可直接使用 `AssetTextureUse::owner` 和 `parameter`。查询返回的视图依赖结果对象的生命周期，查询期间请保持它不变。
+
+For typed parameters, call `nwd::asset_values(asset)` once per shared JSON asset. Its `graph` contains the full material graph. Use the matching `AssetTextureUse::owner` and `parameter` directly. Keep the result alive and unchanged while using spans into it.
+
+```cpp
+#include <nwd/asset_values.hpp>
+
+void inspect_material(const nwd::Asset &asset) {
+    const auto data = nwd::asset_values(asset);
+    for (nwd::Id i = 0; i < data.nodes.size(); ++i) {
+        const auto ids = nwd::asset_identifiers(data, i);
+        const auto map = nwd::texture_mapping(data, i);
+        const auto p = data.find(i, "scalars", "texture_RealWorldScaleX");
+        if (p == nwd::none) continue;
+        const auto original = data.elements(i, p);
+        const auto width_m = data.meters(i, p);
+        // map->scale_meters[0] gives the same width for a single scale value.
+    }
+}
+```
+
+- `range(i, p).form` 区分缺少 `values`、单个值和数组。`elements` 保留顺序，支持空值、布尔、64 位整数、浮点、字符串及 RGBA。未投影元素为 `std::monostate`，仍可查看 `values_json` 和原始 `asset.json`。记录上限也计入每个值。
+- `range(i, p).form` distinguishes absent `values`, a single value and an array. Ordered elements include null, Boolean, 64-bit integers, floating point, strings and RGBA. A `std::monostate` leaves an element unprojected. See `values_json` and the original `asset.json`. Each element counts toward the record limit.
+- `texture_mapping` 提供 UV、重复、通道、锁定、位图、凹凸和三分量程序纹理参数。长度按各字段的 `Inch`、`Foot`、`CentiMeter`、`MilliMeter` 或 `Meter` 单独换算。缺失、类型不符或无法换算时返回空选项。角度和通道保留存储值。
+- `texture_mapping` exposes UV, repeat, channel, lock, bitmap, bump and three-component procedural fields. Length conversion uses each field's own `Inch`, `Foot`, `CentiMeter`, `MilliMeter` or `Meter` unit. Missing, incompatible or unconvertible fields leave the relevant optional empty. Angles and channel codes retain their stored values.
+- `asset_identifiers` 分别读取实例、版本、交换和材质库标识。有效的非零 GUID 使用 Windows 字节序。`VersionGUID` 也可能是普通文本。不能仅凭这些字段合并节点。
+- `asset_identifiers` reads instance, version, exchange and library identifiers independently. Nonzero GUIDs use Windows byte order. `VersionGUID` can contain plain text. These fields alone do not establish node identity.
+
 #### 项目纹理关联 / Project texture bindings
 
 启用 `ProjectOptions::load_textures` 后，`project.texture_uses` 为每个 JSON URI 字符串保留一条记录，包括空串、预览和未启用的引用。用 `source/model/asset` 定位共享资产，再用 `owner/parameter/ordinal` 定位该图中的属性值。`reachable` 和 `enabled_path` 只描述从根节点出发的路径。资产是否被当前实例选中还会影响 `TextureFile::active`。根缺失或没有 URI 信息时，文件检查采取保守策略。

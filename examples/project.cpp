@@ -1,4 +1,5 @@
 #include <nwd/reader.hpp>
+#include <nwd/asset_values.hpp>
 #include <nwd/studio.hpp>
 #include <iostream>
 static void print_record(const nwd::ModelRecord &record) {
@@ -32,10 +33,20 @@ static const char *content_status(
 // Query each shared asset once, even if several occurrences select it.
 static void inspect_assets(const nwd::Model &model) {
   size_t count = 0, nodes = 0, roles = 0, files = 0, embedded = 0;
+  size_t dimensions = 0, named_versions = 0;
   for (const auto &asset : model.assets) {
     if (asset.json.empty() || asset.protein)
       continue;
-    const auto graph = nwd::asset_graph(asset);
+    const auto data = nwd::asset_values(asset);
+    const auto &graph = data.graph;
+    for (nwd::Id owner = 0; owner < data.nodes.size(); ++owner) {
+      const auto mapping = nwd::texture_mapping(data, owner);
+      if (mapping && mapping->scale_meters[0] && mapping->scale_meters[1])
+        ++dimensions;
+      const auto ids = nwd::asset_identifiers(data, owner);
+      if (ids.version.status == nwd::AssetIdentifier::Status::text)
+        ++named_versions;
+    }
     ++count;
     nodes += graph.nodes.size();
     for (size_t i = 0; i < graph.uris.size(); ++i) {
@@ -58,7 +69,9 @@ static void inspect_assets(const nwd::Model &model) {
   if (count)
     std::cout << "JSON assets " << count << ", nodes " << nodes
               << ", nonempty texture URIs " << roles << ", file slots "
-              << files << ", embedded matches " << embedded << '\n';
+              << files << ", embedded matches " << embedded
+              << ", maps with physical dimensions " << dimensions
+              << ", textual versions " << named_versions << '\n';
 }
 static int run(const std::filesystem::path &file) {
   try {

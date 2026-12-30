@@ -1,5 +1,6 @@
 #include "dwfx_cache.hpp"
 #include "internal.hpp"
+#include "guid_text.hpp"
 #include "matrix4.hpp"
 #include <charconv>
 #include <map>
@@ -50,27 +51,10 @@ Id child(const Xml &d, Id parent, View kind) {
   return result;
 }
 std::optional<Guid> parse_guid(View v) {
-  if (v.size() == 38 && v.front() == '{' && v.back() == '}')
-    v = v.substr(1, 36);
-  if (v.size() != 36)
+  auto guid = detail::read_guid_text(v);
+  if (guid && *guid == Guid{})
     return {};
-  Guid g{};
-  size_t at = 0;
-  for (size_t i = 0; i < 16; ++i) {
-    if ((i == 4 || i == 6 || i == 8 || i == 10) && v[at++] != '-')
-      return {};
-    auto begin = v.data() + at;
-    auto r = std::from_chars(begin, begin + 2, g[i], 16);
-    if (r.ec != std::errc{} || r.ptr != begin + 2)
-      return {};
-    at += 2;
-  }
-  if (g == Guid{})
-    return {};
-  std::reverse(g.begin(), g.begin() + 4);
-  std::swap(g[4], g[5]);
-  std::swap(g[6], g[7]);
-  return g;
+  return guid;
 }
 // DWF stores compact identifiers using '+' and '_' for indices 62/63.
 // Reject incomplete input rather than treating a partial decode as a GUID.

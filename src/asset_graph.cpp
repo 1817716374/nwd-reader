@@ -1,5 +1,7 @@
 #include "internal.hpp"
 #include "json.hpp"
+#include "nwd/asset_values.hpp"
+#include <cmath>
 #include <map>
 
 namespace nwd {
@@ -26,7 +28,56 @@ AssetNode::Labels labels(const nlohmann::json &node, const char *name,
   return it->get<std::vector<std::string>>();
 }
 
-AssetDescription describe(const Asset &asset, uint64_t &remaining) {
+AssetValue typed_value(const nlohmann::json &v, bool color) {
+  if (v.is_null())
+    return nullptr;
+  if (v.is_boolean())
+    return v.get<bool>();
+  if (v.is_number_unsigned())
+    return v.get<uint64_t>();
+  if (v.is_number_integer())
+    return v.get<int64_t>();
+  if (v.is_number_float())
+    return v.get<double>();
+  if (v.is_string())
+    return v.get<std::string>();
+  if (color && v.is_object() && v.size() == 4) {
+    for (const char *key : {"r", "g", "b", "a"}) {
+      auto it = v.find(key);
+      if (it == v.end() || !it->is_number())
+        return {};
+      // Do not round large integer components to an inexact double.
+      if (it->is_number_integer() && std::abs(it->get<double>()) >= 0x1p53)
+        return {};
+    }
+    return AssetRgba{v.at("r").get<double>(), v.at("g").get<double>(),
+                     v.at("b").get<double>(), v.at("a").get<double>()};
+  }
+  return {};
+}
+void capture_values(AssetValues &out, const nlohmann::json &p, bool color,
+                    uint64_t &remaining) {
+  ++out.nodes.back().count;
+  auto &range = out.parameters.emplace_back();
+  range.first = static_cast<Id>(out.values.size());
+  auto it = p.find("values");
+  if (it == p.end())
+    return;
+  const bool array = it->is_array();
+  size_t count = array ? it->size() : 1;
+  debit(remaining, count);
+  range.count = static_cast<Id>(count);
+  range.form =
+      array ? AssetValueRange::Form::array : AssetValueRange::Form::single;
+  if (array) {
+    for (const auto &v : *it)
+      out.values.push_back(typed_value(v, color));
+  } else {
+    out.values.push_back(typed_value(*it, color));
+  }
+}
+AssetDescription describe(const Asset &asset, uint64_t &remaining,
+                          AssetValues *typed) {
   detail::require(
       !asset.protein,
       "legacy Protein asset retains an object graph, not asset JSON");
@@ -46,6 +97,8 @@ AssetDescription describe(const Asset &asset, uint64_t &remaining) {
     for (const auto &[id, v] : materials.items()) {
       Id owner = static_cast<Id>(out.nodes.size());
       auto &node = out.nodes.emplace_back();
+      if (typed)
+        typed->nodes.push_back({static_cast<Id>(typed->parameters.size()), 0});
       node.id = id;
       node.definition = v.value("definition", std::string{});
       node.name = v.value("tag", std::string{});
@@ -81,6 +134,8 @@ AssetDescription describe(const Asset &asset, uint64_t &remaining) {
           }
           a.has_connection_flag = p.contains("IsConnectionEnabled");
           a.connections_enabled = p.value("IsConnectionEnabled", true);
+          if (typed)
+            capture_values(*typed, p, cat == "colors", remaining);
           if (!p.contains("values"))
             continue;
           const auto &values = p.at("values");
@@ -204,18 +259,27 @@ void link_files(AssetGraph &g, const Asset &asset, uint64_t &remaining) {
       m.status = Status::missing;
   }
 }
+AssetGraph build_graph(const Asset &asset, uint64_t max_records,
+                       AssetValues *values) {
+  uint64_t remaining = std::min<uint64_t>(max_records, none - 1);
+  AssetGraph g;
+  g.description = describe(asset, remaining, values);
+  link_materials(g);
+  link_files(g, asset, remaining);
+  return g;
+}
 } // namespace
 
 AssetDescription describe_asset(const Asset &asset) {
   uint64_t remaining = none - 1;
-  return describe(asset, remaining);
+  return describe(asset, remaining, nullptr);
 }
 AssetGraph asset_graph(const Asset &asset, uint64_t max_records) {
-  uint64_t remaining = std::min<uint64_t>(max_records, none - 1);
-  AssetGraph g;
-  g.description = describe(asset, remaining);
-  link_materials(g);
-  link_files(g, asset, remaining);
-  return g;
+  return build_graph(asset, max_records, nullptr);
+}
+AssetValues asset_values(const Asset &asset, uint64_t max_records) {
+  AssetValues out;
+  out.graph = build_graph(asset, max_records, &out);
+  return out;
 }
 } // namespace nwd
