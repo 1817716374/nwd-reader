@@ -46,6 +46,16 @@ class GraphReader {
     require(n <= options.max_objects, "metadata count resource limit");
     return n;
   }
+  void check_geometry(const GeometryObjectArena &arena, Id id) {
+    const auto type = graph.objects[id].type;
+    if (special_geometry_type(type)) {
+      require(geometry_owner(arena.special, id).data.type == type,
+              "cyclic or incomplete geometry object");
+    } else {
+      require(type >= 94 && type <= 96, "expected a geometry object");
+      (void)geometry_owner(arena.primitives, id);
+    }
+  }
   void validate_primitive_attributes(const GeometryPrimitiveObject &value,
                                      bool legacy = false) {
     auto &arena = *graph.geometry_arena;
@@ -650,17 +660,7 @@ public:
         value.inline_geometry = object();
         require(value.inline_geometry != none,
                 "null inline geometry reference");
-        const auto type = graph.objects[value.inline_geometry].type;
-        if (type == 103 || type == 104 || type == 105 || type == 181) {
-          require(
-              geometry_owner(arena.special, value.inline_geometry).data.type ==
-                  type,
-              "geometry object has no completed payload");
-        } else {
-          require(type >= 94 && type <= 96,
-                  "expected inline primitive, not a geometry reference");
-          (void)geometry_owner(arena.primitives, value.inline_geometry);
-        }
+        check_geometry(arena, value.inline_geometry);
         o.references.push_back({graph_id, value.inline_geometry});
       }
       value.user_fields_present = version >= 2;
@@ -718,6 +718,25 @@ public:
           r, o.type, static_cast<uint32_t>(n), *geometry_context,
           options.max_objects);
       arena.attributes.push_back({index, std::move(value)});
+      break;
+    }
+    case 101: {
+      auto &arena = geometry_arena();
+      const auto slot = arena.special.size();
+      arena.special.emplace_back();
+      arena.special[slot].owner = index;
+      auto fields = std::make_shared<BillboardFields>();
+      fields->child = ref();
+      if (fields->child.object != none)
+        check_geometry(arena, fields->child.object);
+      o.references.push_back(fields->child);
+      for (auto &v : fields->up)
+        v = r.read<double>();
+      for (auto &v : fields->right)
+        v = r.read<double>();
+      auto &data = arena.special[slot].data;
+      data.type = o.type;
+      data.billboard = std::move(fields);
       break;
     }
     case 103: {

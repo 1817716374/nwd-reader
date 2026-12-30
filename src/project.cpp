@@ -1,4 +1,4 @@
-#include "internal.hpp"
+#include "geometry_stream.hpp"
 #include "nwd/studio.hpp"
 #include "guid_store.hpp"
 #include "nwc_companion.hpp"
@@ -1051,7 +1051,7 @@ class Loader {
       for (Id mid = 0; mid < source.scene->models.size(); ++mid) {
         const auto &model = source.scene->models[mid];
         for (Id gid = 0; gid < model.geometries.size(); ++gid) {
-          const auto &external = model.geometries[gid].external;
+          const auto *external = page_external(model.geometries[gid]);
           if (!external)
             continue;
           auto reference = file_reference(sid, external->source_path, 0,
@@ -3562,9 +3562,9 @@ class Loader {
         out.nodes.push_back(std::move(n));
         if (!options.resolve_external_geometry)
           for (const auto &g : m.geometries)
-            if (g.external) {
+            if (const auto *external = page_external(g)) {
               missing("external geometry resolution disabled: " +
-                      g.external->source_path);
+                      external->source_path);
               break;
             }
       }

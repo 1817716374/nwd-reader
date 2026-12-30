@@ -1,4 +1,4 @@
-#include "internal.hpp"
+#include "geometry_stream.hpp"
 namespace nwd::detail {
 template <class T>
 static const T &owned(const std::vector<T> &values, Id owner) {
@@ -47,6 +47,7 @@ void project_inline_model(Model &model, uint32_t version,
     case 94:
     case 95:
     case 96:
+    case 101:
     case 103:
     case 104:
     case 105:
@@ -95,7 +96,7 @@ void project_inline_model(Model &model, uint32_t version,
   budget(model.inline_partition->shape_bindings.size(), sizeof(Instance));
   for (const auto &binding : projection->geometries) {
     const auto type = graph.objects[binding.owner].type;
-    if (type == 103 || type == 104 || type == 105 || type == 181) {
+    if (special_geometry_type(type)) {
       budget(owned(arena.special, binding.owner).data.text.size(), 1);
       continue;
     }
@@ -126,7 +127,7 @@ void project_inline_model(Model &model, uint32_t version,
   parallel_for(projection->geometries.size(), options.threads, [&](size_t i) {
     const auto binding = projection->geometries[i];
     const auto type = graph.objects[binding.owner].type;
-    if (type == 103 || type == 104 || type == 105 || type == 181) {
+    if (special_geometry_type(type)) {
       model.geometries[binding.value] =
           owned(arena.special, binding.owner).data;
       return;

@@ -432,6 +432,33 @@ NWF 匹配诊断优先用位 16 的路径盒评分。仅有位 32 时使用节�
 
 NWF diagnostics score the bit 16 path box first and use the node box for bit 32 alone. Spatial filtering checks placed fragments separately. Bit 32 still needs wider validation on original files. The default strict bindings remain independent.
 
+**Billboard 子几何 / Billboard child geometry**
+
+类型 101 的 `geometry.billboard` 保存子几何引用、向上向量 `up` 和向右向量 `right`。库保留原始双精度值，不根据相机生成朝向。子几何可能为空、嵌套或被多个对象共享。下面的视图借用源数据，使用时需保持模型或独立记录存活。
+
+Type 101 stores a nullable child geometry and two double-precision vectors, `up` and `right`. These are the saved values. The library does not compute a camera-facing transform. Keep the model or standalone record alive while using borrowed views.
+
+```cpp
+if (geometry.billboard) {
+    auto child = nwd::billboard_child(model, geometry);
+    while (child.special && child.special->billboard)
+        child = nwd::billboard_child(child);
+    if (child.primitive && child.coordinates) {
+        const auto& positions = child.coordinates->values;
+        const auto& slots = child.coordinates->indices;
+        const auto* colors = child.attributes[2];
+        // UV, normal and color have separate indices.
+    }
+    if (child.special && child.special->type == 103) {
+        auto style = nwd::resolve_graph_text_style(model, child);
+    }
+}
+```
+
+`geometry_object_view(graph, owner)` 可直接访问共享对象。使用 `decode_billboard_record(bytes, version, compression, shared_nodes, schemas)` 单独解码几何页内的一条完整记录时，`shared_nodes` 表示文字样式使用共享表。嵌套的外部几何仍由工程加载器解析，记录归属的几何编号指向该页的外层 Billboard。
+
+Use `geometry_object_view(graph, owner)` for a shared object. For a standalone page record, call `decode_billboard_record(bytes, version, compression, shared_nodes, schemas)`. The Boolean selects shared text styles. For an external descriptor nested in a page, the project loader reports the enclosing billboard’s geometry ID.
+
 **旧版 NW3 几何引用 / Legacy NW3 geometry references**
 
 内联分区中的类型 62、80、81 分别将三角带、点集、折线与引用字段保存为一个对象。原始类型保留在 `Object::type`。`geometry_arena->references` 和 `geometry_arena->primitives` 使用同一 `owner`。内部图元没有单独的对象号，因此 `inline_geometry` 为 `nwd::none`。通过 `model.geometry_references[instance.geometry_reference].geometry` 取得复用的几何索引。类型 87 是空载荷的缓存节点，只保留对象身份。

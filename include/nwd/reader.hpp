@@ -780,6 +780,12 @@ struct TextGeometryFields {
   std::shared_ptr<const ObjectGraph> record_graph;
   bool text_is_null = false; // distinguish a saved null string from empty text
 };
+struct BillboardFields {
+  Reference child; // nullable geometry object, not a GeomRef or page index
+  std::array<double, 3> up{}, right{}; // saved vectors, no normalization
+  // Only standalone page roots own this graph. Nested objects borrow it.
+  std::shared_ptr<const ObjectGraph> record_graph;
+};
 struct Geometry {
   uint32_t type = 0, flags = 0;
   std::string text;
@@ -792,10 +798,11 @@ struct Geometry {
       external; // descriptor, not an embedded mesh
   std::shared_ptr<const CoordinateQuantization> coordinate_quantization;
   std::shared_ptr<const TextGeometryFields> text_fields;
+  std::shared_ptr<const BillboardFields> billboard; // type 101
 };
 struct GeometrySpecialObject {
   Id owner = none;
-  Geometry data; // text103, circle104, cylinder105 or external181 descriptor
+  Geometry data; // billboard101, text103, circle104, cylinder105 or external181
 };
 // Shared object records keep graph-local identity; no copied per-primitive
 // coordinate or attribute arrays. Owners and references index ObjectGraph.
@@ -5030,6 +5037,24 @@ Geometry decode_primitive_record(std::span<const uint8_t> data,
                                  uint32_t version,
                                  const GeometryCompression &compression,
                                  uint64_t max_entries = 100000000);
+// Borrowed pointers. Keep the source graph (or page root) alive.
+struct GeometryObjectView {
+  const ObjectGraph *graph = nullptr;
+  Id owner = none;
+  const Geometry *special = nullptr;
+  const GeometryPrimitiveObject *primitive = nullptr;
+  const GeometryCoordinateObject *coordinates = nullptr;
+  std::array<const AttributeArray *, 3> attributes{}; // UV, normal, color
+};
+GeometryObjectView geometry_object_view(const ObjectGraph &, Id owner);
+// Null children return an empty view. For nested billboards pass the previous
+// view so that graph-local IDs stay in the same namespace.
+GeometryObjectView billboard_child(const Model &, const Geometry &);
+GeometryObjectView billboard_child(const GeometryObjectView &);
+Geometry decode_billboard_record(std::span<const uint8_t>, uint32_t version,
+                                 const GeometryCompression &, bool shared_nodes,
+                                 std::span<const SchemaDefinition> schemas = {},
+                                 uint64_t max_entries = 100000000);
 enum class TextStyleStatus {
   not_text,
   null_style,
@@ -5045,6 +5070,8 @@ struct TextStyleResolution {
 // A view into model/page storage. Unavailable includes an unloaded or
 // out-of-range table; raw saved identities remain in Geometry::text_fields.
 TextStyleResolution resolve_text_style(const Model &, const Geometry &);
+TextStyleResolution resolve_graph_text_style(const Model &,
+                                             const GeometryObjectView &);
 CurrentView decode_current_view(std::span<const uint8_t> data,
                                 uint32_t version);
 std::vector<uint32_t> triangle_indices(const Geometry &geometry);

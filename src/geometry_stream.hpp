@@ -46,6 +46,29 @@ struct GeometryStreamContext {
   bool reference_uses_store() const { return version >= 25 && paged; }
 };
 
+inline bool special_geometry_type(uint32_t type) {
+  return type == 101 || type == 103 || type == 104 || type == 105 || type == 181;
+}
+// An inline-model child already has its own Model::geometries slot.
+// A billboard page owns a private graph instead. Follow only that chain.
+inline GeometryObjectView page_billboard_leaf(const Geometry &root) {
+  const auto &fields = *root.billboard;
+  auto child = geometry_object_view(*fields.record_graph, fields.child.object);
+  size_t remaining = fields.record_graph->objects.size();
+  while (child.special && child.special->billboard) {
+    require(remaining != 0, "cyclic billboard chain");
+    --remaining;
+    child = billboard_child(child);
+  }
+  return child;
+}
+inline const ExternalGeometry *page_external(const Geometry &root) {
+  if (root.billboard && root.billboard->record_graph) {
+    const auto child = page_billboard_leaf(root);
+    return child.special ? child.special->external.get() : nullptr;
+  }
+  return root.external.get();
+}
 inline void read_external_header(Cursor &r, ExternalGeometry &e) {
   e.loader = r.string(&e.null_strings[0]);
   e.format = r.string(&e.null_strings[1]);

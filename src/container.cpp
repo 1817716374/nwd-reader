@@ -635,8 +635,19 @@ Scene Document::read_scene() const {
         read_geometry(m, impl_->file, c, impl_->options,
                       &*page_context, version(), use_shared);
       }
-      size_t external_count = 0;
-      for (auto &g : m.geometries)
+      size_t external_count = 0, invalid_attributes = 0;
+      for (auto &g : m.geometries) {
+        if (g.billboard && g.billboard->record_graph) {
+          const auto child = page_billboard_leaf(g);
+          if (child.special && child.special->external)
+            ++external_count;
+          for (const auto *attribute : child.attributes)
+            if (attribute && !attribute->finite)
+              ++invalid_attributes;
+        }
+        for (const auto &a : g.attributes)
+          if (!a.finite)
+            ++invalid_attributes;
         if (g.external) {
           ++external_count;
           if (g.external->payload_decoded)
@@ -645,6 +656,7 @@ Scene Document::read_scene() const {
           decode_external_payload(*e, out.schemas, version());
           g.external = std::move(e);
         }
+      }
       if (external_count)
         out.warnings.push_back(
             m.name + ": " + std::to_string(external_count) +
@@ -652,11 +664,6 @@ Scene Document::read_scene() const {
             "not decoded from external descriptors; schema properties and "
             "bounds decoded");
       out.parsed_chunks[static_cast<size_t>(&c - out.chunks.data())] = true;
-      size_t invalid_attributes = 0;
-      for (const auto &g : m.geometries)
-        for (const auto &a : g.attributes)
-          if (!a.finite)
-            ++invalid_attributes;
       if (invalid_attributes)
         out.warnings.push_back(m.name + ": " +
                                std::to_string(invalid_attributes) +

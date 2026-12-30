@@ -423,12 +423,14 @@ static Geometry geometry_record(std::span<const uint8_t> data,
     g.external = std::move(e);
     return g;
   }
-  if (g.type == 103) {
+  if (g.type == 101 || g.type == 103) {
+    if (g.type == 101 && !context)
+      throw UnsupportedLayout("billboard requires a geometry stream context");
     if (context) {
       text_version = context->version;
       use_shared_nodes = context->use_shared_nodes;
     }
-    if (!use_shared_nodes) {
+    if (g.type == 101 || !use_shared_nodes) {
       auto graph = std::make_shared<ObjectGraph>();
       GeometryStreamContext local =
           context ? *context : GeometryStreamContext{};
@@ -440,12 +442,21 @@ static Geometry geometry_record(std::span<const uint8_t> data,
       const auto root = reader.object(r);
       r.exact();
       require(root == 0 && graph->geometry_arena &&
-                  !graph->geometry_arena->special.empty(),
-              "text page root");
+                  !graph->geometry_arena->special.empty() &&
+                  graph->geometry_arena->special.front().owner == root,
+              "invalid geometry page root");
+      graph->roots.push_back(root);
       g = graph->geometry_arena->special.front().data;
-      auto fields = std::make_shared<TextGeometryFields>(*g.text_fields);
-      fields->record_graph = std::move(graph); // clone avoids a graph cycle
-      g.text_fields = std::move(fields);
+      // Clone only the root descriptor so no graph owns itself.
+      if (g.billboard) {
+        auto fields = std::make_shared<BillboardFields>(*g.billboard);
+        fields->record_graph = std::move(graph);
+        g.billboard = std::move(fields);
+      } else {
+        auto fields = std::make_shared<TextGeometryFields>(*g.text_fields);
+        fields->record_graph = std::move(graph);
+        g.text_fields = std::move(fields);
+      }
       return g;
     }
     auto fields = read_text_parameters(r, g, text_version);
@@ -523,6 +534,22 @@ Geometry detail::decode_geometry_record(std::span<const uint8_t> data,
   return geometry_record(data, selected.compression.normal_precision,
                          !(selected.compression.flags & 1), false, &selected,
                          max_entries);
+}
+Geometry decode_billboard_record(std::span<const uint8_t> data, uint32_t version,
+                                 const GeometryCompression &compression,
+                                 bool shared_nodes,
+                                 std::span<const SchemaDefinition> schemas,
+                                 uint64_t max_entries) {
+  detail::Cursor header(data, "billboard record");
+  detail::require(header.u32() == 100 && header.u32() == 101,
+                  "expected a billboard record");
+  detail::GeometryStreamContext context;
+  context.version = version;
+  context.compression = compression;
+  context.paged = true;
+  context.use_shared_nodes = shared_nodes;
+  context.schemas = schemas;
+  return detail::decode_geometry_record(data, context, 0, max_entries);
 }
 Geometry decode_primitive_record(std::span<const uint8_t> data,
                                  uint32_t version,

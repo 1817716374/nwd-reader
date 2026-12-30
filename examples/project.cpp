@@ -108,6 +108,21 @@ static int run(const std::filesystem::path &file) {
         }
       };
       for (const auto &model : scene.models) {
+        for (const auto &geometry : model.geometries) {
+          if (!geometry.billboard)
+            continue;
+          auto child = nwd::billboard_child(model, geometry);
+          while (child.special && child.special->billboard)
+            child = nwd::billboard_child(child);
+          if (child.primitive)
+            std::cout << "billboard vertices " << child.primitive->vertex_count
+                      << '\n';
+          if (child.special && child.special->type == 103) {
+            const auto style = nwd::resolve_graph_text_style(model, child);
+            if (style.status == nwd::TextStyleStatus::resolved)
+              std::cout << "billboard text " << child.special->text << '\n';
+          }
+        }
         inspect(model.shared_nodes);
         for (const auto &graph : model.graphs)
           inspect(graph);

@@ -361,7 +361,67 @@ ProteinUriReadResolution ExternalReferenceIndex::resolve_protein_uri(
   const auto type = out.classification->type;
   return query_protein(std::move(out), type);
 }
-TextStyleResolution resolve_text_style(const Model &model, const Geometry &g) {
+GeometryObjectView geometry_object_view(const ObjectGraph &graph, Id owner) {
+  using detail::require;
+  if (owner == none)
+    return {};
+  require(graph.geometry_arena && owner < graph.objects.size(),
+          "geometry object outside graph");
+  const auto &arena = *graph.geometry_arena;
+  auto find = [](const auto &table, Id id) {
+    const auto it = std::lower_bound(
+        table.begin(), table.end(), id,
+        [](const auto &v, Id key) { return v.owner < key; });
+    require(it != table.end() && it->owner == id, "missing geometry payload");
+    return &*it;
+  };
+  GeometryObjectView out;
+  out.graph = &graph;
+  out.owner = owner;
+  const auto type = graph.objects[owner].type;
+  if (type == 12)
+    out.primitive = &find(arena.legacy_geometries, owner)->primitive;
+  else if ((type >= 94 && type <= 96) || type == 62 || type == 80 || type == 81)
+    out.primitive = find(arena.primitives, owner);
+  else {
+    out.special = &find(arena.special, owner)->data;
+    require(out.special->type == type, "geometry class mismatch");
+    return out;
+  }
+  if (out.primitive->coordinates != none)
+    out.coordinates = find(arena.coordinates, out.primitive->coordinates);
+  for (size_t i = 0; i < out.attributes.size(); ++i) {
+    const Id id = out.primitive->attributes[i];
+    if (id != none)
+      out.attributes[i] = &find(arena.attributes, id)->data;
+  }
+  return out;
+}
+GeometryObjectView billboard_child(const Model &model, const Geometry &g) {
+  detail::require(g.type == 101 && g.billboard, "expected a billboard");
+  const auto &b = *g.billboard;
+  if (b.child.object == none)
+    return {};
+  const ObjectGraph *graph = b.record_graph.get();
+  if (!graph) {
+    if (b.child.graph == none)
+      graph = &model.shared_nodes;
+    else {
+      detail::require(b.child.graph < model.graphs.size(),
+                      "billboard graph outside model");
+      graph = &model.graphs[b.child.graph];
+    }
+  }
+  return geometry_object_view(*graph, b.child.object);
+}
+GeometryObjectView billboard_child(const GeometryObjectView &view) {
+  detail::require(view.graph && view.special && view.special->type == 101 &&
+                      view.special->billboard,
+                  "expected a billboard view");
+  return geometry_object_view(*view.graph, view.special->billboard->child.object);
+}
+static TextStyleResolution text_style(const Model &model, const Geometry &g,
+                                      const ObjectGraph *source) {
   if (g.type != 103)
     return {};
   TextStyleResolution out{TextStyleStatus::unavailable};
@@ -380,7 +440,9 @@ TextStyleResolution resolve_text_style(const Model &model, const Geometry &g) {
     out.object = f->inline_style.object;
     if (out.object == none)
       return {TextStyleStatus::null_style};
-    if (f->record_graph)
+    if (source)
+      out.graph = source;
+    else if (f->record_graph)
       out.graph = f->record_graph.get();
     else if (f->inline_style.graph == none)
       out.graph = &model.shared_nodes;
@@ -394,6 +456,15 @@ TextStyleResolution resolve_text_style(const Model &model, const Geometry &g) {
                      ? TextStyleStatus::resolved
                      : TextStyleStatus::wrong_type;
   return out;
+}
+TextStyleResolution resolve_text_style(const Model &model, const Geometry &g) {
+  return text_style(model, g, nullptr);
+}
+TextStyleResolution resolve_graph_text_style(const Model &model,
+                                             const GeometryObjectView &view) {
+  if (!view.special)
+    return {};
+  return text_style(model, *view.special, view.graph);
 }
 } // namespace nwd
 namespace nwd {
