@@ -287,8 +287,8 @@ cmake --build build-examples --config Release --parallel
 | `Model` / `ModelIndex` | 模型几何、实例、属性、结构路径及查询索引 |
 | `metadata_type_name(type, version)` | 查询 184 个跨版本共用的类名。按读取器查询完整固定表见[类名表](docs/METADATA-TYPE-NAMES.md) |
 | `metadata_distant_light_fields(object)` | 以命名字段读取 12 项定向光数据：环境色、漫反射色、高光色和方向向量 |
-| `metadata_publish_fields(object, version)` | 读取容器版本 103 的 type 92 发布属性：8 个字符串 ID、原始日期值、flags 和已确认的策略位；[字段说明](docs/METADATA-PUBLISH-ATTRIBUTE.md) |
-| `Object::properties` (types 84/86) | 有序属性名和值；旧流版本的扩展字符串也会保留；[布局说明](docs/METADATA-PROPERTY-ATTRIBUTES.md) |
+| `metadata_publish_fields(object, version)` | 读取类型 92 的八个文本字段、原始时间、Unix 秒和发布选项。[字段说明](docs/METADATA-PUBLISH-ATTRIBUTE.md) |
+| `Object::properties` (types 84/86) | 读取有序的属性名和值。旧版类型 86 的类别引用保存在 `class_name`。[布局说明](docs/METADATA-PROPERTY-ATTRIBUTES.md) |
 | `metadata_light_state_fields(object)` | 读取 type 27 定向光及 type 28/29 点光、聚光的原始启用值、eye/投影阴影状态位和未知位；`SavedLight::object` ID仅在各自对象图内有效 |
 | `metadata_material_fields(object)` | 以命名字段读取 14 项扩展材质数据：四种颜色、光泽度和透明度 |
 | `metadata_protein_material_asset_reference(object)` | 读取 type 200 属性保存的 Protein 资产图引用，保留 graph/object 身份和空引用；不据此判定外观是否激活 |
@@ -1904,6 +1904,35 @@ void visit_spatial_lists(const nwd::Scene& scene, nwd::Id model, Emit emit) {
     }
 }
 ```
+
+## 发布记录与所属节点 / Publication records and owners
+
+用 `Options.products = true` 加载文件级发布信息。`publication_index(scene, model_id)` 保留每个类型 92 对象的来源、属性序号、所属节点与全部路径。未加载产品块时仍可查询模型记录，`products_loaded` 为假。仅有文件级发布信息时，请遍历 `index.blocks` 并检查对应的 `ProductBlock::status`。
+
+Enable `Options.products` to load publication blocks. The index retains each type 92 object, its direct owners, attribute slots and path occurrences. Model records remain available when `products_loaded` is false. A file can have publication blocks without model records. Inspect each entry in `index.blocks` and check its status before reading the value.
+
+```cpp
+#include <nwd/attributes.hpp>
+
+template<class Emit>
+void visit_publications(const nwd::Scene& scene, nwd::Id model_id, Emit emit) {
+    const auto& model = scene.models.at(model_id);
+    const auto index = nwd::publication_index(scene, model_id);
+    for (const auto& record : index.records) {
+        const auto& graph = model.graphs.at(record.attribute.graph);
+        const auto& object = graph.objects.at(record.attribute.object);
+        const auto fields = nwd::metadata_publish_fields(object, scene.version);
+        if (!fields) continue;
+        emit(record, nwd::resolve_string(graph, fields->subject),
+             nwd::resolve_string(graph, fields->author),
+             fields->published_unix_seconds(), fields->expiry_unix_seconds());
+    }
+}
+```
+
+`matching_blocks` 列出正文完全一致的已解码块。比较包含八个文本字段、空值状态、两项原始时间和完整发布标志。名称、类别和属性头独立保存。相同正文可以对应多个来源，库不选择当前生效的发布记录。详见[字段说明](docs/METADATA-PUBLISH-ATTRIBUTE.md)。
+
+`matching_blocks` lists decoded blocks with equal publication bodies, including all eight text fields and their null states, both time words and the full publication flags. Names, class references and attribute headers stay separate. Equal bodies can have different origins. The library leaves precedence to the caller. See the [field reference](docs/METADATA-PUBLISH-ATTRIBUTE.md).
 
 ## 属性名称与类别 / Property names and categories
 

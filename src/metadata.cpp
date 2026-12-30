@@ -1,6 +1,7 @@
 #include "internal.hpp"
 #include <nwd/attributes.hpp>
 #include "xref_string.hpp"
+#include <map>
 #include "spatial_rules.hpp"
 #include "geometry_stream.hpp"
 #include "shape_fields.hpp"
@@ -1475,11 +1476,14 @@ public:
       }
       break;
     case 92: {
-      common(o);
-      validate_publish_attribute_flags(o.flags, version);
       o.integers.push_back(0);
-      read_publish_body(
-          r, o.integers.back(), [&](unsigned) { o.strings.push_back(str()); },
+      read_publication(
+          r, version, o.flags, o.integers.front(),
+          [&] {
+            o.name = str();
+            o.class_name = name_ref();
+          },
+          [&](unsigned) { o.strings.push_back(str()); },
           [&](unsigned, int64_t time) {
             o.wide.push_back(static_cast<uint64_t>(time));
           });
@@ -2547,31 +2551,19 @@ std::string_view metadata_type_name(uint32_t type,
 std::optional<MetadataPublishFields>
 metadata_publish_fields(const Object &object,
                         uint32_t container_version) noexcept {
-  if (container_version != 103 || object.type != 92 ||
+  if (object.type != 92 ||
+      (container_version >= 41 && (object.flags & 0x10000)) ||
       object.strings.size() != 8 || object.integers.size() != 1 ||
       object.wide.size() != 2)
     return std::nullopt;
-  constexpr uint32_t has_password = 1u << 0;
-  constexpr uint32_t display_on_open = 1u << 1;
-  constexpr uint32_t has_expiry_date = 1u << 4;
-  constexpr uint32_t has_been_resaved = 1u << 5;
-  constexpr uint32_t allow_resave = 1u << 6;
-  constexpr uint32_t display_at_password = 1u << 7;
-  constexpr uint32_t embed_textures = 1u << 8;
-  constexpr uint32_t embed_database_properties = 1u << 9;
-  constexpr uint32_t prevent_object_property_export = 1u << 10;
-  constexpr uint32_t known_flags = has_password | display_on_open |
-                                   has_expiry_date | has_been_resaved |
-                                   allow_resave | display_at_password |
-                                   embed_textures |
-                                   embed_database_properties |
-                                   prevent_object_property_export;
   MetadataPublishFields result;
   result.flags = object.integers[0];
-  result.unknown_flags = result.flags & ~known_flags;
+  auto has = [&](PublishOption option) {
+    return (result.flags & static_cast<uint32_t>(option)) != 0;
+  };
   result.title = object.strings[0];
-  result.author = object.strings[1];
-  result.subject = object.strings[2];
+  result.subject = object.strings[1];
+  result.author = object.strings[2];
   result.publisher = object.strings[3];
   result.publish_date = object.wide[0];
   result.expiry_date = object.wide[1];
@@ -2579,17 +2571,18 @@ metadata_publish_fields(const Object &object,
   result.published_for = object.strings[5];
   result.comments = object.strings[6];
   result.keywords = object.strings[7];
-  result.has_password = (result.flags & has_password) != 0;
-  result.display_on_open = (result.flags & display_on_open) != 0;
-  result.has_expiry_date = (result.flags & has_expiry_date) != 0;
-  result.has_been_resaved = (result.flags & has_been_resaved) != 0;
-  result.allow_resave = (result.flags & allow_resave) != 0;
-  result.display_at_password = (result.flags & display_at_password) != 0;
-  result.embed_textures = (result.flags & embed_textures) != 0;
+  result.unknown_flags = result.flags & ~PublishInformation::known_flags;
+  result.has_password = has(PublishOption::has_password);
+  result.display_on_open = has(PublishOption::display_on_open);
+  result.has_expiry_date = has(PublishOption::has_expiry_date);
+  result.has_been_resaved = has(PublishOption::has_been_resaved);
+  result.allow_resave = has(PublishOption::allow_resave);
+  result.display_at_password = has(PublishOption::display_at_password);
+  result.embed_textures = has(PublishOption::embed_textures);
   result.embed_database_properties =
-      (result.flags & embed_database_properties) != 0;
+      has(PublishOption::embed_database_properties);
   result.prevent_object_property_export =
-      (result.flags & prevent_object_property_export) != 0;
+      has(PublishOption::prevent_object_property_export);
   return result;
 }
 
@@ -2676,6 +2669,150 @@ metadata_protein_material_asset_reference(const Object &object) noexcept {
   return object.references.front();
 }
 
+namespace {
+using AttributeMap = std::vector<std::unordered_map<Id, size_t>>;
+template <class Record, class Charge>
+void bind_attribute_owners(const Model &model,
+                           const AttributeMap &candidates_by_graph,
+                           std::vector<Record> &result, Charge charge) {
+  if (result.empty())
+    return;
+  for (Id graph_id = 0; graph_id < model.graphs.size(); ++graph_id) {
+    const auto &graph = model.graphs[graph_id];
+    for (Id owner_id = 0; owner_id < graph.objects.size(); ++owner_id) {
+      const auto &owner = graph.objects[owner_id];
+      for (Id ordinal = 0; ordinal < owner.attributes.size(); ++ordinal) {
+        const auto attribute = owner.attributes[ordinal];
+        if (attribute.graph >= candidates_by_graph.size())
+          continue;
+        const auto found =
+            candidates_by_graph[attribute.graph].find(attribute.object);
+        if (found == candidates_by_graph[attribute.graph].end())
+          continue;
+        charge();
+        typename Record::Owner binding;
+        binding.object = {graph_id, owner_id};
+        binding.attribute_ordinal = ordinal;
+        result[found->second].owners.push_back(std::move(binding));
+      }
+    }
+  }
+
+  if (!model.paths.empty() && model.hierarchy_graph < model.graphs.size()) {
+    // The partition owns path zero even when the separate hierarchy uses
+    // the same number for its placeholder. Inline layouts share one graph.
+    const auto root =
+        !model.graphs[0].roots.empty()
+            ? path_reference(model, 0)
+            : Reference{model.hierarchy_graph, model.paths[0].object};
+    std::unordered_map<Id, std::vector<std::pair<size_t, size_t>>> owner_paths;
+    for (size_t candidate = 0; candidate < result.size(); ++candidate)
+      for (size_t owner = 0; owner < result[candidate].owners.size(); ++owner) {
+        auto &binding = result[candidate].owners[owner];
+        const auto &ref = binding.object;
+        if (ref.graph == root.graph && ref.object == root.object) {
+          charge();
+          binding.paths.push_back(0);
+        }
+        if (ref.graph == model.hierarchy_graph)
+          owner_paths[ref.object].emplace_back(candidate, owner);
+      }
+    if (!owner_paths.empty())
+      for (Id path = 1; path < model.paths.size(); ++path) {
+        const auto found = owner_paths.find(model.paths[path].object);
+        if (found == owner_paths.end())
+          continue;
+        for (const auto &[candidate, owner] : found->second) {
+          charge();
+          result[candidate].owners[owner].paths.push_back(path);
+        }
+      }
+  }
+}
+
+struct PublicationBody {
+  uint32_t flags;
+  std::array<uint64_t, 2> time;
+  std::array<std::optional<std::string_view>, 8> text;
+  auto operator<=>(const PublicationBody &) const = default;
+};
+PublicationBody publication_body(const PublishInformation &v) {
+  PublicationBody key{v.flags,
+                      {uint64_t(v.published), uint64_t(v.expires)},
+                      {v.title, v.subject, v.author, v.publisher, v.copyright,
+                       v.published_for, v.comments, v.keywords}};
+  for (size_t i = 0; i < key.text.size(); ++i)
+    if (v.null_strings[i])
+      key.text[i].reset();
+  return key;
+}
+} // namespace
+
+PublicationIndex publication_index(const Scene &scene, Id model_id,
+                                   uint64_t max_entries) {
+  using detail::require;
+  require(model_id < scene.models.size(), "publication model index");
+  const auto &model = scene.models[model_id];
+  auto charge = [&] {
+    require(max_entries > 0, "publication index entry limit");
+    --max_entries;
+  };
+  PublicationIndex out;
+  std::map<PublicationBody, std::vector<Id>> bodies;
+  if (scene.products) {
+    out.products_loaded = true;
+    const auto &p = *scene.products;
+    require(p.blocks.size() == p.chunks.size() && p.blocks.size() < none,
+            "publication directory size");
+    constexpr std::string_view leaf = "LcOpNwdPublish";
+    const auto scoped = model.name + "\\" + std::string(leaf);
+    for (Id i = 0; i < p.blocks.size(); ++i) {
+      const auto &name = p.chunks[i].name;
+      if (name != leaf && (model.name.empty() || name != scoped))
+        continue;
+      charge();
+      out.blocks.push_back(i);
+      const auto &block = p.blocks[i];
+      if (block.status != ProductStatus::decoded)
+        continue;
+      const auto *v = std::get_if<PublishInformation>(&block.value);
+      require(v, "decoded publication block type");
+      bodies[publication_body(*v)].push_back(i);
+    }
+  }
+  require(model.graphs.size() < none && model.paths.size() < none,
+          "publication model size");
+  AttributeMap lookup(model.graphs.size());
+  for (Id graph = 0; graph < model.graphs.size(); ++graph) {
+    const auto &g = model.graphs[graph];
+    require(g.objects.size() < none, "publication graph size");
+    for (Id id = 0; id < g.objects.size(); ++id) {
+      const auto &o = g.objects[id];
+      if (o.type != 92)
+        continue;
+      const auto fields = metadata_publish_fields(o, scene.version);
+      require(fields.has_value(), "invalid publication attribute");
+      charge();
+      lookup[graph].emplace(id, out.records.size());
+      auto &record = out.records.emplace_back();
+      record.attribute = {graph, id};
+      PublicationBody key{fields->flags, {o.wide[0], o.wide[1]}, {}};
+      for (size_t j = 0; j < key.text.size(); ++j)
+        if (o.strings[j] != none)
+          key.text[j] = resolve_string(g, o.strings[j]);
+      const auto match = bodies.find(key);
+      if (match != bodies.end()) {
+        require(match->second.size() <= max_entries,
+                "publication index match limit");
+        max_entries -= match->second.size();
+        record.matching_blocks = match->second;
+      }
+    }
+  }
+  bind_attribute_owners(model, lookup, out.records, charge);
+  return out;
+}
+
 std::vector<MetadataProteinMaterialAssetCandidates>
 metadata_protein_material_asset_candidates(const Model &model) {
   std::unordered_map<std::string_view, std::vector<Id>> assets_by_json;
@@ -2693,8 +2830,7 @@ metadata_protein_material_asset_candidates(const Model &model) {
               .push_back(asset);
 
   std::vector<MetadataProteinMaterialAssetCandidates> result;
-  std::vector<std::unordered_map<Id, size_t>> candidates_by_graph(
-      model.graphs.size());
+  AttributeMap candidates_by_graph(model.graphs.size());
   for (Id graph_id = 0; graph_id < model.graphs.size(); ++graph_id) {
     const auto &graph = model.graphs[graph_id];
     for (Id object_id = 0; object_id < graph.objects.size(); ++object_id) {
@@ -2732,51 +2868,7 @@ metadata_protein_material_asset_candidates(const Model &model) {
     }
   }
 
-  for (Id graph_id = 0; graph_id < model.graphs.size(); ++graph_id) {
-    const auto &graph = model.graphs[graph_id];
-    for (Id owner_id = 0; owner_id < graph.objects.size(); ++owner_id) {
-      const auto &owner = graph.objects[owner_id];
-      for (Id ordinal = 0; ordinal < owner.attributes.size(); ++ordinal) {
-        const auto attribute = owner.attributes[ordinal];
-        if (attribute.graph >= candidates_by_graph.size())
-          continue;
-        const auto found = candidates_by_graph[attribute.graph].find(
-            attribute.object);
-        if (found == candidates_by_graph[attribute.graph].end())
-          continue;
-        MetadataProteinMaterialAssetCandidates::Owner binding;
-        binding.object = {graph_id, owner_id};
-        binding.attribute_ordinal = ordinal;
-        result[found->second].owners.push_back(std::move(binding));
-      }
-    }
-  }
-
-  if (!model.paths.empty() && model.hierarchy_graph < model.graphs.size()) {
-    // The partition owns path zero even when the separate hierarchy uses
-    // the same number for its placeholder. Inline layouts share one graph.
-    const auto root = !model.graphs[0].roots.empty()
-                          ? path_reference(model, 0)
-                          : Reference{model.hierarchy_graph, model.paths[0].object};
-    std::unordered_map<Id, std::vector<std::pair<size_t, size_t>>> owner_paths;
-    for (size_t candidate = 0; candidate < result.size(); ++candidate)
-      for (size_t owner = 0; owner < result[candidate].owners.size(); ++owner) {
-        auto &binding = result[candidate].owners[owner];
-        const auto &ref = binding.object;
-        if (ref.graph == root.graph && ref.object == root.object)
-          binding.paths.push_back(0);
-        if (ref.graph == model.hierarchy_graph)
-          owner_paths[ref.object].emplace_back(candidate, owner);
-      }
-    if (!owner_paths.empty())
-      for (Id path = 1; path < model.paths.size(); ++path) {
-        const auto found = owner_paths.find(model.paths[path].object);
-        if (found == owner_paths.end())
-          continue;
-        for (const auto &[candidate, owner] : found->second)
-          result[candidate].owners[owner].paths.push_back(path);
-      }
-  }
+  bind_attribute_owners(model, candidates_by_graph, result, [] {});
   return result;
 }
 

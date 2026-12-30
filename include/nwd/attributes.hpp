@@ -46,4 +46,25 @@ struct PropertyPageStatus {
   bool split = false;
 };
 PropertyPageStatus property_page_status(const Model &, Id owner);
+// Each entry is a distinct type-92 object in one model. A matching block
+// has the same publication body, not necessarily the same owner or header.
+struct PublicationRecord {
+  Reference attribute;
+  struct Owner {
+    Reference object;
+    Id attribute_ordinal = none;
+    std::vector<Id> paths;
+  };
+  std::vector<Owner> owners;
+  std::vector<Id> matching_blocks; // ProductData indices, in directory order
+};
+struct PublicationIndex {
+  bool products_loaded = false;
+  std::vector<Id> blocks; // file-level and exact model prefix, all statuses
+  std::vector<PublicationRecord> records;
+};
+// The budget counts blocks, records, matching pairs, owner edges and paths.
+// Only decoded blocks participate in comparison. No active record is inferred.
+PublicationIndex publication_index(const Scene &, Id model,
+                                   uint64_t max_entries = 20000000);
 } // namespace nwd

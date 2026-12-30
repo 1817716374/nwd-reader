@@ -4,26 +4,16 @@ Types 84 (`LcOaPropertyAttribute`) and 86 (`LcOaExPropertyAttribute`) store
 their property list as ordered name/value pairs. Names remain graph object
 references and values retain their native typed `Value` representation.
 
-For metadata stream versions 22 and later, the common object prefix contains
-the name and class reference, followed by flags and the property count. The
-older native readers add a string to type 84 before the property list. Type 86
-inherits that layout and adds a second string after the list. The parser keeps
-the first legacy string in `Object::name` and preserves type 86's trailing
-legacy string as `Object::strings[0]`. The latter's exact application-level
-meaning is not established, so it is exposed as raw data.
+From wire version 22, the common header carries the name and class reference
+before the flags and property count. Earlier records store a name string
+after the flags and before the count. Type 86 then stores a class object
+reference after the list. It can be null, a new definition, or a reference
+to an earlier name object. Read the user name from `Object::name` and the
+category from `Object::class_name` in either layout. Resolve each category
+and property name with `metadata_name(graph, id)` from `<nwd/attributes.hpp>`.
 
-The field order is independently confirmed in Freedom 2013 and Manage 2026
-`lcodapi.dll` implementations. Freedom 2013 has
-`LcOaPropertyAttribute::ReadContents` at RVA `0x1f700` and `WriteContents` at
-`0x1f640`; `LcOaExPropertyAttribute::ReadContents` at RVA `0x20130` and
-`WriteContents` at `0x20100`. Manage 2026 has the corresponding methods at
-`0x7dc90`, `0x7dbe0`, `0x7e8a0` and `0x7e860`. Both generations gate the
-additional strings on stream version `< 22`. DLL SHA-256 values are
-`1b7600b72594c823dadbb43c3ed0f7aa30d03170625ff863e3f3e23bda9f7ad3`
-(Freedom 2013) and
-`24af99b9749e971b43b32d0f9c6364783e746e7e22a15c6fffc1e38c775008f3`
-(Manage 2026).
+格式版本 22 之前，类型 84 和 86 在标志之后、属性数量之前保存名称。类型 86 在列表末尾另存类别对象引用。它可能为空，也可能复用字段名对象。调用方可统一读取 `name` 和 `class_name`，并在属性所在的对象图中解析引用。
 
-This establishes matching field order in two native generations, not universal
-cross-exporter equivalence. No pre-22 real sample has yet confirmed the
-parser's string encoding or the trailing type 86 string's semantics.
+格式版本 22 之前的布局仍需要原始导出文件验证。
+
+The pre-22 layout still needs validation against original exporter files.

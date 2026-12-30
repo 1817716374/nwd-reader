@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -122,9 +123,8 @@ Id metadata_type_id(std::string_view name, MetadataRegistry) noexcept;
 // The version-independent range is the shared prefix (0..183).
 std::string_view metadata_type_name(uint32_t type,
                                     uint32_t container_version = 0) noexcept;
-// Native v103 LcOaExPublishAttribute fields. String members are IDs into the
-// owning ObjectGraph::strings table; date members preserve raw 64-bit wire
-// values and do not imply a time epoch or unit.
+// LcOaExPublishAttribute string IDs are local to the owning ObjectGraph.
+// Preserve both time words even when the expiry option is disabled.
 struct MetadataPublishFields {
   uint32_t flags = 0, unknown_flags = 0;
   Id title = none, author = none, subject = none, publisher = none;
@@ -135,9 +135,17 @@ struct MetadataPublishFields {
   bool display_at_password = false, embed_textures = false;
   bool embed_database_properties = false;
   bool prevent_object_property_export = false;
+  int64_t published_unix_seconds() const noexcept {
+    return std::bit_cast<int64_t>(publish_date);
+  }
+  std::optional<int64_t> expiry_unix_seconds() const noexcept {
+    if (!has_expiry_date)
+      return {};
+    return std::bit_cast<int64_t>(expiry_date);
+  }
 };
-// Decodes only the verified version-103 type-92 layout. Other versions or
-// field counts return empty; the Object retains the raw fields.
+// Returns empty for the wrong type or field counts, or an invalid
+// version-dependent attribute flag. Pass the source wire version.
 std::optional<MetadataPublishFields>
 metadata_publish_fields(const Object &, uint32_t container_version) noexcept;
 // Named numeric fields from the verified LcOaDistantLight serializer.
@@ -4475,10 +4483,20 @@ struct PublishInformation {
       comments, keywords;
   int64_t published = 0, expires = 0;
   ObjectGraph objects;
-  bool has_option(PublishOption option) const {
+  // Title, subject, author, publisher, copyright, published-for, comments,
+  // keywords. A true bit distinguishes a null field from an empty string.
+  std::array<bool, 8> null_strings{};
+  int64_t published_unix_seconds() const noexcept { return published; }
+  std::optional<int64_t> expiry_unix_seconds() const noexcept {
+    if (!has_option(PublishOption::has_expiry_date))
+      return {};
+    return expires;
+  }
+  bool has_option(PublishOption option) const noexcept {
     return (flags & static_cast<uint32_t>(option)) != 0;
   }
-  uint32_t unknown_flags() const { return flags & ~uint32_t{0x7f3}; }
+  static constexpr uint32_t known_flags = 0x7f3;
+  uint32_t unknown_flags() const noexcept { return flags & ~known_flags; }
 };
 // LightWorks values retain their wire type separately from the C++ storage.
 using LightWorksValue =

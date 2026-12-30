@@ -212,9 +212,16 @@ inline void read_find_selection(Cursor &r, SavedSelection &out,
       out.path_links.push_back(r.u32());
   }
 }
-template <class StringReader, class TimeWriter>
-void read_publish_body(Cursor &r, uint32_t &flags, StringReader string_reader,
-                       TimeWriter time_writer) {
+template <class NameReader, class StringReader, class TimeWriter>
+void read_publication(Cursor &r, uint32_t version, uint32_t &attribute_flags,
+                      uint32_t &flags, NameReader names,
+                      StringReader string_reader, TimeWriter time_writer) {
+  // Before version 22 the subclass appends the explicit name pair.
+  // Later versions store it at the start of the SceneBase header.
+  if (version >= 22)
+    names();
+  attribute_flags = r.u32();
+  validate_publish_attribute_flags(attribute_flags, version);
   flags = r.u32();
   for (unsigned i = 0; i < 4; ++i)
     string_reader(i);
@@ -222,6 +229,8 @@ void read_publish_body(Cursor &r, uint32_t &flags, StringReader string_reader,
     time_writer(i, r.read<int64_t>());
   for (unsigned i = 4; i < 8; ++i)
     string_reader(i);
+  if (version < 22)
+    names();
 }
 // LcOglJsonProteinAsset::Read selects a legacy graph before wire443.
 constexpr uint32_t protein_asset_wire_type(uint32_t version) {

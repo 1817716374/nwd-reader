@@ -1172,6 +1172,7 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
       kind == "LcOpCullingElement" || kind == "LcOpSpeedElement" ||
       kind == "LcOpToolElement" || kind == "LcOpGraphicsSystemElement";
   if (version < 82 && version != 72 && !early_view &&
+      kind != "LcOpNwdPublish" &&
       !(kind == "LcOpDBCache" && version >= 72) &&
       kind != "LcOpShadOverridesElement" &&
       kind != "LcOpPropertyOverrideElement" &&
@@ -1284,15 +1285,20 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     auto &v = b.value.emplace<PublishInformation>();
     ObjectReader objects(r.data, v.objects, version, options, nullptr, false,
                          schemas);
-    v.name = objects.string(r);
-    v.class_name = objects.object(r);
-    v.attribute_flags = r.u32();
-    validate_publish_attribute_flags(v.attribute_flags, version);
     std::array<std::string *, 8> strings{
         &v.title,     &v.subject,       &v.author,   &v.publisher,
         &v.copyright, &v.published_for, &v.comments, &v.keywords};
-    read_publish_body(
-        r, v.flags, [&](unsigned i) { *strings[i] = r.string(); },
+    read_publication(
+        r, version, v.attribute_flags, v.flags,
+        [&] {
+          v.name = objects.string(r);
+          v.class_name = objects.object(r);
+          if (v.class_name != none) {
+            const auto type = v.objects.objects.at(v.class_name).type;
+            require(type == 52 || type == 82, "publication class name type");
+          }
+        },
+        [&](unsigned i) { *strings[i] = r.string(&v.null_strings[i]); },
         [&](unsigned i, int64_t time) {
           (i ? v.expires : v.published) = time;
         });
