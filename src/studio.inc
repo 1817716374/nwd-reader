@@ -37,12 +37,121 @@ struct Stream {
   void end() const { require(bytes.empty(), "extra 3DS record bytes"); }
 };
 
-float percent(uint16_t tag, Stream r) {
-  return tag == 0x30 ? float(r.get<int16_t>()) / 100.f : r.number();
+StudioPercent percent(uint16_t tag, Stream r) {
+  const auto ratio = tag == 0x30 ? float(r.get<int16_t>()) / 100.f : r.number();
+  r.end();
+  return {tag, ratio};
 }
+void extra(StudioMaterial &src, uint16_t parent, uint16_t tag, Stream field,
+           uint64_t &remaining, Id map = none) {
+  require(remaining > 0, "3DS material extension limit");
+  --remaining;
+  auto &e = src.extra.emplace_back();
+  e.parent = parent;
+  e.tag = tag;
+  e.map = map;
+  e.bytes.assign(field.bytes.begin(), field.bytes.end());
+}
+
+struct Channel {
+  StudioMap::Role role;
+  uint16_t texture, mask;
+};
+using Role = StudioMap::Role;
+constexpr Channel channels[] = {{Role::texture, 0xa200, 0xa33e},
+                                {Role::texture2, 0xa33a, 0xa340},
+                                {Role::opacity, 0xa210, 0xa342},
+                                {Role::bump, 0xa230, 0xa344},
+                                {Role::specular, 0xa204, 0xa348},
+                                {Role::shininess, 0xa33c, 0xa346},
+                                {Role::self_illumination, 0xa33d, 0xa34a},
+                                {Role::reflection, 0xa220, 0xa34c}};
+
+void read_map(Stream field, StudioMaterial &src, uint16_t tag,
+              const Channel &ch, uint64_t &remaining) {
+  require(remaining > 0, "3DS map limit");
+  --remaining;
+  Id index = static_cast<Id>(src.maps.size());
+  auto &map = src.maps.emplace_back();
+  map.channel = tag;
+  map.mask = tag == ch.mask;
+  map.role = ch.role;
+  field.chunks([&](uint16_t t, Stream v) {
+    auto color = [&]() {
+      return std::array<uint8_t, 3>{v.get<uint8_t>(), v.get<uint8_t>(),
+                                    v.get<uint8_t>()};
+    };
+    switch (t) {
+    case 0x30:
+    case 0x31:
+      map.amount_record = percent(t, v);
+      map.amount = map.amount_record->ratio;
+      return;
+    case 0xa300:
+      map.file = v.name();
+      break;
+    case 0xa252:
+      map.bump_percent = v.get<int16_t>();
+      break;
+    case 0xa351:
+      map.flags = v.get<uint16_t>();
+      break;
+    case 0xa353:
+      map.blur = v.number();
+      break;
+    case 0xa354:
+      map.scale[0] = v.number();
+      break;
+    case 0xa356:
+      map.scale[1] = v.number();
+      break;
+    case 0xa358:
+      map.offset[0] = v.number();
+      break;
+    case 0xa35a:
+      map.offset[1] = v.number();
+      break;
+    case 0xa35c:
+      map.rotation = v.number();
+      break;
+    case 0xa360:
+      map.tint1 = color();
+      break;
+    case 0xa362:
+      map.tint2 = color();
+      break;
+    case 0xa364:
+      map.red = color();
+      break;
+    case 0xa366:
+      map.green = color();
+      break;
+    case 0xa368:
+      map.blue = color();
+      break;
+    default:
+      extra(src, tag, t, v, remaining, index);
+      return;
+    }
+    v.end();
+  });
+}
+
 void read_material(Stream r, StudioMaterial &src, Material &mat,
                    uint64_t &remaining) {
   r.chunks([&](uint16_t tag, Stream field) {
+    auto ratio = [&](std::optional<StudioPercent> &out,
+                     float *projection = nullptr) {
+      field.chunks([&](uint16_t t, Stream v) {
+        if (t != 0x30 && t != 0x31) {
+          extra(src, tag, t, v, remaining);
+          return;
+        }
+        out = percent(t, v);
+        if (projection)
+          *projection = out->ratio;
+      });
+    };
     switch (tag) {
     case 0xa000:
       src.name = field.name();
@@ -50,85 +159,128 @@ void read_material(Stream r, StudioMaterial &src, Material &mat,
     case 0xa010:
     case 0xa020:
     case 0xa030: {
-      bool linear = false;
+      auto &color = tag == 0xa010   ? src.ambient
+                    : tag == 0xa020 ? src.diffuse
+                                    : src.specular;
       field.chunks([&](uint16_t t, Stream c) {
-        if (t < 0x10 || t > 0x13 || linear)
+        if (t < 0x10 || t > 0x13) {
+          extra(src, tag, t, c, remaining);
           return;
-        linear = t == 0x12 || t == 0x13;
-        for (int i = 0; i < 3; ++i)
-          mat.values[3 * (tag - 0xa010) / 16 + i] =
-              (t == 0x11 || t == 0x12) ? c.get<uint8_t>() / 255.f : c.number();
+        }
+        const bool linear = t == 0x12 || t == 0x13;
+        auto &record = linear ? color.linear : color.display;
+        StudioColor::Sample sample;
+        sample.encoding = t;
+        for (auto &x : sample.rgb)
+          x = (t == 0x11 || t == 0x12) ? c.get<uint8_t>() / 255.f : c.number();
+        c.end();
+        if (!record || !linear)
+          record = sample;
       });
-      break;
+      const auto &preferred = color.linear ? color.linear : color.display;
+      if (preferred)
+        std::copy_n(preferred->rgb.begin(), 3,
+                    mat.values.begin() + 3 * ((tag - 0xa010) / 16));
+      return;
     }
     case 0xa040:
+      ratio(src.shininess, &mat.values[12]);
+      return;
     case 0xa041:
+      ratio(src.shininess_strength, &src.strength);
+      return;
     case 0xa050:
+      ratio(src.transparency, &mat.values[13]);
+      return;
+    case 0xa052:
+      ratio(src.transparency_falloff);
+      return;
+    case 0xa053:
+      ratio(src.reflection_blur);
+      return;
     case 0xa084:
-      field.chunks([&](uint16_t t, Stream v) {
-        if (t != 0x30 && t != 0x31)
-          return;
-        auto value = percent(t, v);
-        if (tag == 0xa040)
-          mat.values[12] = value;
-        if (tag == 0xa041)
-          src.strength = value;
-        if (tag == 0xa050)
-          mat.values[13] = value;
-        if (tag == 0xa084)
-          src.self_illumination = value;
-      });
+      ratio(src.illumination, &src.self_illumination);
+      return;
+    case 0xa080:
+      src.self_illuminated = true;
       break;
     case 0xa081:
       src.two_sided = true;
       break;
+    case 0xa082:
+      src.decal = true;
+      break;
+    case 0xa083:
+      src.additive = true;
+      break;
+    case 0xa085:
+      src.wire = true;
+      break;
+    case 0xa087:
+      src.wire_size = field.number();
+      break;
+    case 0xa088:
+      src.face_map = true;
+      break;
+    case 0xa08a:
+      src.flag_a08a = true;
+      break;
+    case 0xa08c:
+      src.soften = true;
+      break;
+    case 0xa08e:
+      src.wire_absolute = true;
+      break;
+    case 0xa240:
+      src.use_falloff = true;
+      break;
+    case 0xa250:
+      src.use_reflection_blur = true;
+      break;
     case 0xa100:
       src.shading = field.get<uint16_t>();
       break;
-    case 0xa200:
-    case 0xa204:
-    case 0xa210:
-    case 0xa220:
-    case 0xa230:
-    case 0xa33a:
-    case 0xa33c:
-    case 0xa33d: {
-      require(remaining > 0, "3DS map limit");
-      --remaining;
-      auto &map = src.maps.emplace_back();
-      map.channel = tag;
-      field.chunks([&](uint16_t t, Stream v) {
-        switch (t) {
-        case 0x30:
-        case 0x31:
-          map.amount = percent(t, v);
-          break;
-        case 0xa300:
-          map.file = v.name();
-          break;
-        case 0xa351:
-          map.flags = v.get<uint16_t>();
-          break;
-        case 0xa354:
-          map.scale[0] = v.number();
-          break;
-        case 0xa356:
-          map.scale[1] = v.number();
-          break;
-        case 0xa358:
-          map.offset[0] = v.number();
-          break;
-        case 0xa35a:
-          map.offset[1] = v.number();
-          break;
-        case 0xa35c:
-          map.rotation = v.number();
-          break;
+    case 0xa310: {
+      auto &a = src.automatic_reflection.emplace();
+      a.shade = field.get<uint8_t>();
+      a.antialias = field.get<uint8_t>();
+      a.flags = field.get<uint16_t>();
+      a.size = field.get<uint32_t>();
+      a.interval = field.get<uint32_t>();
+      break;
+    }
+    default:
+      for (const auto &ch : channels)
+        if (tag == ch.texture || tag == ch.mask) {
+          read_map(field, src, tag, ch, remaining);
+          return;
         }
-      });
+      extra(src, 0xafff, tag, field, remaining);
+      return;
     }
-    }
+    field.end();
   });
+  // File order is irrelevant. A duplicate of either member makes the
+  // association ambiguous, even if the filenames happen to be equal.
+  for (const auto &ch : channels) {
+    Id texture = none, mask = none;
+    bool ambiguous = false;
+    for (Id i = 0; i < src.maps.size(); ++i) {
+      auto &entry = src.maps[i];
+      if (entry.role != ch.role)
+        continue;
+      auto &slot = entry.mask ? mask : texture;
+      if (slot != none) {
+        ambiguous = true;
+        break;
+      }
+      slot = i;
+    }
+    if (!ambiguous && texture != none && mask != none) {
+      src.maps[texture].paired_map = mask;
+      src.maps[mask].paired_map = texture;
+    }
+  }
 }
 void track(Stream r, std::vector<StudioKey> &keys,
            std::optional<StudioTrackHeader> &header, unsigned components,
@@ -488,7 +640,7 @@ void load(ProjectSource &source, const Options &options) {
         auto &a = m.appearances.emplace_back();
         a.material = v.appearance;
         a.flags = 1;
-        for (const auto &map : v.maps) {
+        for (auto &map : v.maps) {
           if (map.file.empty())
             continue;
           if (a.asset == none) {
@@ -496,7 +648,9 @@ void load(ProjectSource &source, const Options &options) {
             a.flags |= 32;
             m.assets.emplace_back();
           }
-          m.assets.back().files.emplace_back(map.file, map.file);
+          auto &files = m.assets[a.asset].files;
+          map.asset_file = static_cast<Id>(files.size());
+          files.emplace_back(map.file, map.file);
         }
       } else if (tag == 0x4000) {
         auto name = r.name();
@@ -641,11 +795,18 @@ void load(ProjectSource &source, const Options &options) {
             std::copy_n(matrix.begin() + 12, 3, transform.values.begin() + 13);
             const bool split = mesh.parts.size() > 1;
             auto owner = split ? add(n.path, 53, set, mesh.name) : n.path;
-            for (const auto &part : mesh.parts) {
+            for (Id part_index = 0; part_index < mesh.parts.size();
+                 ++part_index) {
+              const auto &part = mesh.parts[part_index];
               Id target =
                   add(owner, 22, shape, split ? part.material_name : mesh.name);
+              auto &slot = studio->shapes.emplace_back();
+              slot.path = target;
+              slot.node = index;
+              slot.part = part_index;
               if (part.geometry == none)
                 continue;
+              slot.instance = static_cast<Id>(m.instances.size());
               auto &f = m.instances.emplace_back();
               f.path = target;
               f.transform = tid;

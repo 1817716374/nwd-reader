@@ -159,6 +159,17 @@ static int run(const std::filesystem::path &file) {
                 << " shared geometries, " << model.instances.size()
                 << " instances, " << model.paths.size() << " paths\n";
       if (!model.instances.empty()) {
+        if (const auto &studio = project.sources[node.source].studio) {
+          const auto path = model.instances.front().path;
+          if (const auto *shape = studio->shape_at(path)) {
+            const auto &track = studio->nodes.at(shape->node);
+            const auto &mesh = studio->meshes.at(track.mesh);
+            const auto &part = mesh.parts.at(shape->part);
+            std::cout << "3DS node " << track.id << ", position keys "
+                      << track.position.size() << ", source faces "
+                      << part.strip_faces.size() << '\n';
+          }
+        }
         auto ref = nwd::effective_appearance(project, id, 0);
         if (ref.appearance != nwd::none) {
           const auto &arena = nwd::appearance_arena(project, ref);
@@ -208,6 +219,8 @@ static int run(const std::filesystem::path &file) {
       if (t.reference)
         std::cout << ", XRef entry " << t.reference->xref_entry
                   << ", resource block " << t.reference->resource_block;
+      if (t.asset_file != nwd::none)
+        std::cout << ", asset/file " << t.asset << '/' << t.asset_file;
       if (t.protein_uri)
         std::cout << ", Protein object/property/ordinal "
                   << t.protein_uri->owner << '/' << t.protein_uri->property

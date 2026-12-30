@@ -4043,8 +4043,13 @@ class Loader {
         }
         size_t file_number = 0;
         for (const auto &[alias, stored] : files) {
-          const unsigned mode = file_number++ < a.files.size() ? 1u : 2u;
+          const unsigned mode = file_number < a.files.size() ? 1u : 2u;
           TextureFile t;
+          if (mode == 1) {
+            require(file_number < none, "asset file index overflow");
+            t.asset_file = static_cast<Id>(file_number);
+          }
+          ++file_number;
           t.source = sid;
           t.model = mid;
           t.asset = aid;
@@ -4177,6 +4182,13 @@ std::optional<uint8_t> project_root_overrides(const Project &p, Id occurrence,
 Project load_project(const std::filesystem::path &path,
                      ProjectOptions options) {
   return Loader(std::move(options)).run(path);
+}
+const StudioShape *StudioData::shape_at(Id path) const noexcept {
+  auto it = std::lower_bound(shapes.begin(), shapes.end(), path,
+                             [](const StudioShape &shape, Id key) {
+                               return shape.path < key;
+                             });
+  return it != shapes.end() && it->path == path ? &*it : nullptr;
 }
 std::vector<LogicalPathBounds> logical_bounds(const Model &model,
                                                const ModelIndex &index) {

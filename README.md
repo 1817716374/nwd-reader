@@ -339,6 +339,16 @@ for (const auto& item : saved.items) { // saved 是 nwd::SavedItems
 
 Set `options.reader.products = true` to load saved selectors. For wire version 72, `Project::studio_bindings` lists unique candidates by hierarchy, sibling slot, class, name and transformed local bounds (0.005 project units per component). Empty meshes require the empty box and no stored fragments. The default leaves these assignments unresolved because native fragment checksums are unavailable. Set `options.accept_studio_bounds = true` before loading to apply the candidates. Even an accepted match cannot distinguish different meshes with identical structure and bounds. This option does not change NWD/NWC checksum validation.
 
+**材质、贴图和实例 / Materials, maps and occurrences**
+
+对每条 `StudioBinding`，先用 `project.nodes[binding.node].source` 找到来源，再查 `source.studio->shape_at(binding.path)`。返回值中的 `node` 索引 `studio->nodes`，`part` 索引该节点的网格分组，`instance` 索引首个模型的实例。空分组的 `instance` 为 `nwd::none`。未找到路径时返回空指针。多个出现可以共享网格和材质，各自保留路径和动画轨道。检查 `binding.accepted` 后再使用候选关系。
+
+For each `StudioBinding`, use `project.nodes[binding.node].source` to locate the source, then call `source.studio->shape_at(binding.path)`. The result indexes `studio->nodes` by `node`, that node's mesh group by `part` and the first model's instances by `instance`. Empty groups have `instance == nwd::none`. An unknown path returns a null pointer. Occurrences can share meshes and materials while retaining their paths and animation tracks. Check `binding.accepted` before applying a candidate.
+
+`StudioMaterial` 保留普通色和线性色、透明度衰减、反射模糊、线宽及模式标志。`maps` 中的 `role` 和 `mask` 标识用途。只有同一用途下的贴图与遮罩均唯一时，`paired_map` 才指向另一项。通过来源、模型、外观的 `asset` 和贴图的 `asset_file` 四项匹配 `project.textures`，跳过 `nwd::none`。同一路径可以对应多个槽。`extra` 保存未解释的材质子块。关闭 `load_textures` 后仍能查询原始贴图记录。
+
+`StudioMaterial` keeps display and linear colors, transparency falloff, reflection blur, wire size and mode flags. Each entry in `maps` has a `role` and a `mask` flag. `paired_map` links a map and its mask only when both are unique for their role. Match `project.textures` by source, model, appearance asset and map `asset_file`, skipping `nwd::none`. Several slots can use one file. `extra` retains uninterpreted material subchunks. Source map records remain available with `load_textures` disabled.
+
 **源网格和法线 / Source meshes and normals**
 
 `StudioMesh::vertices`、`faces`、`uv` 和 `vertex_flags` 按文件原顺序保存，包含未使用的顶点。源坐标尚未应用网格坐标系的逆变换。通过 `part.strip_faces[i]` 取得第 i 个三角形的源面编号，通过 `part.palette_vertices` 反查源顶点。节点的 `bounds`、标志和各轨道头保留文件值。可从 `StudioData` 查询文件和网格版本、`keyframe_header`、`segment` 及当前帧是否存在。

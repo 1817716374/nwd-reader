@@ -5089,6 +5089,9 @@ struct TextureFile {
   std::optional<ProteinUriSlot>
       protein_uri;          // graph selected by source/model/asset
   bool enabled_path = true; // structural reachability, not shader evaluation
+  // Index in Asset::files. Embedded-only entries and generated URI requests
+  // have no file slot. Equal paths may have distinct slots within one asset.
+  Id asset_file = none;
 };
 enum class PresenterResourceOwnerKind : uint8_t {
   background,

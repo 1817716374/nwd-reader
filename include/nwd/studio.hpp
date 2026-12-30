@@ -4,11 +4,66 @@
 namespace nwd {
 // Source records for NWF references to 3D Studio meshes. Names retain
 // the original single-byte spelling. IDs index the source's first Model.
+// Material records retain both original color encodings. The scene
+// projection prefers linear colors if available.
+struct StudioColor {
+  struct Sample {
+    uint16_t encoding = 0;
+    std::array<float, 3> rgb{}; // byte colors normalized to [0,1]
+  };
+  std::optional<Sample> display, linear;
+};
+struct StudioPercent {
+  uint16_t encoding = 0; // 0030 signed integer percent or 0031 float ratio
+  float ratio = 0;
+};
+struct StudioReflection {
+  uint8_t shade = 0, antialias = 0;
+  uint16_t flags = 0;
+  uint32_t size = 0, interval = 0;
+};
+struct StudioMaterialExtra {
+  uint16_t parent = 0, tag = 0;
+  Id map = none; // index in StudioMaterial::maps, when nested in a map
+  std::vector<uint8_t> bytes; // uninterpreted payload, excluding chunk header
+};
 struct StudioMap {
   uint16_t channel = 0, flags = 0;
   std::string file;
   float amount = 1, rotation = 0;
   std::array<float, 2> scale{1, 1}, offset{};
+  enum class Role {
+    texture,
+    texture2,
+    opacity,
+    bump,
+    specular,
+    shininess,
+    self_illumination,
+    reflection
+  };
+  Role role = Role::texture;
+  bool mask = false;
+  Id paired_map =
+      none; // unique map and mask for this role, in either direction
+  Id asset_file = none; // index in the projected appearance's Asset::files
+  std::optional<StudioPercent> amount_record;
+  std::optional<int16_t> bump_percent; // raw A252, separate from amount
+  std::optional<float> blur;
+  // A360/A362 tint colors and A364/A366/A368 RGB replacements.
+  std::optional<std::array<uint8_t, 3>> tint1, tint2, red, green, blue;
+  enum Flag : uint16_t {
+    decal = 1,
+    mirror = 2,
+    negate = 8,
+    no_tile = 16,
+    summed_area = 32,
+    alpha_source = 64,
+    tint = 128,
+    ignore_alpha = 256,
+    rgb_tint = 512
+  };
+  bool has(Flag flag) const { return (flags & flag) != 0; }
 };
 struct StudioMaterial {
   std::string name;
@@ -17,6 +72,16 @@ struct StudioMaterial {
   float strength = 0, self_illumination = 0;
   bool two_sided = false;
   std::vector<StudioMap> maps;
+  StudioColor ambient, diffuse, specular;
+  std::optional<StudioPercent> shininess, shininess_strength, transparency,
+      transparency_falloff, reflection_blur, illumination;
+  std::optional<float> wire_size;
+  std::optional<StudioReflection> automatic_reflection;
+  bool self_illuminated = false, decal = false, additive = false, wire = false,
+       face_map = false;
+  bool flag_a08a = false, soften = false, wire_absolute = false,
+       use_falloff = false, use_reflection_blur = false;
+  std::vector<StudioMaterialExtra> extra;
 };
 struct StudioPart {
   std::string material_name;
@@ -86,6 +151,11 @@ struct StudioKeyframeHeader {
   std::string file;
   uint32_t frames = 0;
 };
+struct StudioShape {
+  Id path = none,
+     instance = none;          // first Model, instance absent on empty groups
+  Id node = none, part = none; // nodes index and part within that node's mesh
+};
 struct StudioData {
   float master_scale = 1;
   uint32_t current_frame = 0;
@@ -101,5 +171,7 @@ struct StudioData {
   std::optional<StudioKeyframeHeader> keyframe_header;
   std::optional<std::array<int32_t, 2>> segment;
   bool has_current_frame = false;
+  std::vector<StudioShape> shapes; // sorted by model path, includes empty slots
+  const StudioShape *shape_at(Id path) const noexcept;
 };
 } // namespace nwd
