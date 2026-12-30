@@ -23,6 +23,23 @@ inline void require(bool condition, std::string_view why) {
   if (!condition)
     throw Error(std::string(why));
 }
+// The bare namespace may itself be a sibling. Keep the file-level
+// directory and resources available independently of the selected model.
+inline bool file_level_chunk(std::string_view name) {
+  return name == "LcOpCommonSchemas" || name == "LcOpOdyFileInfoChunk" ||
+         name == "LcOpXRefTable" || name == "LcOpDBCache" ||
+         name == "LcOpFileDatabaseElement" ||
+         name == "LcOpFileDatabaseElementNWD" || name == "LcOpNwdSerial" ||
+         name == "LcOpNwdPublish" || name.starts_with("nwd:");
+}
+inline bool outside_sheet(std::string_view name, std::string_view selected) {
+  if (file_level_chunk(name))
+    return false;
+  const auto pos = name.rfind('\\');
+  if (pos == name.npos)
+    return !selected.empty();
+  return name.substr(0, pos) != selected;
+}
 class Cursor {
 public:
   std::span<const uint8_t> data;

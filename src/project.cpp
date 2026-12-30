@@ -1268,7 +1268,7 @@ class Loader {
     out.external_geometry_files.push_back(std::move(entry));
   }
   Id source(const std::filesystem::path &file, std::string_view selector,
-            bool studio_reference) {
+            bool studio_reference, bool root) {
     const auto k = key(file);
     auto &entry = cache[{k, studio_reference}];
     if (entry.first != none) {
@@ -1316,12 +1316,29 @@ class Loader {
         nwf_context_namespaces.insert(name);
       }
     const bool nwf = !nwf_context_namespaces.empty();
+    std::optional<std::string> selected;
+    if (root && (options.root_sheet_id || options.use_saved_default_sheet)) {
+      require(selector.empty(), "conflicting root sheet and NWF namespace");
+      require(!options.root_sheet_id || !options.use_saved_default_sheet,
+              "conflicting root sheet selections");
+      if (options.root_sheet_id)
+        selected = *options.root_sheet_id;
+      else {
+        const auto catalog = d.read_sheet_catalog();
+        const auto *sheet = catalog.saved_default();
+        require(sheet, "missing, incomplete or ambiguous saved default sheet");
+        selected = sheet->id;
+      }
+    }
     if (nwf) {
       if (nwf_context_namespaces.size() > 1 && !entry.multisheet)
         entry.multisheet = d;
-      s.nwf = std::make_shared<NwfData>(d.read_nwf_context(selector));
-    } else
-      s.scene = std::make_shared<Scene>(d.read_scene());
+      s.nwf = std::make_shared<NwfData>(
+          selected ? d.read_nwf_sheet(*selected) : d.read_nwf_context(selector));
+    } else {
+      s.scene = std::make_shared<Scene>(
+          selected ? d.read_scene_sheet(*selected) : d.read_scene());
+    }
     if (options.reader.products) {
       if (entry.first != none)
         s.products = out.sources[entry.first].products;
@@ -1336,12 +1353,16 @@ class Loader {
         if (!nwf_context_namespaces.empty())
           inactive.resize(d.chunks().size());
       }
+      if (selected && s.scene)
+        inactive.resize(d.chunks().size());
       size_t remaining = 0;
       const auto &parsed =
           s.scene ? s.scene->parsed_chunks : s.nwf->parsed_chunks;
       for (size_t i = 0; i < d.chunks().size(); ++i) {
-        if (!inactive.empty() && nwf_context_namespaces.contains(
-                                     product_namespace(d.chunks()[i].name))) {
+        const auto &name = d.chunks()[i].name;
+        if ((!inactive.empty() && !file_level_chunk(name) &&
+             nwf_context_namespaces.contains(product_namespace(name))) ||
+            (selected && s.scene && outside_sheet(name, *selected))) {
           inactive[i] = true;
           continue;
         }
@@ -3606,7 +3627,7 @@ class Loader {
     try {
       sid = source(file, depth ? std::string_view(partition)
                                : nwf_context_namespace,
-                   studio_reference);
+                   studio_reference, depth == 0);
     } catch (const std::exception &e) {
       out.nodes[node].status = "parse_error";
       missing(utf8(file) + ": " + e.what());

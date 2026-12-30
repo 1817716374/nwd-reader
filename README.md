@@ -497,6 +497,36 @@ For a standalone page root, pass `*geometry.plot->record_graph` and `geometry.pl
 
 `decode_plot_record(bytes, version, shared_nodes)` reads one complete drawing record into an owning graph. Set the third argument according to the source stream’s shared-node mode. Legacy text dimensions and newer corner coordinates remain distinct. Pixel bytes retain legacy row padding. Use `embedded_file` to index the graph’s `embedded_files` when the index differs from `nwd::none`.
 
+**图纸目录与选择 / Sheet catalog and selection**
+
+`Document::read_sheet_catalog()` 扫描块目录，读取公共模式和文件信息，无需展开模型。要查看图纸条目、纸张、缩略图、场景属性和当前视图，可用 `read_sheet_products()`，再用 `sheet_catalog(products)` 按完整 ID 关联块索引。若场景启用了 `Options::products`，`sheet_catalog(scene)` 还列出已加载的模型索引。
+
+`Document::read_sheet_catalog()` indexes the directory and reads common schemas and file information without expanding models. For saved items, paper, thumbnails, scene properties and current views, use `read_sheet_products()` and group the block indices by exact ID with `sheet_catalog(products)`. With `Options::products` enabled, `sheet_catalog(scene)` also lists loaded model indices.
+
+```cpp
+nwd::Document doc(path);
+auto catalog = doc.read_sheet_catalog();
+if (const auto* sheet = catalog.saved_default()) {
+    if (!sheet->scene_sets.empty()) {
+        auto context = doc.read_nwf_sheet(sheet->id);
+    } else if (!sheet->geometry.empty() || !sheet->partitions.empty()) {
+        auto scene = doc.read_scene_sheet(sheet->id);
+    }
+}
+```
+
+ID 区分大小写，空 ID 与 `cache` 分开处理。目录保留重复条目，也可能只有条目而没有本地模型。只有文件信息唯一、完整且默认 ID 唯一匹配时，`saved_default()` 才返回目录项。调用方可检查 `default_status`。单张读取找不到对应模型或场景集，或存在重复入口时会抛出 `nwd::Error`。用 `sheet_item(products, ref)` 访问原条目，返回的指针依赖 `products` 的生命周期。用 `sheet_paper(products, block)` 获取纸张字段。`sheet_scene_guid` 只比较同一 ID 下的非零 GUID，结果不参与选图。
+
+IDs are case sensitive and the empty ID is distinct from `cache`. Duplicate entries and entries without a local model are retained. Check `default_status` if `saved_default()` returns null. It requires one complete file information block with a unique matching child. Single-sheet reads throw `nwd::Error` for a missing or duplicate model or scene set. `sheet_item(products, ref)` borrows the saved item from `products`. `sheet_paper(products, block)` returns paper fields. `sheet_scene_guid` compares nonzero GUIDs within an ID for diagnostics only.
+
+要加载引用，调用 `load_project` 时可设置 `ProjectOptions::root_sheet_id`，或设置 `use_saved_default_sheet = true`。两者仅作用于根文件，不能同时启用，也不能与非空的 `nwf_context_namespace` 共用。默认加载行为不变。请检查 `Project::complete` 和节点状态，所选图纸仍可能缺少外部文件。
+
+For references, call `load_project` with either `ProjectOptions::root_sheet_id` or `use_saved_default_sheet = true`. These options apply only to the root file and conflict with a nonempty `nwf_context_namespace`. Omitting both preserves the usual loading behavior. Check `Project::complete` and node status for missing external files.
+
+`PlotTransform::point` 对点应用局部仿射变换，`vector` 对向量忽略平移。`plot_measure_space(graph, representation)` 沿外观和视口读取世界坐标到测量坐标的矩阵。未保存矩阵时返回单位阵。`homogeneous` 保留三个分量，`project` 在除数为零或结果非有限时返回空值。调用方需自行处理纸张、画布和显示单位。
+
+`PlotTransform::point` applies the local affine transform. `vector` omits translation. `plot_measure_space(graph, representation)` follows the appearance and viewport to the world-to-measurement matrix, using identity if absent. `homogeneous` preserves all three components. `project` returns an empty optional for a zero or nonfinite divisor or nonfinite result. Paper, canvas and display units are separate.
+
 **图纸与外部文件 / Drawing and external files**
 
 `Project::plot_resources` 按源模型中的对象定义列出图像画笔和嵌入字体。重复的图形或 NWF 引用共享资源，引用出现位置仍保存在图形列表和项目节点中。`bytes` 指向文件内容，`pixels` 指向图像头描述的原始像素，两者可以同时存在。关闭 `load_textures` 会跳过旧版文件名的查找，已读入的嵌入数据仍可用。检查 `status` 和 `Project::plot_link_issues` 可定位未找到的图片、无效样式索引和类型不匹配。

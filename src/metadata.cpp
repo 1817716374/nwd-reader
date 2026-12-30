@@ -1833,6 +1833,54 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
 } // namespace nwd::detail
 
 namespace nwd {
+std::array<double, 2>
+PlotTransform::vector(std::array<double, 2> v) const noexcept {
+  return {v[0] * linear[0] + v[1] * linear[2],
+          v[0] * linear[1] + v[1] * linear[3]};
+}
+std::array<double, 2>
+PlotTransform::point(std::array<double, 2> p) const noexcept {
+  auto v = vector(p);
+  return {v[0] + translation[0], v[1] + translation[1]};
+}
+std::array<double, 3>
+PlotMeasureSpace::homogeneous(std::array<double, 2> p) const noexcept {
+  std::array<double, 3> h;
+  for (size_t i = 0; i < 3; ++i)
+    h[i] = p[0] * matrix[i] + p[1] * matrix[3 + i] + matrix[6 + i];
+  return h;
+}
+std::optional<std::array<double, 2>>
+PlotMeasureSpace::project(std::array<double, 2> p) const noexcept {
+  const auto h = homogeneous(p);
+  if (!std::isfinite(h[2]) || h[2] == 0)
+    return std::nullopt;
+  std::array<double, 2> xy{h[0] / h[2], h[1] / h[2]};
+  if (!std::isfinite(xy[0]) || !std::isfinite(xy[1]))
+    return std::nullopt;
+  return xy;
+}
+PlotMeasureSpace plot_measure_space(const ObjectGraph &graph, Id owner) {
+  using detail::require;
+  const auto *rep = plot_fields<PlotRepresentation>(graph, owner);
+  require(rep, "expected drawing representation");
+  PlotMeasureSpace result;
+  result.appearance = rep->appearance;
+  if (result.appearance.object == none)
+    return result;
+  const auto *a = plot_fields<PlotAppearance>(graph, result.appearance.object);
+  require(a, "missing drawing appearance");
+  result.viewport = a->viewport;
+  if (result.viewport.object == none)
+    return result;
+  const auto *v = plot_fields<PlotViewport>(graph, result.viewport.object);
+  require(v, "missing drawing viewport");
+  if (v->transform.present) {
+    result.has_matrix = true;
+    result.matrix = v->transform.values;
+  }
+  return result;
+}
 const PlotRecord *plot_record(const ObjectGraph &graph, Id owner) noexcept {
   const auto &records = graph.plot_records;
   const auto it = std::lower_bound(

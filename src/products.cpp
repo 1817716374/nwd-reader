@@ -1901,7 +1901,18 @@ void detail::bind_product_paths(ProductBlock &block, std::string_view chunk,
       },
       block.value);
 }
+#include "sheet_catalog.inc"
+SheetCatalog Document::read_sheet_catalog() const {
+  return sheet_catalog(read_products_impl(ProductFilter::catalog, {}));
+}
+ProductData Document::read_sheet_products() const {
+  return read_products_impl(ProductFilter::sheet, {});
+}
 ProductData Document::read_products() const {
+  return read_products_impl(ProductFilter::all, {});
+}
+ProductData Document::read_products_impl(
+    ProductFilter filter, std::optional<std::string_view> selected) const {
   ProductData out;
   out.version = version();
   out.chunks = chunks();
@@ -1931,11 +1942,20 @@ ProductData Document::read_products() const {
         b.unparsed_tail = std::move(bytes);
       }
     }
+  const bool implicit_node_map = std::any_of(
+      chunks().begin(), chunks().end(), [](const Chunk &chunk) {
+        return sheet_parts(chunk.name).second == "LcOpNwfSceneSet";
+      });
   detail::parallel_for(chunks().size(), options().threads, [&](size_t i) {
     const auto &c = chunks()[i];
     auto kind = std::string_view(c.name);
     if (auto pos = kind.rfind('\\'); pos != kind.npos)
       kind.remove_prefix(pos + 1);
+    if ((filter == ProductFilter::catalog &&
+         c.name != "LcOpOdyFileInfoChunk") ||
+        (filter == ProductFilter::sheet && !sheet_product(kind)) ||
+        (selected && detail::outside_sheet(c.name, *selected)))
+      return;
     auto &b = out.blocks[i];
     if (!supported(kind))
       return;
@@ -1967,10 +1987,6 @@ ProductData Document::read_products() const {
     }
     detail::Cursor r(bytes, c.name);
     try {
-      const bool implicit_node_map =
-          std::any_of(chunks().begin(), chunks().end(), [](const Chunk &chunk) {
-            return chunk.name.ends_with("LcOpNwfSceneSet");
-          });
       decode(b, r, kind, version(), out.schemas, options(), implicit_node_map);
       if (auto *saved = std::get_if<SavedItems>(&b.value))
         saved->implicit_node_map = implicit_node_map;

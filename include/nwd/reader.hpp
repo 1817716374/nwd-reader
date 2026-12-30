@@ -286,6 +286,8 @@ struct PlotAttribute {
 struct PlotTransform {
   std::array<double, 4> linear{};
   std::array<double, 2> translation{};
+  std::array<double, 2> point(std::array<double, 2>) const noexcept;
+  std::array<double, 2> vector(std::array<double, 2>) const noexcept;
 };
 struct PlotShape {
   uint32_t flag = 0;
@@ -4594,10 +4596,62 @@ void decode_nwf_path_map(NwfData &, std::span<const uint8_t>);
 void decode_nwf_transforms(NwfData &, std::span<const uint8_t>);
 void decode_nwf_texture_spaces(NwfData &, std::span<const uint8_t>,
                                uint32_t version);
+// Scope is the entire directory prefix before the final backslash. The
+// empty namespace is distinct from "cache". Block IDs index ProductData.
+struct SheetItemRef {
+  Id block = none, item = none;
+  bool operator==(const SheetItemRef &) const = default;
+};
+struct SheetScope {
+  std::string id;
+  std::vector<SheetItemRef> items;
+  std::vector<Id> scene_sets, geometry, partitions;
+  std::vector<Id> scene_properties, backgrounds, thumbnails, current_views;
+  std::vector<Id> models; // populated by sheet_catalog(Scene)
+};
+enum class SheetDefaultStatus {
+  absent, incomplete, ambiguous, unmatched, matched
+};
+enum class SheetGuidStatus { unavailable, equal, different };
+struct SheetCatalog {
+  std::vector<SheetScope> scopes;
+  std::vector<Id> file_info_blocks;
+  SheetDefaultStatus default_status = SheetDefaultStatus::absent;
+  Id default_scope = none; // unique FileInfo child, may lack a local anchor
+  const SheetScope *find(std::string_view id) const noexcept;
+  const SheetScope *saved_default() const noexcept;
+};
+// All occurrences are retained. A GUID comparison is evidence only and
+// does not redirect a sheet to another namespace.
+SheetCatalog sheet_catalog(const ProductData &);
+SheetCatalog sheet_catalog(const Scene &); // requires scene.products
+const SavedItem *sheet_item(const ProductData &, SheetItemRef) noexcept;
+SheetGuidStatus sheet_scene_guid(const ProductData &, SheetItemRef,
+                                 Id scene_properties_block) noexcept;
+std::optional<MetadataPaperStyleFields>
+sheet_paper(const ProductData &, Id background_block) noexcept;
+
+// A 2D shape's local affine and its representation's measurement transform
+// are different stages. The latter is identity without a saved viewport
+// matrix. No paper, canvas, display-unit or project transforms are applied.
+struct PlotMeasureSpace {
+  std::array<double, 9> matrix{1, 0, 0, 0, 1, 0, 0, 0, 1};
+  Reference appearance, viewport;
+  bool has_matrix = false;
+  std::array<double, 3> homogeneous(std::array<double, 2> world) const noexcept;
+  std::optional<std::array<double, 2>>
+  project(std::array<double, 2> world) const noexcept;
+};
+PlotMeasureSpace plot_measure_space(const ObjectGraph &, Id representation);
 class Document {
   struct Impl;
   std::shared_ptr<Impl> impl_;
   std::vector<uint8_t> read_product_payload(size_t index) const;
+  enum class ProductFilter { all, catalog, sheet };
+  ProductData read_products_impl(ProductFilter,
+                                 std::optional<std::string_view>) const;
+  NwfData read_nwf_impl(std::string_view, bool exact) const;
+  Scene read_scene_impl(std::optional<std::string_view>) const;
 
 public:
   explicit Document(const std::filesystem::path &path, Options options = {});
@@ -4607,6 +4661,14 @@ public:
   std::vector<uint8_t> read_chunk(size_t index) const;
   EmbeddedResource read_resource(size_t index) const;
   Scene read_scene() const;
+  // Exact namespace, including the bare namespace (""). Reject duplicate
+  // or missing anchors. Unselected directory slots retain their original IDs.
+  Scene read_scene_sheet(std::string_view id) const;
+  NwfData read_nwf_sheet(std::string_view id) const;
+  // Catalog reads only FileInfo and schema dependencies. Sheet products
+  // also include scene properties, backgrounds, current views and thumbnails.
+  SheetCatalog read_sheet_catalog() const;
+  ProductData read_sheet_products() const;
   NwfData read_nwf() const;
   // Select one exact NWF namespace for downstream project import. An empty
   // namespace selects cache if present, otherwise the first context.
@@ -4711,6 +4773,10 @@ struct ProjectOptions {
   bool index_nwf_paths = false;
   // Select the matching algorithm explicitly, independent of file version.
   PathLinkProfile nwf_path_profile = PathLinkProfile::exporter_2017_manage_2026;
+  // Opt-in root selection for either embedded scenes or NWF. Choose only
+  // one of these options or nwf_context_namespace. Nested refs are unchanged.
+  std::optional<std::string> root_sheet_id;
+  bool use_saved_default_sheet = false;
 };
 struct StudioData; // Optional 3DS source records, see nwd/studio.hpp
 struct ProjectSource {

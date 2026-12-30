@@ -501,7 +501,11 @@ std::vector<uint8_t> Document::read_product_payload(size_t index) const {
   });
   return out;
 }
-Scene Document::read_scene() const {
+Scene Document::read_scene() const { return read_scene_impl({}); }
+Scene Document::read_scene_sheet(std::string_view id) const {
+  return read_scene_impl(id);
+}
+Scene Document::read_scene_impl(std::optional<std::string_view> selected) const {
   using namespace detail;
   auto start = std::chrono::steady_clock::now();
   Scene out;
@@ -536,6 +540,9 @@ Scene Document::read_scene() const {
     if (c.name == anchor || c.name.ends_with(scoped_anchor)) {
       Model m;
       m.name = c.name == anchor ? "" : c.name.substr(0, c.name.rfind('\\'));
+      if (selected && m.name != *selected)
+        continue;
+      require(!selected || out.models.empty(), "ambiguous scene sheet namespace");
       auto phase = std::chrono::steady_clock::now();
       std::optional<GeometryStreamContext> geometry_context;
       const std::string compression_name =
@@ -766,12 +773,15 @@ Scene Document::read_scene() const {
       report_geometry();
       out.models.emplace_back(std::move(m));
     }
+  require(!selected || !out.models.empty(), "scene sheet namespace not found");
   require(!out.models.empty(),
           "no embedded scene geometry; external references may be required");
   if (impl_->options.viewpoints) {
     auto phase = std::chrono::steady_clock::now();
     for (size_t i = 0; i < out.chunks.size(); ++i) {
       const auto &name = out.chunks[i].name;
+      if (selected && outside_sheet(name, *selected))
+        continue;
       if (name == "LcOpCurrentViewElement" ||
           name.ends_with("\\LcOpCurrentViewElement")) {
         auto v = decode_current_view(read_chunk(i), version());
@@ -792,7 +802,8 @@ Scene Document::read_scene() const {
     out.timing.resources_ms = elapsed(phase);
   }
   if (impl_->options.products) {
-    auto products = std::make_shared<ProductData>(read_products());
+    auto products = std::make_shared<ProductData>(
+        read_products_impl(ProductFilter::all, selected));
     for (size_t i = 0; i < products->blocks.size(); ++i) {
       auto &b = products->blocks[i];
       bind_product_paths(b, out.chunks[i].name, out.models);

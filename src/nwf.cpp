@@ -605,6 +605,13 @@ void validate_nwf_context(const NwfData &context) {
 }
 } // namespace
 NwfData Document::read_nwf_context(std::string_view requested_namespace) const {
+  return read_nwf_impl(requested_namespace, false);
+}
+NwfData Document::read_nwf_sheet(std::string_view id) const {
+  return read_nwf_impl(id, true);
+}
+NwfData Document::read_nwf_impl(std::string_view requested_namespace,
+                                bool exact) const {
   require(chunks().size() < none, "NWF chunk directory identity limit");
   std::vector<NwfSceneContextIndex> contexts;
   std::unordered_map<std::string, size_t> by_namespace;
@@ -652,7 +659,7 @@ NwfData Document::read_nwf_context(std::string_view requested_namespace) const {
   // The ordinary saved project is the cache namespace. Sheet-scoped contexts
   // remain available separately and keep their selector IDs local.
   size_t primary = 0;
-  if (requested_namespace.empty()) {
+  if (!exact && requested_namespace.empty()) {
     for (size_t i = 0; i < contexts.size(); ++i)
       if (contexts[i].name_space == "cache") {
         primary = i;
@@ -665,6 +672,8 @@ NwfData Document::read_nwf_context(std::string_view requested_namespace) const {
         });
     require(found != contexts.end(), "NWF context namespace not found: " +
                                          std::string(requested_namespace));
+    require(!exact || found->duplicate_scene_sets.empty(),
+            "ambiguous NWF sheet namespace");
     primary = static_cast<size_t>(found - contexts.begin());
   }
   auto parse_context = [&](size_t context_index) {
@@ -738,7 +747,7 @@ NwfData Document::read_nwf_context(std::string_view requested_namespace) const {
   for (size_t i = 0; i < contexts.size(); ++i) {
     if (i == primary)
       continue;
-    if (!requested_namespace.empty())
+    if (exact || !requested_namespace.empty())
       continue;
     auto context = parse_context(i);
     out.parsed_chunks[context.scene_set_chunk] = true;
