@@ -440,24 +440,25 @@ Enable `ProjectOptions::index_nwf_paths` to inspect the selected global map for 
 ```cpp
 // links contains global IDs from one saved list, in the original order.
 if (const auto *map = nwd::nwf_path_table(project, owner)) {
-    std::vector<uint8_t> states;
-    for (auto id : links)
-        states.push_back(map->state(id));
-    auto kept = nwd::filter_path_states(
-        states, nwd::PathLinkProfile::exporter_2017_manage_2026, 1);
+    const auto mode = map->profile == nwd::PathLinkProfile::freedom_2013 ? 2u : 1u;
+    auto kept = map->filter(links, mode);
     // kept.slots indexes links, including repeated entries and nulls.
 }
 ```
 
-| 状态 / State | 现代读取器的推算结果 / Modern projection |
-| --- | --- |
-| 0 | 空引用 / Null link |
-| 1 | 根或高分结构匹配 / Root or high-scoring structural match |
-| 2 | 片段校验值序列与包围盒 / Ordered fragment checksums and bounds |
-| 3 | GUID 关联 / GUID lookup |
-| 4 | 结构候选 / Structural candidate |
-| 5 | 有竞争的结构候选 / Competing structural candidates |
-| 6 | 无可用目标 / No projected target |
+默认按现代读取器推算。要模拟旧版，在加载前设置 `options.nwf_path_profile = nwd::PathLinkProfile::freedom_2013`。旧版按可用字段组合比较。若路径表启用 GUID 且子节点有可解析的 GUID，结构匹配只接受相同的纯 GUID 键。旧版没有独立的 GUID 查找和祖先补查。此选项与文件版本无关。
+
+The default uses the modern reader. To estimate legacy results, set `options.nwf_path_profile = nwd::PathLinkProfile::freedom_2013` before loading. The legacy structural pass compares available field masks. When the map enables GUIDs and a child has a resolvable GUID, it requires an equal GUID-only key. This profile skips independent GUID lookup and ancestor recovery. Choose the reader independently of the file version.
+
+| 现代 / Modern | 2013 | 推算结果 / Projected result |
+| --- | --- | --- |
+| 0 | 0 | 空引用 / Null link |
+| 1 | 1 | 根或高分结构匹配 / Root or high-scoring structural match |
+| 2 | 2 | 片段校验值序列与包围盒 / Ordered fragment checksums and bounds |
+| 3 | — | GUID 关联 / GUID lookup |
+| 4 | 3 | 结构候选 / Structural candidate |
+| 5 | 4 | 有竞争的结构候选 / Competing structural candidates |
+| 6 | 5 | 无可用目标 / No projected target |
 
 `map->links[id]` 的 `node` 和 `path` 分别指向模型出现和来源路径，聚合根只给出工程节点。`via` 指明提供结果的保存编号，可能来自后代。`score` 用于冲突排序。请结合 `evidence` 判断缺失、歧义或冲突。状态由加载过程推算，默认关闭，不改变原有绑定。缺少引用、转换的 3DS、缺少逆变换及部分重复身份仍可能无法匹配。
 
@@ -467,9 +468,9 @@ For an in-range ID, inspect `map->links[id]`. The pair `node, path` identifies a
 
 For a structural match, compare `NwfPath::sibling` with `NwfPathMatch::source_sibling` to detect reordered children. The latter is `nwd::none` when no child slot is available. `sibling_order` indicates whether the slot came from a previous offset under the same parent, the saved ordinal or a later search step. Traversal order can break ties. A true `guid_difference` flags a different GUID on a mixed-field node along the matched path. Review these associations even for state 1.
 
-`single_path_state` 处理单个状态。`filter_path_states` 按请求顺序处理列表并返回保留位置和汇总状态。现代模式丢弃 6，模式位 `1` 还会丢弃 5。旧版 `freedom_2013` 仅接受旧版状态 0–5，列表丢弃 5，模式位 `2` 另丢弃 4。请勿将上表直接传给旧版过滤器。
+用 `map->state(id)` 查询原始推算值，`map->single(id, mode)` 查询单个引用，`map->filter(links, mode)` 按请求顺序返回保留位置和汇总状态。列表始终丢弃 `map->missing_state()`。现代模式位 `1` 同时过滤单个和列表中的状态 5。旧版模式位 `2` 只过滤列表中的状态 4。已有状态数组时，可使用 `single_path_state` 和 `filter_path_states`，需传入生成状态时的读取器类型。
 
-Use `single_path_state` for a single state. `filter_path_states` returns retained positions and an aggregate state. Modern lists drop 6 and also drop 5 when mode bit `1` is set. The `freedom_2013` profile expects legacy input states 0–5. Its lists drop 5 and also drop 4 with mode bit `2`. Do not feed modern projections into the legacy filter.
+Use `map->state(id)` for the raw projection, `map->single(id, mode)` for one link and `map->filter(links, mode)` for retained positions and an aggregate state. Lists always drop `map->missing_state()`. Modern mode bit `1` filters state 5 for both single links and lists. Legacy mode bit `2` filters state 4 only in lists. For precomputed states, pass the original reader profile to `single_path_state` or `filter_path_states`.
 
 匹配模型子路径时，`NwfPath.entity`（掩码 `0x08`）对应节点上的第一个稳定 64 位数字标识，`NwfPath.source`（`0x80`）对应第一个稳定名称属性的字符串。两者同时存在时必须分别匹配。请勿将 `source` 当作引用文件路径。
 

@@ -270,7 +270,8 @@ std::span<const Id> detail::path_children(const Model &m, const ModelIndex &inde
 }
 bool detail::match_path_fields(const NwfPath &p, const Model &m, Id id,
                                const ModelIndex &model_index,
-                               bool legacy_fragments, uint32_t ignore_fields) {
+                               bool legacy_fragments, uint32_t ignore_fields,
+                               uint32_t exact_attributes) {
   const auto flags = p.flags & ~ignore_fields;
   auto ref = path_reference(m, id);
   const auto &o = resolve_object(m, ref);
@@ -326,10 +327,10 @@ bool detail::match_path_fields(const NwfPath &p, const Model &m, Id id,
           return false;
     }
   }
-  if (flags & (8 | 128)) {
+  if ((flags | exact_attributes) & (8 | 128)) {
     // The high byte holds subclass flags. PathMap takes the first stable
     // attribute of each requested kind, in node attribute order.
-    auto pending = flags & (8u | 128u);
+    auto pending = (flags | exact_attributes) & (8u | 128u);
     for (auto r : o.attributes) {
       if (r.object == none)
         continue;
@@ -337,19 +338,20 @@ bool detail::match_path_fields(const NwfPath &p, const Model &m, Id id,
       const auto attributes = a.flags >> 24;
       if ((pending & 8) && (attributes & 1) &&
           (a.type == 64 || a.type == 66 || a.type == 67)) {
-        if (a.wide.empty() || a.wide[0] != p.entity)
+        if (!(flags & 8) || a.wide.empty() || a.wide[0] != p.entity)
           return false;
         pending &= ~8u;
       }
       if ((pending & 128) && attributes && (a.type == 68 || a.type == 70)) {
-        if (a.name == none || p.source != resolve_string(m.graphs[r.graph], a.name))
+        if (!(flags & 128) || a.name == none ||
+            p.source != resolve_string(m.graphs[r.graph], a.name))
           return false;
         pending &= ~128u;
       }
       if (!pending)
         break;
     }
-    if (pending)
+    if (pending & flags)
       return false;
   }
   return true;

@@ -36,7 +36,7 @@ static int run(const std::filesystem::path &file) {
       const auto &saved = project.sources.at(node.source).nwf->paths;
       for (size_t i = 0; i < table.links.size(); ++i) {
         const auto &match = table.links[i];
-        missing += match.state == 6;
+        missing += match.state == table.missing_state();
         different += match.guid_difference;
         if (match.source_sibling != nwd::none && saved[i].sibling >= 0)
           reordered += match.source_sibling != nwd::Id(saved[i].sibling);

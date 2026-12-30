@@ -487,10 +487,10 @@ struct SiblingHistory {
     Id saved, source;
   };
   std::vector<Pair> pairs;
-  void record(Id ordinal, Id source, uint8_t state) {
+  void record(Id ordinal, Id source, bool replace) {
     for (auto &pair : pairs)
       if (pair.saved == ordinal) {
-        if (state <= 4)
+        if (replace)
           pair.source = source;
         return;
       }
@@ -2108,8 +2108,14 @@ class Loader {
     path_budget(saved.size());
     auto &table = out.nwf_path_tables.emplace_back();
     table.owner = owner;
+    table.profile = options.nwf_path_profile;
+    const bool legacy = table.profile == PathLinkProfile::freedom_2013;
+    const uint8_t unavailable = table.missing_state();
+    const uint8_t competing = unavailable - 1, candidate_state = unavailable - 2;
     auto &links = table.links;
-    links.resize(saved.size());
+    NwfPathMatch missing;
+    missing.state = unavailable;
+    links.resize(saved.size(), missing);
     if (!data.path_map_kind) {
       links[0] = {E::null_root, none, none, 0, 0, 0};
       return;
@@ -2138,7 +2144,7 @@ class Loader {
       std::map<Key, std::vector<Id>> buckets;
       for (Id link : requests) {
         const auto &p = saved[link];
-        if ((p.flags & 512) && p.guid != Guid{})
+        if (!legacy && (p.flags & 512) && p.guid != Guid{})
           guids.try_emplace(p.guid);
         if (p.terminal && p.bounds_bit16 && !p.fragment_checksums.empty())
           buckets.try_emplace(Key{p.fragment_checksums.size(),
@@ -2174,7 +2180,7 @@ class Loader {
       auto assign = [&](Id link, Id path, Id via, E evidence, uint8_t state,
                         double score) {
         auto &target = links[link];
-        if (target.path != none && state != 4)
+        if (target.path != none && state != candidate_state)
           return;
         auto [pos, inserted] = claimed.try_emplace(path, link);
         if (!inserted) {
@@ -2186,7 +2192,7 @@ class Loader {
               target.evidence = E::displaced;
             return;
           }
-          other = {E::displaced, none, none, other.via, 6, 0};
+          other = {E::displaced, none, none, other.via, unavailable, 0};
           pos->second = link;
         }
         if (target.path != none)
@@ -2356,12 +2362,36 @@ class Loader {
           auto visit = [&](Id slot, Order order) {
             const auto k = children[m.fragment_version < 37
                                         ? children.size() - 1 - slot : slot];
-            if (canonical[k] != k ||
-                ((p.flags & 256) && path_object(m, k).type != 22) ||
-                !match_path_fields(p, m, k, index, false, 256))
+            if (canonical[k] != k)
               return;
             bool different = base.different;
-            if (p.flags & 512) {
+            if (legacy) {
+              // The old reader compares the complete available key. A
+              // resolvable GUID supersedes every other descriptor field.
+              auto mask = data.path_map_flags;
+              if (auto g = (mask & 512) ? path_guid(node, k) : nullptr) {
+                if (p.flags != 512 || *g != p.guid)
+                  return;
+              } else {
+                mask &= ~512u;
+                const auto &obj = path_object(m, k);
+                if (obj.type != 22)
+                  mask &= ~256u;
+                if (obj.name == none)
+                  mask &= ~4u;
+                if (obj.class_name == none)
+                  mask &= ~2u;
+                const bool partition = obj.type == 32 && (p.flags & 1);
+                const uint32_t ignore = partition ? 2u : 0u;
+                if (((mask ^ p.flags) & ~(8u | 128u | ignore)) ||
+                    !match_path_fields(p, m, k, index, false, 256 | ignore,
+                                       mask & (8u | 128u)))
+                  return;
+              }
+            } else if (((p.flags & 256) && path_object(m, k).type != 22) ||
+                       !match_path_fields(p, m, k, index, false, 256))
+              return;
+            if (!legacy && (p.flags & 512)) {
               // Mixed-field structural passes require GUID availability.
               // Pure GUID keys and partitions always require equality.
               const auto *g = path_guid(node, k);
@@ -2434,17 +2464,17 @@ class Loader {
             else
               entry.evidence = E::ambiguous;
           }
-        } else {
+        } else if (!legacy) {
           by_guid(link);
         }
 
-        const bool shortcut = entry.state == 2 || entry.state == 3;
+        const bool shortcut = entry.state == 2 || (!legacy && entry.state == 3);
         const bool retry = shortcut && p.parent && links[p.parent].path == none;
         if ((!shortcut || retry) && entry.evidence != E::displaced &&
             (hits.empty() || entry.evidence != E::ambiguous)) {
           Id best = none;
           double score = 0;
-          uint8_t state = 6;
+          uint8_t state = unavailable;
           bool first_near = false;
           const bool restricted = spatial != none;
           size_t depth = stack.size() - 1;
@@ -2471,14 +2501,14 @@ class Loader {
               const bool close = !restricted && value > 1. - tolerance;
               if (best == none) {
                 first_near = close;
-                state = 4;
+                state = candidate_state;
               } else {
-                if (state == 4 && (!first_near || value > score || close))
-                  state = 5;
+                if (state == candidate_state && (!first_near || value > score || close))
+                  state = competing;
                 if (value <= score)
                   continue;
                 if (!first_near && close)
-                  state = 4;
+                  state = candidate_state;
               }
               best = i;
               score = value;
@@ -2499,7 +2529,7 @@ class Loader {
               if (winner.slot != none && saved[i].sibling >= 0) {
                 auto &history = stack[j - 1].history;
                 path_budget(1 + history.pairs.size());
-                history.record(Id(saved[i].sibling), winner.slot, state);
+                history.record(Id(saved[i].sibling), winner.slot, state != competing);
                 if (level.paths.size() > 1 && j + 1 < stack.size())
                   refresh = j;
               }
@@ -2514,7 +2544,7 @@ class Loader {
             }
           }
         }
-        if (entry.state != 1) {
+        if (!legacy && entry.state != 1) {
           for (Id i = p.parent; i; i = saved[i].parent) {
             path_budget(1);
             if (links[i].path == none && (saved[i].parent || saved[i].type != 32))
@@ -3864,21 +3894,33 @@ uint8_t single_path_state(uint8_t state, PathLinkProfile profile, uint32_t mode)
   detail::require(state <= (legacy ? 5 : 6), "invalid path match state");
   return !legacy && state == 5 && (mode & 1) ? 6 : state;
 }
-PathLinkSelection filter_path_states(std::span<const uint8_t> states,
-                                     PathLinkProfile profile, uint32_t mode) {
+namespace {
+template <class Lookup>
+PathLinkSelection filter_path_slots(size_t count, PathLinkProfile profile,
+                                    uint32_t mode, Lookup lookup) {
   const bool legacy = profile == PathLinkProfile::freedom_2013;
   const uint8_t missing = legacy ? 5 : 6;
   PathLinkSelection result;
-  for (size_t i = 0; i < states.size(); ++i) {
-    const auto state = single_path_state(states[i], profile, mode);
+  for (size_t i = 0; i < count; ++i) {
+    const auto state = single_path_state(lookup(i), profile, mode);
     if (state == missing || (legacy && state == 4 && (mode & 2)))
       continue;
     result.state = std::max(result.state, state);
     result.slots.push_back(i);
   }
-  if (result.slots.size() != states.size())
+  if (result.slots.size() != count)
     result.state = result.slots.empty() ? missing : missing - 1;
   return result;
+}
+} // namespace
+PathLinkSelection filter_path_states(std::span<const uint8_t> states,
+                                     PathLinkProfile profile, uint32_t mode) {
+  return filter_path_slots(states.size(), profile, mode,
+                           [&](size_t i) { return states[i]; });
+}
+PathLinkSelection NwfPathTable::filter(std::span<const Id> ids, uint32_t mode) const {
+  return filter_path_slots(ids.size(), profile, mode,
+                           [&](size_t i) { return state(ids[i]); });
 }
 const SavedPathBinding *saved_path_binding(const Project &project, Id owner,
                                            Id block, Id path_link) {

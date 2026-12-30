@@ -4264,7 +4264,7 @@ enum class NwfAppearanceRecovery {
   apply_revisions // also accept corroborated hierarchy and fragment changes
 };
 // Runtime PathLink states are computed, never read from a list of IDs.
-// Select the consumer explicitly. The NWF projection uses the modern profile.
+// Select the consumer explicitly. The NWF projection defaults to the modern profile.
 enum class PathLinkProfile { freedom_2013, exporter_2017_manage_2026 };
 struct PathLinkSelection {
   uint8_t state = 1;
@@ -4289,7 +4289,7 @@ struct NwfPathMatch {
   NwfPathEvidence evidence = NwfPathEvidence::unavailable;
   Id node = none, path = none; // model occurrence and source path
   Id via = none; // saved link supplying this result (may be a descendant)
-  uint8_t state = 6; // conservative projection, unavailable also maps to 6
+  uint8_t state = 6; // standalone default, tables use missing_state()
   double score = 0; // arbitration score, not a confidence or probability
   Id source_sibling = none; // original child vector order, structural results only
   NwfSiblingOrder sibling_order = NwfSiblingOrder::unavailable;
@@ -4298,9 +4298,17 @@ struct NwfPathMatch {
 struct NwfPathTable {
   Id owner = none;
   std::vector<NwfPathMatch> links; // same indices as NwfData::paths
-  uint8_t state(Id link) const {
-    return link == none ? 0 : link < links.size() ? links[link].state : 6;
+  PathLinkProfile profile = PathLinkProfile::exporter_2017_manage_2026;
+  uint8_t missing_state() const {
+    return profile == PathLinkProfile::freedom_2013 ? 5 : 6;
   }
+  uint8_t state(Id link) const {
+    return link == none ? 0 : link < links.size() ? links[link].state : missing_state();
+  }
+  uint8_t single(Id link, uint32_t mode) const {
+    return single_path_state(state(link), profile, mode);
+  }
+  PathLinkSelection filter(std::span<const Id> links, uint32_t mode) const;
 };
 struct ProjectOptions {
   Options reader;
@@ -4327,6 +4335,8 @@ struct ProjectOptions {
   NwfAppearanceRecovery appearance_recovery = NwfAppearanceRecovery::disabled;
   // Diagnostic projection only. Does not apply matches to project bindings.
   bool index_nwf_paths = false;
+  // Select the matching algorithm explicitly, independent of file version.
+  PathLinkProfile nwf_path_profile = PathLinkProfile::exporter_2017_manage_2026;
 };
 struct StudioData; // Optional 3DS source records, see nwd/studio.hpp
 struct ProjectSource {
