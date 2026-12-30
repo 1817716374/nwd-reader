@@ -4259,7 +4259,10 @@ public:
 };
 // Applies only to unresolved native NWF appearance links. It never
 // relaxes transforms, saved selections or the shared PathMap.
-enum class NwfAppearanceRecovery { disabled, inspect, apply_unique };
+enum class NwfAppearanceRecovery {
+  disabled, inspect, apply_unique,
+  apply_revisions // also accept corroborated hierarchy and fragment changes
+};
 // Runtime PathLink states are computed, never read from a list of IDs.
 // Select the consumer explicitly. The NWF projection uses the modern profile.
 enum class PathLinkProfile { freedom_2013, exporter_2017_manage_2026 };
@@ -4421,6 +4424,9 @@ struct NwfAppearanceBinding {
   // receives this group's appearance only once. Explicit links stay ordered.
   Id duplicate_of = none;
   Id candidate = none; // Project.appearance_candidates, also in inspect mode
+  // Resolved split: node identifies the occurrence, path stays none.
+  // Read every source path from appearance_candidates[candidate].related_paths.
+  bool multiple_paths = false;
 };
 // The block selects the namespace. With a SavedItems::embedded_path_map(),
 // path_link is the original local map ID, including signed null markers.
@@ -4617,6 +4623,11 @@ enum class NwfAppearanceEvidence {
   unavailable_bounds, changed_bounds, conflicting_target, eligible,
   collapsed_group, split_shape, reclassified_shape
 };
+// Additional checks for revised geometry. These are inferred associations,
+// independent of the original PathMap and its runtime state.
+enum class NwfRevisionEvidence {
+  none, material_and_entity, composite_partition, logical_shape
+};
 struct NwfAppearanceCandidate {
   Id owner = none, link = none; // global NWF PathMap ID within this occurrence
   Id anchor_link = none;       // nearest saved non-file ancestor with GUID
@@ -4625,9 +4636,16 @@ struct NwfAppearanceCandidate {
   NwfAppearanceEvidence evidence = NwfAppearanceEvidence::missing_anchor;
   bool checksum_match = false, applied = false;
   std::optional<double> bounds_similarity, max_error_meters;
-  // Review only. Changed class, collapsed group or split geometry with
-  // matching aggregate bounds and fragment count. Never auto-applied.
+  // Alternative source paths with matching aggregate bounds and fragment
+  // count. Only apply_revisions can use these, and only with extra evidence.
   std::vector<Id> related_paths;
+  NwfRevisionEvidence revision = NwfRevisionEvidence::none;
+  // For material_and_entity and logical_shape, references in the target
+  // model's graphs. The latter gets its entity from the immediate parent.
+  Reference material_attribute, entity_attribute;
+  // Additional logical path check for changed runtime fragment bounds.
+  // max_error_meters above always retains the runtime measurement.
+  std::optional<double> logical_error_meters;
 };
 struct StudioBinding {
   Id owner = none, link = none; // NWF occurrence and its PathMap ID

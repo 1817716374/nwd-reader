@@ -473,13 +473,24 @@ For model child paths, `NwfPath.entity` (mask `0x08`) identifies the first stabl
 
 **NWF 引用模型改版后的材质关联 / Material links after a model revision**
 
-`ProjectOptions::appearance_recovery` 默认为 `NwfAppearanceRecovery::disabled`，按原始路径匹配。设置 `inspect` 可检查全局路径表中未匹配的几何材质目标。通过 `NwfAppearanceBinding::candidate`（非 `none` 时）查询 `Project::appearance_candidates`。此模式保留原始绑定和外观。开启 `apply_unique` 才会将 `eligible` 候选加入外观层，`applied` 标明实际采用的记录。即使应用成功，原始路径仍可能失配，`Project::complete` 仍可能为假。
+`ProjectOptions::appearance_recovery` 默认为 `NwfAppearanceRecovery::disabled`，保留原始路径匹配。`inspect` 只检查全局路径表中未匹配的几何材质目标。若 `NwfAppearanceBinding::candidate` 非 `none`，用它索引 `Project::appearance_candidates`。建议先检查证据，再选择是否应用。
 
-`ProjectOptions::appearance_recovery` defaults to `NwfAppearanceRecovery::disabled`. Use `inspect` to review unmatched geometry material targets from the global PathMap. When `NwfAppearanceBinding::candidate` is not `none`, it indexes `Project::appearance_candidates`. Inspection preserves the original bindings and appearances. Only `apply_unique` adds eligible candidates to the appearance layers. Check `applied` on each record. The original paths can remain unmatched and `Project::complete` can remain false.
+`ProjectOptions::appearance_recovery` defaults to `NwfAppearanceRecovery::disabled` and preserves original path matching. Use `inspect` to review unmatched geometry material targets from the global PathMap without applying changes. A non-null `NwfAppearanceBinding::candidate` indexes `Project::appearance_candidates`. Review the evidence before opting in.
 
-此查询限定在已识别的模型引用位置，先按最近的非文件祖先 GUID 和保存字段查找，再在其子树内查找唯一匹配的几何对象。允许兄弟顺序、部分中间层级及片段校验值变化。只有位置和尺寸通过原有六坐标包围盒检查且无目标冲突时才可应用。校验结果见 `checksum_match`。包围盒相同的不同几何仍可能被误关联，建议先检查。分组折叠、复合零件拆分及类别变化的线索由 `related_paths` 返回，仅供复核。变换、选择集、碰撞及其他路径使用原始匹配结果。
+- `apply_unique` 应用 `eligible` 候选。搜索限定在同一模型引用位置，要求最近的非文件祖先 GUID 唯一、保存字段匹配、几何目标唯一且无冲突，并核对运行时包围盒的六个坐标。兄弟顺序、中间层级和片段校验值可能变化。可检查 `checksum_match`、`max_error_meters` 和 `bounds_similarity`。
+- `apply_unique` applies `eligible` candidates. Within one model occurrence, it requires a unique nearest non-file ancestor GUID, matching saved fields, a unique unclaimed shape and agreement on all six runtime bounds. Sibling order, intermediate groups and fragment checksums may differ. Check `checksum_match`, `max_error_meters` and `bounds_similarity`. Similarity divides the smaller sum of box edge lengths by the sum for the enclosing box.
+- `apply_revisions` 在上述基础上接受下列额外证据。查看候选的 `revision` 和 `applied`。只有 `related_paths` 而没有额外证据时，仅供复核。
+- `apply_revisions` also accepts the additional evidence below. Inspect `revision` and `applied` on each candidate. A list of `related_paths` alone remains a review hint.
 
-The search stays within the identified model occurrence. It requires a unique non-file ancestor GUID with matching saved fields and a unique matching shape below that ancestor. Sibling order, intermediate levels and fragment checksums may differ. Application requires the existing six-coordinate bounds check and no conflicting target. Inspect `checksum_match`, `max_error_meters` and `bounds_similarity` before accepting changes. The similarity compares the smaller sum of box edge lengths with the sum for the enclosing box. Different geometry can share identical bounds. `related_paths` provides review-only evidence for collapsed groups, split composite parts and changes of class. Transforms, selections, clashes and other selectors keep their original path matching.
+| `NwfRevisionEvidence` | 核对依据 | Checks |
+| --- | --- | --- |
+| `material_and_entity` | 层级合并后，旧实体编号、材质名和片段材质值吻合。 | A collapsed hierarchy retains the entity ID, material name and matching fragment material values. |
+| `logical_shape` | 多片段运行时边界有差异，逻辑路径盒吻合，并核对父组实体及各片段材质。 | A multi-fragment runtime box differs but the logical path box, parent entity and every fragment material agree. Compare `logical_error_meters` with `max_error_meters`. |
+| `composite_partition` | 同一 GUID 下其他同级目标全部匹配，两个剩余实体的片段总数和联合边界与旧复合件吻合。 | All other siblings under the GUID match. Two remaining solids agree with the saved composite in total fragment count and combined bounds. |
+
+前两种可通过 `material_attribute` 和 `entity_attribute` 查询模型内的属性引用。若已解析的绑定有 `multiple_paths == true`，用 `binding.node` 和候选的全部 `related_paths`，此时 `binding.path == nwd::none`。推断可能误配。原始路径表、变换、选择集、碰撞等仍沿用原匹配，`Project::complete` 仍可能为假。
+
+For the first two cases, `material_attribute` and `entity_attribute` reference the model's attribute graphs. For a resolved binding with `multiple_paths == true`, use `binding.node` and all of the candidate's `related_paths`. The binding's single `path` stays `nwd::none`. Inferred matches can be wrong. The original PathMap, transforms, selections and clashes keep their original matching, so `Project::complete` can remain false.
 
 内部格式版本低于 34 时，节点覆盖块有自己的路径表。`NodeOverrides.embedded_map->links[i]` 保存第 i 条路径覆盖在该表中的原始编号。仅调用 `read_products()` 时，`paths[i].path_link` 为 `nwd::none`。读取 NWD/NWC 时，启用产品读取并在 `read_scene()` 返回后检查 `associations_verified`，再使用非空的模型路径。读取 NWF 时，设置 `ProjectOptions.reader.products = true`，从 `Project.product_bindings` 中按引用位置和块查找状态为 `resolved` 的目标。不同表中的相同编号可以指向不同构件。
 

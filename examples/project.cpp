@@ -39,13 +39,20 @@ static int run(const std::filesystem::path &file) {
                 << '\n';
     }
     if (!project.appearance_candidates.empty()) {
-      size_t eligible = 0;
-      for (const auto &candidate : project.appearance_candidates)
+      size_t eligible = 0, additional = 0, paths = 0;
+      for (const auto &candidate : project.appearance_candidates) {
         if (candidate.evidence == nwd::NwfAppearanceEvidence::eligible)
           ++eligible;
+        if (candidate.revision != nwd::NwfRevisionEvidence::none) {
+          ++additional;
+          paths += candidate.path == nwd::none ? candidate.related_paths.size() : 1;
+        }
+      }
       std::cout << "NWF material links reviewed "
                 << project.appearance_candidates.size()
-                << ", eligible for recovery " << eligible << '\n';
+                << ", unique matches " << eligible
+                << ", additional revision candidates " << additional
+                << " covering " << paths << " paths" << '\n';
     }
     for (const auto &src : project.sources)
       if (src.studio)

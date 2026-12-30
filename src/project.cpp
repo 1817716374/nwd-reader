@@ -121,10 +121,10 @@ Matrix attribute_matrix(const Object *o) {
     detail::require(std::isfinite(v), "nonfinite source base transform");
   return run_matrix(t);
 }
-// Cache only the ancestry visited by legacy snapshot targets. ModelIndex has
+// Cache ancestry visited by snapshot targets and revision checks. ModelIndex has
 // validated the parent order. The key includes the occurrence, not an object ID.
 using PathFrames = std::map<std::pair<Id, Id>, Matrix>;
-Matrix legacy_path_frame(const Model &m, Id leaf, Id path, PathFrames &frames,
+Matrix cached_path_frame(const Model &m, Id leaf, Id path, PathFrames &frames,
                          uint64_t limit) {
   std::vector<Id> pending;
   auto frame = identity();
@@ -134,7 +134,7 @@ Matrix legacy_path_frame(const Model &m, Id leaf, Id path, PathFrames &frames,
       break;
     }
     require(pending.size() < limit && frames.size() < limit - pending.size(),
-            "legacy NWF path frame limit");
+            "NWF path frame limit");
     pending.push_back(id);
   }
   for (auto it = pending.rbegin(); it != pending.rend(); ++it) {
@@ -178,7 +178,7 @@ Matrix legacy_snapshot_correction(const Model &m, Id leaf, Id path,
           "missing legacy geometry origin");
   const auto &origin = m.geometry_references[first.geometry_reference].origin;
   validate_auxiliary(m, first);
-  auto frame = legacy_path_frame(m, leaf, path, frames, limit);
+  auto frame = cached_path_frame(m, leaf, path, frames, limit);
   (void)inverse(frame); // the native 3->4 path must be invertible too
   // In column notation, T = P * internal * origin. The pre-240 correction
   // O * P * inverse(internal) * inverse(P) reduces to O * P * origin * inv(T).
@@ -1450,6 +1450,263 @@ class Loader {
             "NWF appearance recovery traversal limit");
     recovery_work += n;
   }
+  // The exported Solid name can survive on LcOaExMaterial even when
+  // the object itself inherits the old group's name.
+  bool revision_material(const Model &m, const ModelIndex &index, Id path,
+                         std::string_view name, Id entity_path, uint64_t entity,
+                         NwfAppearanceCandidate &candidate) {
+    const auto instances = index.instances(path);
+    if (instances.empty() || !index.children(path).empty() || name.empty())
+      return false;
+    Reference mat, id;
+    const auto &attrs = path_object(m, path).attributes;
+    recovery_budget(attrs.size());
+    for (auto ref : attrs) {
+      if (ref.object == none)
+        continue;
+      const auto &a = resolve_object(m, ref);
+      if (a.type != 31)
+        continue;
+      const auto &g = m.graphs.at(ref.graph);
+      if (mat.object != none || a.name >= g.strings.size() ||
+          resolve_string(g, a.name) != name || a.numbers.size() != 14)
+        return false;
+      mat = ref;
+    }
+    const auto &ids = path_object(m, entity_path).attributes;
+    recovery_budget(ids.size());
+    for (auto ref : ids) {
+      if (ref.object == none)
+        continue;
+      const auto &a = resolve_object(m, ref);
+      if (a.type != 66 && a.type != 64 && a.type != 67)
+        continue;
+      if (id.object != none || a.type != 66 || a.wide.empty() ||
+          a.wide.front() != entity)
+        return false;
+      id = ref;
+    }
+    if (mat.object == none || id.object == none)
+      return false;
+    const auto &values = resolve_object(m, mat).numbers;
+    std::array<float, 14> expected;
+    for (size_t j = 0; j < values.size(); ++j) {
+      const double x = values[j];
+      if (!std::isfinite(x) || std::abs(x) > std::numeric_limits<float>::max())
+        return false;
+      expected[j] = static_cast<float>(x);
+    }
+    recovery_budget(instances.size());
+    for (Id i : instances) {
+      const auto appearance = m.instances.at(i).appearance;
+      if (appearance >= m.appearances.size())
+        return false;
+      const auto material = m.appearances[appearance].material;
+      if (material >= m.materials.size() || m.materials[material].values != expected)
+        return false;
+    }
+    candidate.material_attribute = mat;
+    candidate.entity_attribute = id;
+    return true;
+  }
+
+  std::optional<Matrix> path_placement(const Model &m, Id node, Id owner) {
+    if (!(m.meters_per_unit > 0) || !std::isfinite(m.meters_per_unit))
+      return {};
+    Matrix placement = identity();
+    placement[0] = placement[5] = placement[10] = m.meters_per_unit;
+    // Stop at the owning NWF. Enclosing documents and transform overlays
+    // that consume this same map are outside its saved coordinate frame.
+    for (Id id = node; id != owner; id = out.nodes[id].parent) {
+      const auto &part = out.nodes.at(id);
+      require(part.parent < id, "invalid NWF placement ancestry");
+      if (!part.placement_supported)
+        return {};
+      placement = multiply(part.to_parent, placement);
+    }
+    return placement;
+  }
+
+  // A wrapper may lose its stable ID but must not introduce a different one.
+  bool consistent_entity(const Model &m, Id path, uint64_t entity) {
+    const auto &attrs = path_object(m, path).attributes;
+    recovery_budget(attrs.size());
+    for (auto ref : attrs) {
+      if (ref.object == none)
+        continue;
+      const auto &a = resolve_object(m, ref);
+      if ((a.type == 64 || a.type == 66 || a.type == 67) &&
+          ((a.flags >> 24) & 1) &&
+          (a.wide.empty() || a.wide.front() != entity))
+        return false;
+    }
+    return true;
+  }
+
+  // A new exporter can regroup fragments. Use the logical box in the
+  // saved PathMap frame, while retaining the original runtime discrepancy.
+  void check_logical_shape(const NwfData &data, const Model &m,
+                           const ModelIndex &index, PathFrames &frames,
+                           double scale, NwfAppearanceCandidate &c) {
+    const auto &p = data.paths[c.link];
+    const auto &parent = data.paths[p.parent];
+    const auto &anchor = data.paths[c.anchor_link];
+    const auto path = c.path;
+    const auto group = m.paths[path].parent;
+    constexpr unsigned fields = 1 | 2 | 4 | 8;
+    if (out.sources[out.nodes[c.owner].source].version < 69 ||
+        !p.terminal || p.class_name != "Solid" || !(p.flags & 4) ||
+        p.name.empty() || group == none || parent.parent != c.anchor_link ||
+        (parent.flags & fields) != fields || (parent.flags & (128 | 256 | 512)) ||
+        parent.type != 53 || !parent.entity || parent.terminal ||
+        (anchor.flags & fields) != fields || !anchor.entity ||
+        anchor.type != 53 || anchor.terminal ||
+        index.instances(path).size() < 2 || !index.children(path).empty() ||
+        (path_object(m, path).flags & 64))
+      return;
+    const Id outer = m.paths[group].parent;
+    if (outer == none || m.paths[outer].parent != c.anchor_path ||
+        index.children(c.anchor_path).size() != 1 ||
+        index.children(outer).size() != 1 || !index.instances(outer).empty() ||
+        !index.instances(group).empty() ||
+        !consistent_entity(m, outer, parent.entity) ||
+        !match_path_fields(parent, m, outer, index, false, 8) ||
+        !match_path_fields(parent, m, group, index, false, 8))
+      return;
+    const auto placement = path_placement(m, c.node, c.owner);
+    if (!placement)
+      return;
+    recovery_budget(index.instances(path).size());
+    LogicalBox box;
+    try {
+      const auto frame = cached_path_frame(m, c.node, path, frames,
+                                           options.reader.max_objects);
+      box = transform_box(geometry_box(m, index, path, frame),
+                          multiply(*placement, frame));
+    } catch (const Error &) {
+      return;
+    }
+    if (box.status == BoxStatus::available &&
+        box_similarity(*p.bounds_bit16, box.bounds, scale, &c.logical_error_meters) &&
+        within_bounds(p, box.bounds, scale, false) &&
+        revision_material(m, index, path, p.name, group, parent.entity, c))
+      c.revision = NwfRevisionEvidence::logical_shape;
+  }
+
+  // Require a complete partition under one GUID. In particular a failed
+  // sibling must never make its unclaimed geometry look like a split part.
+  void check_revision(const NwfData &data, const Model &m, const ModelIndex &index,
+                      const std::vector<Id> &child_count,
+                      const std::vector<Id> &requests, Id id,
+                      const std::vector<PathBoundsCacheEntry> &boxes,
+                      double scale) {
+    using E = NwfAppearanceEvidence;
+    using R = NwfRevisionEvidence;
+    auto &c = out.appearance_candidates[id];
+    const auto &p = data.paths[c.link];
+    const auto &parent = data.paths[p.parent];
+    const auto &anchor = data.paths[c.anchor_link];
+    const Id root = c.anchor_path;
+    const Id first = c.related_paths.front();
+    const Id group = m.paths[first].parent;
+    constexpr unsigned identity = 1 | 2 | 8;
+    if ((anchor.flags & identity) != identity || !anchor.entity ||
+        anchor.terminal || anchor.type != 53 || !p.terminal ||
+        child_count[c.link] || parent.terminal || !parent.entity ||
+        (parent.flags & identity) != identity || parent.type != 53)
+      return;
+    if (c.evidence == E::collapsed_group) {
+      if (p.parent != c.anchor_link || child_count[c.anchor_link] != 1 ||
+          first != root || requests.size() != 1)
+        return;
+    } else {
+      const bool split = c.evidence == E::split_shape;
+      if (group == none || !index.instances(root).empty() ||
+          !index.instances(group).empty() || (parent.flags & (128 | 256 | 512)))
+        return;
+      Id saved_group, current_group;
+      if (split) {
+        // One saved wrapper becomes two identically named groups. The old
+        // entity is no longer stable. Do not discard a conflicting stable ID.
+        const auto outer = m.paths[group].parent;
+        if (c.related_paths.size() != 2 || requests.size() < 3 ||
+            parent.parent != c.anchor_link || child_count[c.anchor_link] != 1 ||
+            outer == none || m.paths[outer].parent != root ||
+            index.children(root).size() != 1 || index.children(outer).size() != 1 ||
+            !index.instances(outer).empty() || !(parent.flags & 4) ||
+            parent.name.empty())
+          return;
+        for (Id path : {outer, group}) {
+          if (!match_path_fields(parent, m, path, index, false, 8))
+            return;
+          const auto &attrs = path_object(m, path).attributes;
+          recovery_budget(attrs.size());
+          for (auto ref : attrs) {
+            if (ref.object == none)
+              continue;
+            const auto &a = resolve_object(m, ref);
+            if ((a.type == 64 || a.type == 66 || a.type == 67) &&
+                ((a.flags >> 24) & 1))
+              return;
+          }
+        }
+        NwfPath solid;
+        solid.flags = 1 | 2;
+        solid.type = 22;
+        solid.class_name = "Solid";
+        for (Id path : c.related_paths) {
+          if (!match_path_fields(solid, m, path, index, false) ||
+              !index.children(path).empty() || index.instances(path).size() != 1 ||
+              within_bounds(p, boxes.at(path).bounds, scale, false))
+            return;
+        }
+        saved_group = p.parent;
+        current_group = group;
+      } else {
+        // Two saved groups carrying the same entity became a group and
+        // a shape. The latter also carries the saved Solid material.
+        const auto &outer = data.paths[parent.parent];
+        if (outer.parent != c.anchor_link || outer.terminal ||
+            (outer.flags & identity) != identity || outer.type != 53 ||
+            (outer.flags & (128 | 256 | 512)) || outer.entity != parent.entity ||
+            outer.class_name != parent.class_name || outer.name != parent.name ||
+            child_count[parent.parent] != 1 || child_count[p.parent] != 1 ||
+            m.paths[group].parent != root || index.children(group).size() != 1 ||
+            !consistent_entity(m, group, outer.entity) ||
+            !match_path_fields(outer, m, group, index, false, 8) ||
+            !match_path_fields(parent, m, first, index, false, 1 | 8))
+          return;
+        saved_group = c.anchor_link;
+        current_group = root;
+      }
+      if (child_count[saved_group] != requests.size() ||
+          index.children(current_group).size() != requests.size() + size_t(split))
+        return;
+      recovery_budget(requests.size());
+      for (Id sibling : requests) {
+        if (sibling == id)
+          continue;
+        const auto &other = out.appearance_candidates[sibling];
+        const auto &key = data.paths[other.link];
+        if (other.anchor_link != c.anchor_link || other.evidence != E::eligible ||
+            key.parent != saved_group || !key.terminal || child_count[other.link] ||
+            key.class_name != "Solid" || !(key.flags & 4) || key.name.empty() ||
+            m.paths[other.path].parent != current_group ||
+            !index.children(other.path).empty() ||
+            index.instances(other.path).size() != key.fragment_checksums.size())
+          return;
+      }
+      if (split) {
+        c.revision = R::composite_partition;
+        return;
+      }
+    }
+    if ((p.flags & 4) && p.class_name == "Solid" &&
+        index.instances(first).size() == 1 &&
+        revision_material(m, index, first, p.name, first, parent.entity, c))
+      c.revision = R::material_and_entity;
+  }
+
   // Review only failed material selectors. Keep this table separate from
   // mapping: the same link may drive a transform or a saved selection.
   std::map<Id, Id> recover_appearances(
@@ -1517,9 +1774,16 @@ class Loader {
           anchors[node][data.paths[anchor].guid].requests.push_back(id);
       }
     }
+    if (anchors.empty())
+      return result;
+    recovery_budget(data.paths.size());
+    std::vector<Id> child_count(data.paths.size());
+    for (size_t i = 1; i < data.paths.size(); ++i)
+      ++child_count.at(data.paths[i].parent);
     for (auto &[node, by_guid] : anchors) {
       const auto &m = model(node);
       const auto &index = *indices.at(node);
+      PathFrames frames;
       recovery_budget(m.paths.size());
       for (Id k = 1; k < m.paths.size(); ++k) {
         const auto *guid = path_guid(node, k);
@@ -1604,9 +1868,11 @@ class Loader {
           continue;
         // A revised exporter can collapse a one-shape group, change
         // its class, or split a composite across several sibling shapes.
-        // Keep these identities for review only. Do not infer a binding.
+        // Bounds alone supply only a review hint. Check identity separately.
         for (Id id : entry.requests) {
           auto &c = out.appearance_candidates[id];
+          if (c.evidence == Evidence::changed_bounds)
+            check_logical_shape(data, m, index, frames, scale, c);
           if (c.evidence != Evidence::missing_target || c.anchor_path == none)
             continue;
           const auto &p = data.paths[c.link];
@@ -1669,6 +1935,8 @@ class Loader {
           c.evidence = collapsed ? Evidence::collapsed_group
                        : split   ? Evidence::split_shape
                                  : Evidence::reclassified_shape;
+          check_revision(data, m, index, child_count, entry.requests, id,
+                         boxes.at(node), scale);
         }
       }
     }
@@ -1886,17 +2154,8 @@ class Loader {
       };
       std::vector<LogicalPathBounds> logical;
       const bool use_path_box = out.sources[out.nodes[owner].source].version >= 69;
-      Matrix placement = identity();
-      bool placed = m.meters_per_unit > 0 && std::isfinite(m.meters_per_unit);
-      placement[0] = placement[5] = placement[10] = m.meters_per_unit;
-      // Stop at this NWF's frame. Do not include enclosing documents or
-      // apply transform overlays that consume the very map being matched.
-      for (Id id = node; id != owner; id = out.nodes[id].parent) {
-        const auto &part = out.nodes.at(id);
-        require(part.parent < id, "invalid NWF placement ancestry");
-        placed &= part.placement_supported;
-        placement = multiply(part.to_parent, placement);
-      }
+      const auto placement = path_placement(m, node, owner);
+      const bool placed = placement.has_value();
       // The spatial walk visits runtime fragments. Intersect their placed
       // boxes before scoring a logical path box. Thin or rotated fragments
       // can give different answers for the two tests.
@@ -1947,7 +2206,8 @@ class Loader {
         if (!full || use_path_box) {
           if (logical.empty()) {
             path_budget(m.instances.size());
-            logical = build_logical_bounds(m, index, placement);
+            logical = build_logical_bounds(
+                m, index, placement.value_or(identity()));
           }
           const auto &pair = logical.at(path);
           const auto &box = full ? pair.path : pair.node;
@@ -2535,17 +2795,28 @@ class Loader {
           continue;
         require(id < table.size(), "NWF selection ID bounds");
         std::span<const Location> locations = table[id];
-        Location recovered;
+        std::array<Location, 2> recovered;
         if (!set && !candidates.empty()) {
           const auto it = candidates.find(id);
           if (it != candidates.end()) {
             b.candidate = it->second;
             auto &c = out.appearance_candidates[b.candidate];
-            if (options.appearance_recovery ==
-                    NwfAppearanceRecovery::apply_unique &&
-                c.evidence == NwfAppearanceEvidence::eligible) {
-              recovered = {c.node, c.path};
-              locations = {&recovered, 1};
+            const auto mode = options.appearance_recovery;
+            const bool revisions = mode == NwfAppearanceRecovery::apply_revisions;
+            const bool unique =
+                revisions || mode == NwfAppearanceRecovery::apply_unique;
+            if ((unique && c.evidence == NwfAppearanceEvidence::eligible) ||
+                (revisions && c.revision == NwfRevisionEvidence::logical_shape)) {
+              recovered[0] = {c.node, c.path};
+              locations = {recovered.data(), 1};
+              c.applied = true;
+            } else if (revisions && c.revision != NwfRevisionEvidence::none) {
+              const size_t count = c.related_paths.size();
+              require(count && count <= recovered.size(), "NWF revision targets");
+              for (size_t j = 0; j < count; ++j)
+                recovered[j] = {c.node, c.related_paths[j]};
+              locations = {recovered.data(), count};
+              b.multiple_paths = count > 1;
               c.applied = true;
             }
           }
@@ -2553,9 +2824,10 @@ class Loader {
         if (id == 0) {
           b.node = owner;
           b.project_root = true;
-        } else if (locations.size() == 1) {
+        } else if (b.multiple_paths || locations.size() == 1) {
           b.node = locations.front().first;
-          b.path = locations.front().second;
+          if (!b.multiple_paths)
+            b.path = locations.front().second;
         } else {
           missing("unresolved NWF material assignment " + std::to_string(id));
           continue;
