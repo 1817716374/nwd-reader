@@ -339,6 +339,16 @@ for (const auto& item : saved.items) { // saved 是 nwd::SavedItems
 
 Set `options.reader.products = true` to load saved selectors. For wire version 72, `Project::studio_bindings` lists unique candidates by hierarchy, sibling slot, class, name and transformed local bounds (0.005 project units per component). Empty meshes require the empty box and no stored fragments. The default leaves these assignments unresolved because native fragment checksums are unavailable. Set `options.accept_studio_bounds = true` before loading to apply the candidates. Even an accepted match cannot distinguish different meshes with identical structure and bounds. This option does not change NWD/NWC checksum validation.
 
+**源网格和法线 / Source meshes and normals**
+
+`StudioMesh::vertices`、`faces`、`uv` 和 `vertex_flags` 按文件原顺序保存，包含未使用的顶点。源坐标尚未应用网格坐标系的逆变换。通过 `part.strip_faces[i]` 取得第 i 个三角形的源面编号，通过 `part.palette_vertices` 反查源顶点。节点的 `bounds`、标志和各轨道头保留文件值。可从 `StudioData` 查询文件和网格版本、`keyframe_header`、`segment` 及当前帧是否存在。
+
+`StudioMesh::vertices`, `faces`, `uv` and `vertex_flags` retain file order, including unused vertices. Source coordinates precede the inverse mesh frame transform. Use `part.strip_faces[i]` for the source face of triangle i and `part.palette_vertices` for source vertex IDs. Node bounds, flags and track headers preserve the stored values. `StudioData` exposes file and mesh versions, `keyframe_header`, `segment` and the presence of a current frame.
+
+每个共享网格按需调用一次 `auto normals = nwd::studio_corner_normals(mesh);`。`normals[face][corner]` 为场景几何局部坐标中的面积加权单位法线。计算使用源面顺序，按顶点编号合并平滑组位相交的面，允许跨材质组。未指定平滑组或掩码为零时使用面法线。退化面或法线抵消时返回零向量。结果由库计算，不能用于验证原生片段校验值。
+
+Call `auto normals = nwd::studio_corner_normals(mesh);` once per shared mesh as needed. `normals[face][corner]` gives the area-weighted unit normal in the local frame of the scene geometry. The calculation follows source face order and joins overlapping smoothing masks at each vertex ID, even across material groups. Missing or zero masks use flat face normals. Degenerate faces and cancelling sums yield zero vectors. These derived normals cannot verify native fragment checksums.
+
 ### NWF 引用的 NWC 缓存 / NWC snapshots for NWF references
 
 当 NWF 通过 `LcNwcLoaderPlugin:` 引用 DWG 等源文件时，`load_project()` 默认在源文件旁、项目目录和 `search_paths` 中查找同名的 `.nwc`。只有一份候选符合保存的源路径、图纸、时间戳、大小、插件版本、选项和依赖记录时，才自动使用它。调用方的 `remaps` 优先。可设置 `ProjectOptions::use_nwc_companions = false` 关闭自动查找。

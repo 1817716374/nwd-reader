@@ -130,9 +130,12 @@ void read_material(Stream r, StudioMaterial &src, Material &mat,
     }
   });
 }
-void track(Stream r, std::vector<StudioKey> &keys, unsigned components,
+void track(Stream r, std::vector<StudioKey> &keys,
+           std::optional<StudioTrackHeader> &header, unsigned components,
            uint64_t &remaining) {
-  r.take(10);
+  require(!header, "duplicate 3DS track");
+  header = StudioTrackHeader{r.get<uint16_t>(),
+                             {r.get<uint32_t>(), r.get<uint32_t>()}};
   const auto count = r.get<uint32_t>();
   require(keys.empty() && count <= remaining &&
               count <= r.bytes.size() / (6 + 4 * components),
@@ -179,21 +182,23 @@ Matrix placement(const StudioNode &node) {
 }
 
 struct MeshInput {
-  Stream points, faces, uv;
+  Stream points, faces;
+  std::optional<Stream> uv, flags, smooth;
   std::vector<Stream> groups;
-  Stream smooth;
   uint32_t vertices = 0, triangles = 0;
   void scan(Stream r, StudioMesh &m, uint64_t &remaining) {
     m.frame = identity();
     r.chunks([&](uint16_t tag, Stream f) {
       if (tag == 0x4110) {
-        require(!vertices, "duplicate 3DS vertices");
+        require(points.bytes.empty(), "duplicate 3DS vertices");
         vertices = f.get<uint16_t>();
+        require(vertices, "empty 3DS point array");
         points.bytes = f.take(vertices * 12);
         f.end();
       } else if (tag == 0x4120) {
-        require(!triangles, "duplicate 3DS faces");
+        require(faces.bytes.empty(), "duplicate 3DS faces");
         triangles = f.get<uint16_t>();
+        require(triangles, "empty 3DS face array");
         faces.bytes = f.take(triangles * 8);
         f.chunks([&](uint16_t t, Stream x) {
           if (t == 0x4130) {
@@ -205,12 +210,19 @@ struct MeshInput {
             remaining -= count + 1;
             groups.push_back(x);
           }
-          if (t == 0x4150)
+          if (t == 0x4150) {
+            require(!smooth && x.bytes.size() == 4 * triangles,
+                    "invalid 3DS smoothing array");
             smooth = x;
+          }
         });
-      } else if (tag == 0x4140)
+      } else if (tag == 0x4111) {
+        require(!flags, "duplicate 3DS point flags");
+        flags = f;
+      } else if (tag == 0x4140) {
+        require(!uv, "duplicate 3DS texture vertices");
         uv = f;
-      else if (tag == 0x4160) {
+      } else if (tag == 0x4160) {
         std::array<double, 12> v;
         for (auto &x : v)
           x = f.number();
@@ -228,40 +240,40 @@ struct Piece {
 using Materials = std::map<std::string, Id, std::less<>>;
 std::vector<Piece> decode(MeshInput &in, StudioMesh &mesh,
                           const Materials &materials) {
-  std::vector<std::array<float, 3>> points(in.vertices);
-  // Vertices are stored in the mesh frame's parent coordinates. Build
-  // one local palette per part so each occurrence transforms local bounds.
-  const auto inv = inverse(mesh.frame);
-  for (auto &v : points) {
-    const double x = in.points.number(), y = in.points.number(),
-                 z = in.points.number();
-    for (int j = 0; j < 3; ++j) {
-      v[j] = static_cast<float>(inv[j] * x + inv[4 + j] * y + inv[8 + j] * z +
-                                inv[12 + j]);
-      require(std::isfinite(v[j]), "3DS local vertex overflow");
-    }
+  mesh.vertices.resize(in.vertices);
+  for (auto &v : mesh.vertices)
+    for (auto &x : v)
+      x = in.points.number();
+  auto points = studio_local_points(mesh);
+  if (in.flags) {
+    require(in.flags->get<uint16_t>() == in.vertices, "3DS point flag count");
+    mesh.vertex_flags.resize(in.vertices);
+    for (auto &f : mesh.vertex_flags)
+      f = in.flags->get<uint16_t>();
+    in.flags->end();
   }
-  const bool uv = !in.uv.bytes.empty();
-  if (uv) {
-    require(in.uv.get<uint16_t>() == in.vertices &&
-                in.uv.bytes.size() == 8 * in.vertices,
-            "3DS texture vertex count");
-    auto check = in.uv;
-    while (!check.bytes.empty())
-      check.number();
+  if (in.uv) {
+    require(in.uv->get<uint16_t>() == in.vertices, "3DS texture vertex count");
+    mesh.uv.resize(in.vertices);
+    for (auto &v : mesh.uv)
+      for (auto &x : v)
+        x = in.uv->number();
+    in.uv->end();
   }
-  std::vector<std::array<uint16_t, 3>> faces(in.triangles);
-  const bool smooth = !in.smooth.bytes.empty();
+  auto &faces = mesh.faces;
+  faces.resize(in.triangles);
+  mesh.face_flags.reserve(in.triangles);
+  if (in.smooth)
+    mesh.smoothing.reserve(in.triangles);
   for (auto &face : faces) {
     for (auto &i : face) {
       i = in.faces.get<uint16_t>();
       require(i < points.size(), "3DS vertex outside mesh");
     }
     mesh.face_flags.push_back(in.faces.get<uint16_t>());
-    if (smooth)
-      mesh.smoothing.push_back(in.smooth.get<uint32_t>());
+    if (in.smooth)
+      mesh.smoothing.push_back(in.smooth->get<uint32_t>());
   }
-  in.smooth.end();
   std::vector<Id> owner(in.triangles, none);
   for (auto f : in.groups) {
     Id id = static_cast<Id>(mesh.parts.size());
@@ -323,16 +335,15 @@ std::vector<Piece> decode(MeshInput &in, StudioMesh &mesh,
           }
           part.palette_vertices.push_back(j);
           g.coordinate_indices.push_back(slot[1]);
-          if (uv) {
+          if (in.uv) {
             if (g.attributes.empty()) {
               auto &a = g.attributes.emplace_back();
               a.type = 61;
               a.raw = true;
             }
             auto &a = g.attributes.front();
-            auto src = in.uv.bytes.subspan(8 * j, 8);
-            a.packed_palette.insert(a.packed_palette.end(), src.begin(),
-                                    src.end());
+            auto src = reinterpret_cast<const uint8_t *>(mesh.uv[j].data());
+            a.packed_palette.insert(a.packed_palette.end(), src, src + 8);
             a.indices.push_back(static_cast<int32_t>(a.palette_count++));
           }
         }
@@ -374,12 +385,35 @@ void load(ProjectSource &source, const Options &options) {
   std::map<std::string, Id, std::less<>> meshes;
   std::vector<MeshInput> inputs;
   root.chunks([&](uint16_t container, Stream body) {
+    if (container == 2) {
+      require(!studio->file_version, "duplicate 3DS version");
+      studio->file_version = body.get<uint32_t>();
+      body.end();
+    }
     if (container != 0x3d3d && container != 0xb000)
       return;
     body.chunks([&](uint16_t tag, Stream r) {
       if (container == 0xb000) {
-        if (tag == 0xb009)
+        if (tag == 0xb00a) {
+          require(!studio->keyframe_header, "duplicate 3DS keyframe header");
+          auto &h = studio->keyframe_header.emplace();
+          h.revision = r.get<uint16_t>();
+          h.file = r.name();
+          h.frames = r.get<uint32_t>();
+          r.end();
+        }
+        if (tag == 0xb008) {
+          require(!studio->segment, "duplicate 3DS segment");
+          studio->segment =
+              std::array<int32_t, 2>{r.get<int32_t>(), r.get<int32_t>()};
+          r.end();
+        }
+        if (tag == 0xb009) {
+          require(!studio->has_current_frame, "duplicate 3DS current frame");
+          studio->has_current_frame = true;
           studio->current_frame = r.get<uint32_t>();
+          r.end();
+        }
         if (tag == 0xb003 || tag == 0xb004) {
           charge(1);
           auto &c = studio->camera_tracks.emplace_back();
@@ -389,17 +423,17 @@ void load(ProjectSource &source, const Options &options) {
               c.id = v.get<uint16_t>();
             if (t == 0xb010) {
               c.name = v.name();
-              v.take(4);
+              c.flags = {v.get<uint16_t>(), v.get<uint16_t>()};
               const auto parent = v.get<uint16_t>();
               if (parent != 0xffff)
                 c.parent = parent;
             }
             if (t == 0xb020)
-              track(v, c.position, 3, remaining);
+              track(v, c.position, c.position_header, 3, remaining);
             if (t == 0xb023)
-              track(v, c.fov, 1, remaining);
+              track(v, c.fov, c.fov_header, 1, remaining);
             if (t == 0xb024)
-              track(v, c.roll, 1, remaining);
+              track(v, c.roll, c.roll_header, 1, remaining);
           });
         }
         if (tag != 0xb002)
@@ -411,10 +445,16 @@ void load(ProjectSource &source, const Options &options) {
             n.id = v.get<uint16_t>();
           if (t == 0xb010) {
             n.name = v.name();
-            v.take(4);
+            n.flags = {v.get<uint16_t>(), v.get<uint16_t>()};
             auto parent = v.get<uint16_t>();
             if (parent != 0xffff)
               n.parent = parent;
+          }
+          if (t == 0xb014) {
+            require(!n.bounds, "duplicate 3DS node bounds");
+            for (auto &x : n.bounds.emplace())
+              x = v.number();
+            v.end();
           }
           if (t == 0xb011)
             n.instance = v.name();
@@ -422,15 +462,19 @@ void load(ProjectSource &source, const Options &options) {
             for (auto &x : n.pivot)
               x = v.number();
           if (t == 0xb020)
-            track(v, n.position, 3, remaining);
+            track(v, n.position, n.position_header, 3, remaining);
           if (t == 0xb021)
-            track(v, n.rotation, 4, remaining);
+            track(v, n.rotation, n.rotation_header, 4, remaining);
           if (t == 0xb022)
-            track(v, n.scale, 3, remaining);
+            track(v, n.scale, n.scale_header, 3, remaining);
         });
         require(n.id != none && !n.name.empty(), "missing 3DS node identity");
         studio->multiple_keys |= n.position.size() > 1 ||
                                  n.rotation.size() > 1 || n.scale.size() > 1;
+      } else if (tag == 0x3d3e) {
+        require(!studio->mesh_version, "duplicate 3DS mesh version");
+        studio->mesh_version = r.get<uint32_t>();
+        r.end();
       } else if (tag == 0x100) {
         studio->master_scale = r.number();
         require(studio->master_scale > 0, "invalid 3DS scale");
@@ -472,8 +516,10 @@ void load(ProjectSource &source, const Options &options) {
                 c.ranges = std::array<float, 2>{v.number(), v.number()};
             });
           }
-          if (t == 0x4600)
+          if (t == 0x4600) {
+            charge(1);
             ++studio->lights;
+          }
           if (t != 0x4100)
             return;
           charge(1);

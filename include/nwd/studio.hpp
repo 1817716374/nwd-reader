@@ -33,6 +33,22 @@ struct StudioMesh {
   std::vector<uint16_t> face_flags;
   std::vector<uint32_t> smoothing;
   std::vector<StudioPart> parts;
+  // Complete source arrays, in file order, before inverse frame or
+  // material splitting. Empty optional streams are absent from the mesh.
+  std::vector<std::array<float, 3>> vertices;
+  std::vector<std::array<uint16_t, 3>> faces;
+  std::vector<std::array<float, 2>> uv;
+  std::vector<uint16_t> vertex_flags;
+};
+// Area-weighted normals in the same local frame as the projected geometry.
+// One triple per source face in corner order. A zero vector denotes a
+// degenerate face or cancelling normals. Computed on demand, per mesh.
+using StudioCornerNormals = std::array<std::array<float, 3>, 3>;
+std::vector<StudioCornerNormals> studio_corner_normals(const StudioMesh &);
+struct StudioTrackHeader {
+  uint16_t flags = 0;
+  std::array<uint32_t, 2>
+      words{}; // preserved without interpreting reserved fields
 };
 struct StudioKey {
   uint32_t frame = 0;
@@ -46,6 +62,10 @@ struct StudioNode {
   std::string name, instance;
   std::array<float, 3> pivot{};
   std::vector<StudioKey> position, rotation, scale;
+  std::array<uint16_t, 2> flags{};
+  std::optional<std::array<float, 6>> bounds; // B014, min then max
+  std::optional<StudioTrackHeader> position_header, rotation_header,
+      scale_header;
 };
 struct StudioCamera {
   std::string name;
@@ -58,6 +78,13 @@ struct StudioCameraTrack {
   Id id = none, parent = none;
   bool target = false;
   std::vector<StudioKey> position, fov, roll;
+  std::array<uint16_t, 2> flags{};
+  std::optional<StudioTrackHeader> position_header, fov_header, roll_header;
+};
+struct StudioKeyframeHeader {
+  uint16_t revision = 0;
+  std::string file;
+  uint32_t frames = 0;
 };
 struct StudioData {
   float master_scale = 1;
@@ -70,5 +97,9 @@ struct StudioData {
   std::vector<StudioCamera> cameras;
   std::vector<StudioCameraTrack> camera_tracks;
   uint32_t lights = 0;
+  std::optional<uint32_t> file_version, mesh_version;
+  std::optional<StudioKeyframeHeader> keyframe_header;
+  std::optional<std::array<int32_t, 2>> segment;
+  bool has_current_frame = false;
 };
 } // namespace nwd

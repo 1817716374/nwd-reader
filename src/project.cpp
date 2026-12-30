@@ -1,5 +1,6 @@
 #include "geometry_stream.hpp"
 #include "nwd/studio.hpp"
+#include "studio_points.hpp"
 #include "dwfx_cache.hpp"
 #include "matrix4.hpp"
 #include "guid_store.hpp"
