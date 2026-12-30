@@ -1,5 +1,6 @@
 #include <nwd/reader.hpp>
 #include <nwd/asset_values.hpp>
+#include <nwd/primitives.hpp>
 #include <nwd/studio.hpp>
 #include <iostream>
 static void print_record(const nwd::ModelRecord &record) {
@@ -240,19 +241,29 @@ static int run(const std::filesystem::path &file) {
                       << part.strip_faces.size() << '\n';
           }
         }
-        auto ref = nwd::effective_appearance(project, id, 0);
-        if (ref.appearance != nwd::none) {
-          const auto &arena = nwd::appearance_arena(project, ref);
-          const auto &a = arena.appearances.at(ref.appearance);
-          if (a.material != nwd::none) {
-            const auto &m = arena.materials.at(a.material);
+        const auto item = nwd::fragment_view(project, id, 0);
+        if (item.data && item.data->type >= 94 && item.data->type <= 96) {
+          const nwd::PrimitiveView view(*item.data);
+          std::cout << "First fragment path " << item.path << ", geometry "
+                    << item.geometry << ", primitives " << view.size()
+                    << ", texture requests " << item.textures.size() << '\n';
+        } else if (item.data) {
+          if (const auto circle = nwd::circular_geometry(*item.data))
+            std::cout << (circle->second_origin ? "Cylinder" : "Circle")
+                      << " radius in geometry space " << circle->radius << '\n';
+        }
+        if (item.appearance) {
+          if (item.material) {
+            const auto &m = *item.material;
             auto rgb = m.diffuse();
             std::cout << "diffuse " << rgb[0] << ' ' << rgb[1] << ' ' << rgb[2]
                       << " transparency " << m.transparency() << '\n';
           }
-          if (a.asset != nwd::none) {
-            const auto &asset = arena.assets.at(a.asset);
+          if (item.asset) {
+            const auto &asset = *item.asset;
             if (asset.protein) {
+              const auto ref = item.selected;
+              const auto &arena = nwd::appearance_arena(project, ref);
               const auto &origin = *asset.protein;
               const auto &graph = origin.record_graph
                                       ? *origin.record_graph

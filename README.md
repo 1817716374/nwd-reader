@@ -149,7 +149,7 @@ auto camera_in_target = nwd::transformed_camera(saved_camera, placement);
 
 文字的 `Geometry::text_fields` 保留参数数量、字符串是否为 NULL，以及样式采用共享表索引还是图内对象引用。通过 `resolve_text_style(model, geometry)` 获取样式与状态：`resolved` 表示可用的文字样式，`null_style` 表示空样式，`unavailable` 表示表未加载或索引不可用，`wrong_type` 表示原始引用指向其他类别。返回的图视图依赖所属 Model/Geometry 的有效期；原始引用仍可检查，不能把不同索引空间混用。
 
-内部版本 103 前文字保存 8 个参数，之后为 12 个，均按原始顺序存入 `parameters`。圆的前 9 个参数分别是原点、X 轴和 Y 轴，最后一个是半径；圆柱保存两个原点、两组附加向量和半径。库返回参数，不生成字形或离散曲面；负值、负零及非有限值保留，调用方自行决定处理策略。
+内部版本 103 前文字保存 8 个参数，之后为 12 个，均按原始顺序存入 `parameters`。圆的前 9 个参数分别是原点、X 轴和 Y 轴，最后一个是半径；圆柱保存两个原点、截面的 X 轴和 Y 轴以及半径。库返回参数，不生成字形或离散曲面；负值、负零及非有限值保留，调用方自行决定处理策略。
 
 `Geometry::external` 保存 loader、format、原始路径、Schema 属性、标志和边界。`null_strings` 区分三个源字符串的 NULL 状态。`payload_decoded` 仅表示描述字段已解码；`unparsed_payload` 保留原始载荷，即使字段已解码也不丢弃。共享描述及其属性按源对象复用。
 
@@ -904,6 +904,42 @@ Before format version 34, each node override block owns a path map. `NodeOverrid
 `Scene.schemas` 保存字段名、显示名、类型、默认值和嵌套结构。`ExternalGeometry.schema` 与 `Model.schema_references` 使用这个表的零基 ID，`none` 表示空引用。外部描述的 `properties.children` 与定义中的字段顺序对应；`payload_decoded` 表示描述载荷已经读取，外部点坐标是否可用需要另外判断。GUID 保留原始16字节。
 
 NWF 缓存插件及选项保留在引用记录中。`CacheOption.value` 的字符串 ID 和对象引用属于 `NwfData.option_values`，枚举对象继续共享；这些设置仅供调用方读取。
+
+### 实例与几何图元 / Fragments and primitives
+
+`fragment_view(project, node, instance)` 按项目节点与模型实例定位结构树路径、几何引用和 `loaded_appearance()` 选中的外观。几何可按 `(source, model, geometry)` 复用。请为每次引用保留 `(node, instance)`、变换和材质，外观可能来自上层 NWF。纹理和 URI 视图只包含该资产的记录，关闭纹理加载时为空。URI 的候选和请求下标仍指向项目全局表。
+
+`fragment_view(project, node, instance)` links a model occurrence and instance to its hierarchy path, geometry reference and the appearance selected by `loaded_appearance()`. Share geometry by `(source, model, geometry)`. Retain `(node, instance)`, placement and material per occurrence. An enclosing NWF may supply the appearance. Texture and URI spans cover the selected asset and stay empty when texture loading is disabled. URI target and request indices still address the project-wide tables.
+
+```cpp
+#include <nwd/primitives.hpp>
+
+void inspect_geometry(const nwd::Geometry &geometry) {
+    if (auto shape = nwd::circular_geometry(geometry)) {
+        const auto radius = shape->radius;
+        const auto segments = shape->first_segments();
+        return;
+    }
+    if (geometry.type < 94 || geometry.type > 96) return;
+    nwd::PrimitiveView view(geometry);
+    view.visit([&](const nwd::PrimitiveElement &e) {
+        for (unsigned corner = 0; corner < e.size; ++corner) {
+            const auto slot = e.slots[corner];
+            const auto xyz = view.position(slot);
+            if (view.uv()) {
+                const auto uv = nwd::attribute_value(*view.uv(), slot);
+            }
+        }
+    });
+}
+```
+
+- 对每份共享几何构造一次 `PrimitiveView`。也可传入带图元的 `GeometryObjectView`，直接读取共享数组的有效前缀。视图借用源数据，请保持源对象存活且不修改。遍历无需展开索引数组，位置保留几何局部坐标。项目放置使用 `project_world_matrix()`。
+- Build one `PrimitiveView` per shared geometry. It also accepts a `GeometryObjectView` with a primitive and uses the active prefix of shared arrays. Keep the borrowed source alive and unchanged. Traversal needs no expanded index buffer. Positions are local to the geometry. Use `project_world_matrix()` for placement.
+- 类型 94、95、96 分别返回三角形、线段和点。`ordinal` 从零计数，保留带内重复项，三角形已按奇偶顺序调整绕向。`strip` 是带号，点集使用 `none`。`offset` 是带内起始位置或点序号。`repeated_slot` 与 `repeated_position_index` 分别判断顶点槽和位置索引重复。后者用于复现 `triangle_indices()` 的过滤规则，无法判断共线或近似重合。
+- Types 94, 95 and 96 yield triangles, line segments and points. The zero-based `ordinal` includes repeated entries. Triangle winding accounts for strip parity. `strip` identifies the strip or is `none` for points. `offset` is the starting entry within a strip or the point index. `repeated_slot` and `repeated_position_index` distinguish duplicate vertex slots from duplicate position indices. Skipping the latter reproduces the triangle filter in `triangle_indices()`. Neither flag tests collinearity or spatial tolerance.
+- `circular_geometry()` 读取圆和圆柱的截面基向量、原点及半径。圆柱另有第二原点和第二端的细节级别。级别 0 到 6 对应每圈 4 到 256 段，超出时返回空选项并保留级别。`primitive_count()` 仅对已知级别的圆和两端级别相同的圆柱返回创建时的图元数。参数未经归一化。`zero_frame()` 仅表示两组基向量均为零。
+- `circular_geometry()` reads the section axes, origin and radius of a circle or cylinder. A cylinder has a second origin and a level of detail at each end. Saved levels 0 through 6 correspond to 4 through 256 segments per circumference. Other levels remain available with no segment count. `primitive_count()` reports the creation count for supported circle levels and cylinders with matching supported end levels. Axes retain their original lengths. `zero_frame()` checks only whether both axes are zero.
 
 ### JSON 材质图 / JSON material graphs
 
