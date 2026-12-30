@@ -69,6 +69,135 @@ std::optional<Guid> parse_guid(View v) {
   std::swap(g[6], g[7]);
   return g;
 }
+// DWF stores compact identifiers using '+' and '_' for indices 62/63.
+// Reject incomplete input rather than treating a partial decode as a GUID.
+std::optional<Guid> compact_id(View v) {
+  constexpr View alphabet =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+_";
+  if (v.size() != 22)
+    return {};
+  Guid out{};
+  size_t dest = 0;
+  unsigned bits = 0, acc = 0;
+  for (char c : v) {
+    auto value = alphabet.find(c);
+    if (value == View::npos)
+      return {};
+    acc = (acc << 6) | static_cast<unsigned>(value);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out[dest++] = static_cast<uint8_t>(acc >> bits);
+    }
+  }
+  // The unused low nibble is ignored by the DWF decoder.
+  return out;
+}
+// UUID v5 for DWF object IDs only. The namespace is nil and the name
+// consists of little-endian UTF-16 code units, excluding a terminator.
+// Stream the SHA-1 input in fixed blocks. No crypto provider is required.
+Guid object_uuid(std::u16string_view name) {
+  uint32_t state[] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476,
+                      0xc3d2e1f0};
+  auto compress = [&](const uint8_t *block) {
+    uint32_t w[80];
+    for (int i = 0; i < 16; ++i) {
+      auto b = block + 4 * i;
+      w[i] = (uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) |
+             (uint32_t(b[2]) << 8) | b[3];
+    }
+    for (int i = 16; i < 80; ++i)
+      w[i] = std::rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    auto [a, b, c, d, e] = state;
+    for (int i = 0; i < 80; ++i) {
+      uint32_t f, k;
+      if (i < 20) {
+        f = (b & c) | (~b & d);
+        k = 0x5a827999;
+      } else if (i < 40) {
+        f = b ^ c ^ d;
+        k = 0x6ed9eba1;
+      } else if (i < 60) {
+        f = (b & c) | (c & d) | (b & d);
+        k = 0x8f1bbcdc;
+      } else {
+        f = b ^ c ^ d;
+        k = 0xca62c1d6;
+      }
+      auto t = std::rotl(a, 5) + f + e + k + w[i];
+      e = d;
+      d = c;
+      c = std::rotl(b, 30);
+      b = a;
+      a = t;
+    }
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+  };
+  const auto *p = reinterpret_cast<const uint8_t *>(name.data());
+  size_t count = name.size() * 2;
+  const uint64_t bits = (16 + count) * 8;
+  uint8_t tail[64]{};
+  size_t prefix = 16;
+  if (count >= 48) {
+    std::memcpy(tail + 16, p, 48);
+    compress(tail);
+    p += 48;
+    count -= 48;
+    prefix = 0;
+    while (count >= 64) {
+      compress(p);
+      p += 64;
+      count -= 64;
+    }
+    std::memset(tail, 0, sizeof tail);
+  }
+  if (count)
+    std::memcpy(tail + prefix, p, count);
+  tail[prefix + count] = 0x80;
+  if (prefix + count >= 56) {
+    compress(tail);
+    std::memset(tail, 0, sizeof tail);
+  }
+  for (unsigned i = 0; i < 8; ++i)
+    tail[63 - i] = static_cast<uint8_t>(bits >> (8 * i));
+  compress(tail);
+  Guid result{};
+  for (size_t i = 0; i < result.size(); ++i)
+    result[i] = static_cast<uint8_t>(state[i / 4] >> (24 - 8 * (i % 4)));
+  result[6] = (result[6] & 15) | 0x50;
+  result[8] = (result[8] & 63) | 0x80;
+  std::reverse(result.begin(), result.begin() + 4);
+  std::swap(result[4], result[5]);
+  std::swap(result[6], result[7]);
+  return result;
+}
+void identify(DwfxInstance &instance, View object, bool explicit_guid) {
+  using Source = DwfxInstance::Identity;
+  if (explicit_guid) {
+    if (instance.guid)
+      instance.identity = Source::property;
+    return;
+  }
+  if (instance.definition == none || object.empty())
+    return;
+  auto units = detail::search_utf16(object, object.size());
+  if (!units)
+    return;
+  if (units->size() == 22) {
+    auto raw = compact_id(object);
+    if (raw && *raw != Guid{}) {
+      instance.derived_guid = *raw;
+      instance.identity = Source::compact_object;
+    }
+    return;
+  }
+  instance.derived_guid = object_uuid(*units);
+  instance.identity = Source::object_uuid;
+}
 bool space(char c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t'; }
 void trim(View &v) {
   while (!v.empty() && space(v.front()))
@@ -174,6 +303,24 @@ bool parse_path(View v, DwfxSheet &sheet, DwfxRange &range, uint64_t limit) {
   }
   range.count = static_cast<Id>(sheet.commands.size() - range.first);
   return true;
+}
+// Exact internal syntax used by the ePlot exporter. The returned views
+// borrow the decoded XML attribute. Never open an address from a drawing.
+std::optional<std::pair<View, View>> plot_address(View address) {
+  constexpr View prefix = "?doctype=eplot&page='", sep = "'&view='";
+  if (!address.starts_with(prefix) || !address.ends_with("'") ||
+      address.size() <= prefix.size() + 1)
+    return {};
+  address.remove_prefix(prefix.size());
+  address.remove_suffix(1);
+  auto at = address.find(sep);
+  auto title = address.substr(0, at);
+  if (title.empty() || title.find('\'') != View::npos)
+    return {};
+  auto view = at == View::npos ? View{} : address.substr(at + sep.size());
+  if (view.find('\'') != View::npos)
+    return {};
+  return std::pair{title, view};
 }
 struct Decoder {
   DwfxSheet s;
@@ -567,8 +714,295 @@ struct Decoder {
           }
         });
       });
+      identify(instance, attr(d, i, "object"), guid_seen);
       s.instances.push_back(std::move(instance));
     });
+  }
+  void hyperlinks() {
+    if (!s.extension)
+      return;
+    const auto &d = *s.extension;
+    const auto &manifest = *s.manifest;
+    Lookup titles, definitions;
+    children(manifest, child(manifest, manifest.root(), "Sections"), "Section",
+             [&](Id i) {
+               if (attr(manifest, i, "type") == "com.autodesk.dwf.ePlot")
+                 insert(titles, attr(manifest, i, "title"), i);
+             });
+    uint64_t lookup_bytes = 0;
+    children(d, d.root(), "RenditionSync", [&](Id sync) {
+      auto visual = find_id(visual_names, attr(d, sync, "refName"));
+      children(d, sync, "URL", [&](Id url) {
+        children(d, url, "Item", [&](Id item) {
+          auto &link = s.hyperlinks.emplace_back();
+          link.visual = visual;
+          link.item = item;
+          using Status = DwfxHyperlink::Status;
+          auto index = attr(d, item, "Index");
+          if (auto address = d.attribute(item, "Address")) {
+            link.definition = item;
+            if (!index.empty()) {
+              auto [it, added] = definitions.emplace(index, item);
+              if (!added && it->second != none &&
+                  attr(d, it->second, "Address") != *address)
+                it->second = none;
+            }
+          } else {
+            link.definition = find_id(definitions, index);
+            if (link.definition == none) {
+              if (definitions.contains(index))
+                link.status = Status::ambiguous;
+              return;
+            }
+          }
+          auto address = attr(d, link.definition, "Address");
+          if (address.empty())
+            return;
+          require(address.size() <= uint64_t(256) * 1024 * 1024 - lookup_bytes,
+                  "DWFX link expansion limit");
+          lookup_bytes += address.size();
+          if (address.front() != '?') {
+            link.status = Status::external;
+            return;
+          }
+          auto target = plot_address(address);
+          if (!target)
+            return;
+          link.section = find_id(titles, target->first);
+          if (link.section != none)
+            link.status = Status::section;
+          else if (titles.contains(target->first))
+            link.status = Status::ambiguous;
+        });
+      });
+    });
+  }
+  void viewport_data() {
+    for (const auto &r : s.resources) {
+      if (r.role != "Revit Viewport Data" || r.entry == none)
+        continue;
+      auto size = s.archive->entries()[r.entry].uncompressed_size;
+      require(size <= bytes, "DWFX viewport byte budget");
+      bytes -= size;
+      auto raw = s.archive->read_entry(r.entry);
+      if (raw.empty()) {
+        issue("empty viewport data", s.section);
+        continue;
+      }
+      View text(reinterpret_cast<const char *>(raw.data()), raw.size());
+      if (text.starts_with("\xef\xbb\xbf"))
+        text.remove_prefix(3);
+      if (text.find('\0') != View::npos) {
+        issue("unsupported viewport encoding", s.section);
+        continue;
+      }
+      DwfxViewportData data;
+      data.entry = r.entry;
+      bool source = false, seen = false;
+      unsigned fields = 0;
+      bool valid = true;
+      while (!text.empty()) {
+        auto pos = text.find_first_of("\r\n");
+        auto line = text.substr(0, pos);
+        text.remove_prefix(pos == View::npos ? text.size() : pos + 1);
+        if (line.empty())
+          continue;
+        if (line.front() == '[') {
+          source = line == "[Source]";
+          if (source && seen)
+            valid = false;
+          seen |= source;
+          continue;
+        }
+        if (!source)
+          continue;
+        auto eq = line.find('=');
+        if (eq == View::npos)
+          continue;
+        auto key = line.substr(0, eq), value = line.substr(eq + 1);
+        unsigned bit = key == "File"     ? 1
+                       : key == "View"   ? 2
+                       : key == "Origin" ? 4
+                       : key == "Scale"  ? 8
+                                         : 0;
+        if (fields & bit) {
+          valid = false;
+          break;
+        }
+        fields |= bit;
+        if (bit == 1)
+          data.file = value;
+        if (bit == 2)
+          data.view = value;
+        if (bit == 4) {
+          std::array<double, 3> a;
+          if (tuple(value, a))
+            data.origin = a;
+          else
+            valid = false;
+        }
+        if (bit == 8) {
+          std::array<double, 1> a;
+          if (tuple(value, a))
+            data.scale = a[0];
+          else
+            valid = false;
+        }
+      }
+      if (!valid || !fields)
+        issue("invalid or ambiguous viewport data", s.section);
+      else
+        s.viewport_data.push_back(std::move(data));
+    }
+  }
+  void annotations() {
+    if (!s.extension)
+      return;
+    const auto &d = *s.extension;
+    using Kind = DwfxAnnotation::Kind;
+    for (Id i = d.nodes()[d.root()].first_child; i != none;
+         i = d.nodes()[i].next_sibling) {
+      auto type = tag(d, i);
+      if (type.empty() || type == "RenditionSync" || type == "Units")
+        continue;
+      DwfxAnnotation a;
+      a.node = i;
+      a.visual = find_id(visual_names, attr(d, i, "refName"));
+      bool ok = true;
+      auto integer = [&](View key) -> std::optional<uint32_t> {
+        auto v = attr(d, i, key);
+        if (!v.empty()) {
+          uint32_t x;
+          auto r = std::from_chars(v.data(), v.data() + v.size(), x);
+          if (r.ec == std::errc{} && r.ptr == v.data() + v.size())
+            return x;
+        }
+        ok = false;
+        return {};
+      };
+      auto numbers_at = [&](View key, auto &result) {
+        auto &v = result.emplace();
+        if (!tuple(attr(d, i, key), v)) {
+          result.reset();
+          ok = false;
+        }
+      };
+      if (type == "Named_View") {
+        a.kind = Kind::named_view;
+        numbers_at("Area", a.area);
+      } else if (type == "Text") {
+        a.kind = Kind::text;
+        numbers_at("StartPoint", a.start_point);
+      } else if (type == "Outline_Ellipse" || type == "Filled_Ellipse") {
+        a.kind = Kind::ellipse;
+        std::array<double, 1> x, y;
+        if (tuple(attr(d, i, "CenterX"), x) && tuple(attr(d, i, "CenterY"), y))
+          a.center = std::array<double, 2>{x[0], y[0]};
+        else
+          ok = false;
+        a.start = integer("Start");
+        a.end = integer("End");
+      } else if (type == "Polygon")
+        a.kind = Kind::polygon;
+      else if (type == "Contour_Set") {
+        a.kind = Kind::contour_set;
+        a.contours = integer("Contours");
+        a.count = integer("Count");
+      } else if (type == "PNG_Group4_Image") {
+        a.kind = Kind::image;
+        a.width = integer("Width");
+        a.height = integer("Height");
+        a.format = integer("Format");
+        numbers_at("Area", a.area);
+        auto entry = s.resources[find_id(roles, "2d graphics extension")].entry;
+        a.entry = part(entry, attr(d, i, "Ref"));
+        if (a.entry == none)
+          ok = false;
+      } else
+        issue("unprojected W2X element", i);
+      if (!ok)
+        issue("incomplete W2X annotation", i);
+      if (a.kind != Kind::named_view && a.visual == none)
+        issue("unresolved W2X visual", i);
+      s.annotations.push_back(a);
+    }
+  }
+  void rendition_state() {
+    s.renditions.resize(s.visuals.size());
+    if (!s.extension)
+      return;
+    const auto &d = *s.extension;
+    std::vector<Id> objects(s.visuals.size(), none);
+    std::vector<bool> changed(s.visuals.size());
+    bool ordered = true;
+    Id previous = none;
+    children(d, d.root(), "RenditionSync", [&](Id i) {
+      auto v = find_id(visual_names, attr(d, i, "refName"));
+      if (v == none || (previous != none && previous > v))
+        ordered = false;
+      previous = v;
+    });
+    if (!ordered)
+      issue("cannot carry unordered W2X state", d.root());
+    for (Id i = 0; i < s.object_links.size(); ++i) {
+      const auto &link = s.object_links[i];
+      if (link.visual == none)
+        continue;
+      auto v = link.visual;
+      if (changed[v])
+        issue("ambiguous object change", link.object_node);
+      objects[v] = changed[v] || link.instance == none ? none : i;
+      changed[v] = true;
+    }
+    for (Id i = 0; i < s.visuals.size(); ++i) {
+      const auto &visual = s.visuals[i];
+      auto &state = s.renditions[i];
+      // Start each canvas with its parent's style and no active object.
+      // Do not propagate through an intervening subtree or unparsed visual.
+      if (ordered && visual.parent != none) {
+        state = s.renditions[visual.parent];
+        state.object_link = none;
+        if (i && s.visuals[i - 1].parent == visual.parent &&
+            s.visuals[i - 1].kind != DwfxVisual::Kind::canvas) {
+          auto next = s.page->nodes()[s.visuals[i - 1].node].next_sibling;
+          while (next != none && tag(*s.page, next).empty())
+            next = s.page->nodes()[next].next_sibling;
+          if (next == visual.node)
+            state = s.renditions[i - 1];
+        }
+      }
+      if (visual.kind == DwfxVisual::Kind::canvas)
+        state.object_link = none;
+      for (Id sync : visual.sync) {
+        for (Id j = d.nodes()[sync].first_child; j != none;
+             j = d.nodes()[j].next_sibling) {
+          auto name = tag(d, j);
+          if (name == "Viewport") {
+            state.viewport = j;
+            state.object_link = none;
+          } else if (name == "Layer") {
+            state.layer = j;
+            state.object_link = none;
+          } else if (name == "Font")
+            state.font = j;
+          else if (name == "Line_Weight")
+            state.line_weight = j;
+          else if (name == "Line_Style")
+            state.line_style = j;
+          else if (name == "Text_HAlign")
+            state.text_align = j;
+          else if (name == "URL")
+            state.url = j;
+          else if (!name.empty() && name != "Object_Node") {
+            issue("unprojected rendition change", j);
+            state.object_link = none;
+          }
+        }
+      }
+      if (changed[i])
+        state.object_link = objects[i];
+      state.inherited_object = !changed[i] && state.object_link != none;
+    }
   }
   void links() {
     if (!s.extension)
@@ -631,9 +1065,41 @@ DwfxSheet decode(std::shared_ptr<const RcpReader> zip, View id,
   d.visual_tree();
   d.instances();
   d.links();
+  d.viewport_data();
+  d.annotations();
+  d.rendition_state();
+  d.hyperlinks();
   return std::move(d.s);
 }
 } // namespace
+std::optional<std::array<double, 2>>
+DwfxSheet::centered_paper_point(Id visual,
+                                std::array<double, 2> point) const noexcept {
+  if (visual >= visuals.size() || !visuals[visual].transform_known)
+    return {};
+  const auto &m = visuals[visual].to_page;
+  std::array<double, 2> out;
+  for (size_t j = 0; j < 2; j++) {
+    if (!(page_size[j] > 0 && paper_size[j] > 0))
+      return {};
+    auto u = point[0] * m[j] + point[1] * m[j + 2] + m[j + 4];
+    out[j] = (u / page_size[j] - .5) * paper_size[j] * (j ? -1 : 1);
+    if (!std::isfinite(out[j]))
+      return {};
+  }
+  return out;
+}
+std::string_view DwfxHyperlink::address(const DwfxSheet &sheet) const {
+  if (!sheet.extension || definition == none ||
+      definition >= sheet.extension->nodes().size() ||
+      tag(*sheet.extension, definition) != "Item")
+    return {};
+  return attr(*sheet.extension, definition, "Address");
+}
+std::string_view DwfxHyperlink::view_name(const DwfxSheet &sheet) const {
+  auto target = plot_address(address(sheet));
+  return target ? target->second : View{};
+}
 DwfxSheet read_dwfx_sheet(const std::filesystem::path &file, View id,
                           const Options &options) {
   return decode(open_package(file, options), id, options);
@@ -659,7 +1125,8 @@ DwfxOccurrence detail::DwfxCache::resolve(const std::string &key,
         named[link.instance] = true;
     for (Id i = 0; i < sheet->instances.size(); ++i) {
       const auto &inst = sheet->instances[i];
-      if (auto guid = inst.guid) {
+      if (auto guid = inst.effective_guid()) {
+        // Unnamed duplicates still preclude a unique identity.
         auto [at, added] = cached.guids.emplace(*guid, i);
         if (!added)
           at->second = none;
@@ -673,6 +1140,13 @@ DwfxOccurrence detail::DwfxCache::resolve(const std::string &key,
                        });
       insert(cached.names, name,
              named[i] && inst.definition != none && no_guid ? i : none);
+    }
+    for (auto it = cached.guids.begin(); it != cached.guids.end();) {
+      const auto id = it->second;
+      if (id != none && !sheet->instances[id].guid && !named[id])
+        it = cached.guids.erase(it);
+      else
+        ++it;
     }
     it = package.sheets.emplace(std::string(section), std::move(cached)).first;
   }
@@ -707,5 +1181,178 @@ DwfxOccurrence detail::DwfxCache::resolve(const std::string &key,
     ++selectors;
   }
   return occurrence;
+}
+namespace {
+// Project bindings may also refer to a private map local to one block.
+// Return links only for records using the selected NWF's implicit map.
+std::span<const Id> drawing_paths(const ProductBinding &binding,
+                                  const ProductBlock &block) {
+  auto record = binding.record;
+  using Kind = ProductBindingKind;
+  if (binding.kind == Kind::node_override || binding.kind == Kind::hyperlink) {
+    auto paths = [&](const auto *data) -> std::span<const Id> {
+      if (!data || data->embedded_map || !data->implicit_node_map)
+        return {};
+      if (binding.node_scope)
+        return data->nodes.at(record).paths;
+      return {&data->paths.at(record).path_link, 1};
+    };
+    if (binding.kind == Kind::node_override)
+      return paths(std::get_if<NodeOverrides>(&block.value));
+    return paths(std::get_if<HyperlinkOverrides>(&block.value));
+  }
+  if (binding.kind == Kind::property_override) {
+    auto *data = std::get_if<PropertyOverrides>(&block.value);
+    if (data && data->implicit_node_map && !data->embedded_map)
+      return data->records.at(record).paths;
+  }
+  if (binding.kind == Kind::texture_space) {
+    auto *data = std::get_if<TextureSpaceOverrides>(&block.value);
+    if (data && data->implicit_node_map && !data->embedded_map)
+      return data->records.at(record).paths;
+  }
+  if (auto *data = std::get_if<PresenterData>(&block.value);
+      data && data->implicit_node_map) {
+    if (binding.kind == Kind::presenter_texture)
+      return data->texture_bindings.at(record).paths;
+    if (binding.kind == Kind::presenter_material)
+      return data->material_bindings.at(record).paths;
+  }
+  return {};
+}
+} // namespace
+std::vector<DwfxBinding> dwfx_bindings(const Project &project,
+                                       uint64_t max_entries) {
+  using Kind = DwfxBinding::Kind;
+  using Status = DwfxSelector::Status;
+  std::vector<DwfxBinding> out;
+  struct Target {
+    Status status = Status::unmatched;
+    Id occurrence = none, instance = none;
+  };
+  struct Scope {
+    const ProjectSource *source = nullptr;
+    std::unordered_map<Id, Target> targets;
+  };
+  std::unordered_map<Id, Scope> scopes;
+  auto limit = std::min<uint64_t>(none - 1, max_entries);
+  uint64_t work = 0;
+  require(project.dwfx_sheets.size() <= limit, "DWFX occurrence limit");
+  for (Id i = 0; i < project.dwfx_sheets.size(); ++i) {
+    const auto &occ = project.dwfx_sheets[i];
+    auto &scope = scopes[occ.owner];
+    scope.source = &project.sources.at(project.nodes.at(occ.owner).source);
+    require(scope.source->nwf && occ.sheet, "missing DWFX source");
+    for (auto &sel : occ.selectors) {
+      require(work++ < limit, "DWFX selector work limit");
+      auto &target = scope.targets[sel.path];
+      if (sel.status == Status::ambiguous ||
+          (sel.status == Status::matched && target.status == Status::matched))
+        target = {Status::ambiguous};
+      else if (sel.status == Status::matched &&
+               target.status != Status::ambiguous)
+        target = {Status::matched, i, sel.instance};
+      else if (sel.status == Status::class_conflict &&
+               target.status == Status::unmatched)
+        target.status = Status::class_conflict;
+    }
+  }
+  if (scopes.empty())
+    return out;
+  auto emit = [&](Kind kind, Id id, Id owner, Id slot, Id path) {
+    if (!path || path == none)
+      return;
+    if (auto it = scopes.find(owner); it != scopes.end()) {
+      require(out.size() < limit, "DWFX binding limit");
+      auto &row = out.emplace_back();
+      row.kind = kind;
+      row.binding = id;
+      row.owner = owner;
+      row.slot = slot;
+      row.path = path;
+      const auto &idx = it->second.targets;
+      if (auto found = idx.find(path); found != idx.end()) {
+        row.status = found->second.status;
+        row.occurrence = found->second.occurrence;
+        row.instance = found->second.instance;
+      }
+    }
+  };
+  auto block_at = [](const ProjectSource &src,
+                     Id block) -> const ProductBlock * {
+    if (!src.products || block >= src.products->chunks.size() ||
+        block >= src.products->blocks.size())
+      return nullptr;
+    View name = src.products->chunks[block].name;
+    auto p = name.rfind('\\');
+    auto prefix = p == View::npos ? View{} : name.substr(0, p);
+    const auto &b = src.products->blocks[block];
+    return prefix == src.nwf->path_map_namespace &&
+                   b.status == ProductStatus::decoded
+               ? &b
+               : nullptr;
+  };
+  auto each = [&](const auto &bindings, auto visit) {
+    require(bindings.size() < none, "DWFX binding index limit");
+    for (Id i = 0; i < bindings.size(); ++i) {
+      const auto &b = bindings[i];
+      auto it = scopes.find(b.owner);
+      if (it != scopes.end())
+        visit(*it->second.source, i, b);
+    }
+  };
+  each(project.saved_path_bindings,
+       [&](const ProjectSource &src, Id i, const SavedPathBinding &b) {
+         auto block = block_at(src, b.block);
+         if (!block)
+           return;
+         auto saved = std::get_if<SavedItems>(&block->value);
+         if (saved && saved->implicit_node_map && !saved->embedded_path_map())
+           emit(Kind::saved, i, b.owner, none, b.path_link);
+       });
+  each(project.product_bindings,
+       [&](const ProjectSource &src, Id i, const ProductBinding &b) {
+         auto block = block_at(src, b.block);
+         if (!block)
+           return;
+         const auto &n = *src.nwf;
+         if (b.kind == ProductBindingKind::texture_space &&
+             n.texture_space_map && !n.texture_space_chunks.empty() &&
+             b.block == n.texture_space_chunks.back())
+           return;
+         auto paths = drawing_paths(b, *block);
+         require(paths.size() < none, "DWFX product slot limit");
+         for (Id j = 0; j < paths.size(); ++j)
+           emit(Kind::product, i, b.owner, j, paths[j]);
+       });
+  each(project.appearance_bindings, [&](const ProjectSource &src, Id i,
+                                        const NwfAppearanceBinding &b) {
+    const auto &selection = src.nwf->appearance_overrides.at(b.selection);
+    if (!selection.implicit_set && b.slot != none)
+      emit(Kind::appearance, i, b.owner, b.slot, selection.paths.at(b.slot));
+  });
+  each(project.transform_bindings,
+       [&](const ProjectSource &src, Id i, const NwfTransformBinding &b) {
+         emit(Kind::transform, i, b.owner, none,
+              src.nwf->transform_overrides.at(b.record).path);
+       });
+  // Emit texture records once per owner, in first occurrence order.
+  for (auto &occ : project.dwfx_sheets) {
+    auto &scope = scopes.at(occ.owner);
+    if (!scope.source)
+      continue;
+    const auto &n = *scope.source->nwf;
+    scope.source = nullptr;
+    if (n.texture_space_map)
+      continue;
+    require(n.texture_spaces.size() < none, "DWFX texture index limit");
+    for (Id i = 0; i < n.texture_spaces.size(); ++i) {
+      const auto &paths = n.texture_spaces[i].paths;
+      require(paths.size() < none, "DWFX texture slot limit");
+      for (Id j = 0; j < paths.size(); ++j)
+        emit(Kind::texture_space, i, occ.owner, j, paths[j]);
+    }
+  }
+  return out;
 }
 } // namespace nwd

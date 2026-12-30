@@ -201,6 +201,10 @@ Status text_match(SearchOperator op, SearchValueView a, SearchValueView b,
                          options.max_match_steps));
 }
 } // namespace
+std::optional<std::u16string> detail::search_utf16(std::string_view text,
+                                                   uint64_t max_units) {
+  return utf16(text, max_units);
+}
 bool search_storage_type_equal(const Value &a, const Value &b) noexcept {
   return a.tag <= 16 && b.tag <= 16 &&
          (a.tag == b.tag || (floating(a.tag) && floating(b.tag)));

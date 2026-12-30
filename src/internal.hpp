@@ -13,6 +13,8 @@
 #include <thread>
 #include <unordered_map>
 namespace nwd::detail {
+std::optional<std::u16string> search_utf16(std::string_view,
+                                           uint64_t max_units);
 static_assert(std::endian::native == std::endian::little && sizeof(size_t) >= 8,
               "nwd_reader requires a 64-bit little-endian target");
 using Bytes = std::vector<uint8_t>;

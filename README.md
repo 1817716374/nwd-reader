@@ -559,6 +559,38 @@ void print_sheet_text(const std::filesystem::path& nwf) {
 - `selectors` 仅核对本次引用中带 GUID 的 NWF 隐式路径。唯一 GUID 且类名无冲突才填入 `instance`。`name_candidate` 仅供检查。原生图纸节点状态为 `dwfx_sheet`，不含转换后的 NWC 分区、片段校验及模型定位，因此 `Project::complete` 仍为假。尚未覆盖传统 DWF、多个图形资源叠加及全部 XPS 语法。
 - `selectors` checks GUID-bearing implicit NWF paths within each occurrence. Only a unique GUID with no class conflict sets `instance`. Treat `name_candidate` as diagnostic only. A `dwfx_sheet` node lacks a converted NWC partition, fragment verification and model placement, so `Project::complete` stays false. Classic DWF, multiple graphics overlays and some XPS constructs remain unsupported.
 
+**图纸对象与 NWF 记录 / Drawing objects and NWF records**
+
+`DwfxInstance::guid` 只保存原始属性，`derived_guid` 单独保存从对象标识解出的紧凑 GUID 或按 UTF-16LE 对象标识生成的 UUID。用 `identity` 区分来源，`effective_guid()` 获取匹配值。重复定义、重复 GUID、无效的显式属性或相互冲突的类名不能靠同名强行匹配。图纸间的同名对象也可能有相同的派生值，请保留所属文件、图纸和引用位置。
+
+`DwfxInstance::guid` preserves the explicit property. `derived_guid` holds either a decoded compact ID or a UUID derived from the UTF-16LE object identifier. Use `identity` to distinguish sources and `effective_guid()` to retrieve the matching value. Duplicate definitions, duplicate GUIDs, invalid explicit properties and conflicting class names cannot be resolved by name alone. Keep the file, sheet and occurrence in your key because different drawings can reuse the same object ID.
+
+```cpp
+#include <nwd/dwfx.hpp>
+#include <iostream>
+
+void print_drawing_targets(const nwd::Project& project) {
+    for (const auto& row : nwd::dwfx_bindings(project)) {
+        if (row.status != nwd::DwfxSelector::Status::matched)
+            continue;
+        const auto& sheet = *project.dwfx_sheets.at(row.occurrence).sheet;
+        const auto& object = sheet.instances.at(row.instance);
+        std::cout << sheet.title << " / " << row.path << " / "
+                  << sheet.objects->attribute(object.node, "object").value_or("")
+                  << '\n';
+    }
+}
+```
+
+`dwfx_bindings(project)` 按所属 NWF 和隐式路径编号关联图纸。设置 `ProjectOptions::reader.products = true` 可包含保存路径和产品块。`kind` 决定 `binding` 索引的是项目中的保存路径、产品、外观、变换绑定，还是所属 NWF 的纹理空间记录。`slot` 区分同一记录中的不同位置。仅投影非空、非根的全局路径，跳过旧版局部映射。结果不会应用覆盖，也不会改变原始模型绑定。
+
+`dwfx_bindings(project)` groups drawing targets by owning NWF occurrence and implicit path ID. Set `ProjectOptions::reader.products = true` to include saved paths and product blocks. Depending on `kind`, `binding` indexes the project's saved path, product, appearance or transform bindings, or the owner's NWF texture-space records. `slot` distinguishes positions in a list. This query skips null links, root links and private legacy maps. It leaves model bindings and overrides unchanged.
+
+- `renditions[i]` 与 `visuals[i]` 对应。用 `object_link` 查 `object_links`，`inherited_object` 标明同一画布内沿用的对象。样式字段指向 W2X 最近一次变更，完整属性请查 `extension`。用 `annotations` 查文字起点、轮廓、椭圆和图像参数。
+- `renditions[i]` describes `visuals[i]`. Follow `object_link` into `object_links`. `inherited_object` flags state carried between siblings on the same canvas. Style fields point to the latest W2X changes. Inspect `extension` for full attributes and `annotations` for text origins, contours, ellipses and images.
+- `centered_paper_point` 把局部点转换到以纸张中心为原点、Y 轴向上的纸面坐标。页面宽高按纸幅归一化。`viewport_data` 中的来源、比例和原点保留原值。`hyperlinks` 可定位到清单中标题唯一的图纸，`view_name(sheet)` 返回目标视口名。库不会打开外部地址。
+- `centered_paper_point` maps a local point to paper units with a centered origin and positive Y up, scaling the page to the paper dimensions. `viewport_data` keeps the original source, scale and origin. `hyperlinks` resolves internal links to uniquely titled manifest sections. `view_name(sheet)` returns the target viewport name. The library never opens external link addresses.
+
 **图纸与外部文件 / Drawing and external files**
 
 `Project::plot_resources` 按源模型中的对象定义列出图像画笔和嵌入字体。重复的图形或 NWF 引用共享资源，引用出现位置仍保存在图形列表和项目节点中。`bytes` 指向文件内容，`pixels` 指向图像头描述的原始像素，两者可以同时存在。关闭 `load_textures` 会跳过旧版文件名的查找，已读入的嵌入数据仍可用。检查 `status` 和 `Project::plot_link_issues` 可定位未找到的图片、无效样式索引和类型不匹配。

@@ -30,7 +30,14 @@ struct DwfxVisual {
 struct DwfxInstance {
   Id node = none, definition = none; // object definition XML
   std::vector<Id> properties;
-  std::optional<std::array<uint8_t, 16>> guid; // native byte order
+  std::optional<std::array<uint8_t, 16>>
+      guid; // saved property, native byte order
+  enum class Identity { unavailable, property, compact_object, object_uuid };
+  Identity identity = Identity::unavailable;
+  std::optional<std::array<uint8_t, 16>> derived_guid;
+  std::optional<std::array<uint8_t, 16>> effective_guid() const noexcept {
+    return guid ? guid : derived_guid;
+  }
 };
 struct DwfxObjectLink {
   Id sync = none, object_node = none; // W2X XML
@@ -49,6 +56,49 @@ struct DwfxGlyphs {
   double em_size = 0;
   // UnicodeString, Indices and other run attributes live on the XML node.
   bool metrics_known = false;
+};
+// Each change is retained in the XML tree. Visual IDs point into visuals,
+// object_link indexes object_links. Other state IDs index extension nodes.
+// Object state is carried only between siblings in an ordered canvas.
+struct DwfxRendition {
+  Id object_link = none, viewport = none, layer = none;
+  Id font = none, text_align = none, line_weight = none, line_style = none,
+     url = none;
+  bool inherited_object = false;
+};
+struct DwfxAnnotation {
+  enum class Kind {
+    named_view,
+    contour_set,
+    polygon,
+    ellipse,
+    text,
+    image,
+    other
+  };
+  Kind kind = Kind::other;
+  Id node = none, visual = none;
+  std::optional<std::array<double, 4>> area;
+  std::optional<std::array<double, 2>> center, start_point;
+  std::optional<uint32_t> contours, count, start, end, width, height, format;
+  Id entry = none; // image member
+};
+struct DwfxViewportData {
+  Id entry = none;
+  std::string file, view; // saved strings only, never opened
+  std::optional<double> scale;
+  std::optional<std::array<double, 3>> origin;
+};
+// One record per URL Item in a W2X RenditionSync. Index-only items
+// reuse a preceding unambiguous definition within this sheet.
+struct DwfxSheet;
+struct DwfxHyperlink {
+  enum class Status { unresolved, ambiguous, external, section };
+  Id visual = none, item = none, definition = none; // W2X XML item/definition
+  Id section = none; // destination manifest XML node
+  Status status = Status::unresolved;
+  std::string_view address(const DwfxSheet &) const;
+  std::string_view view_name(const DwfxSheet &) const;
 };
 struct DwfxSheet {
   std::shared_ptr<const RcpReader> archive;
@@ -69,7 +119,29 @@ struct DwfxSheet {
   std::vector<DwfxGlyphs> glyphs;
   std::vector<DwfxObjectLink> object_links;
   std::vector<std::string> issues;
+  std::vector<DwfxRendition> renditions; // parallel to visuals
+  std::vector<DwfxAnnotation> annotations;
+  std::vector<DwfxViewportData> viewport_data;
+  std::vector<DwfxHyperlink> hyperlinks;
+  // Local visual coordinates to paper coordinates, origin at sheet center,
+  // positive Y up. No model or measurement scale is applied.
+  std::optional<std::array<double, 2>>
+  centered_paper_point(Id visual, std::array<double, 2> point) const noexcept;
 };
+// A projection of global NWF links onto drawing occurrences only. No
+// override is applied. Local legacy maps have their own ID spaces and are
+// excluded. A record with multiple links contributes one row per path slot.
+struct DwfxBinding {
+  enum class Kind { saved, product, appearance, transform, texture_space };
+  Kind kind = Kind::saved;
+  // Index in Project::{saved_path,product,appearance,transform}_bindings,
+  // or in the owner's NwfData::texture_spaces.
+  Id binding = none, owner = none, slot = none, path = none;
+  DwfxSelector::Status status = DwfxSelector::Status::unmatched;
+  Id occurrence = none, instance = none; // Project.dwfx_sheets, sheet.instances
+};
+std::vector<DwfxBinding> dwfx_bindings(const Project &,
+                                       uint64_t max_entries = 20000000);
 DwfxSheet read_dwfx_sheet(const std::filesystem::path &,
                           std::string_view section_id, const Options & = {});
 } // namespace nwd
