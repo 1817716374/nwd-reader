@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include <nwd/attributes.hpp>
 #include <cmath>
 #include <map>
 namespace nwd {
@@ -6,16 +7,13 @@ namespace {
 using Name = std::pair<std::string, std::string>;
 using Key = std::pair<Id, Id>;
 Name property_name(const ObjectGraph &g, Id id) {
-  detail::require(id < g.objects.size(), "property index name outside graph");
-  const auto &o = g.objects[id];
-  detail::require((o.type == 52 || o.type == 82) && o.strings.size() == 2,
-                  "property index name type");
-  // Equal distinguishes null names from allocated empty names. Keep that
-  // distinction in the identity key while the first field remains the label.
-  std::string internal(1, static_cast<char>((o.strings[0] == none ? 1 : 0) |
-                                            (o.strings[1] == none ? 2 : 0)));
-  internal.append(resolve_string(g, o.strings[1]));
-  return {std::string(resolve_string(g, o.strings[0])), std::move(internal)};
+  const auto value = metadata_name(g, id);
+  // Preserve null vs allocated empty for fields with no native fallback.
+  std::string internal(
+      1, static_cast<char>((value.display ? 0 : 1) | (value.internal ? 0 : 2)));
+  if (value.internal)
+    internal.append(*value.internal);
+  return {std::string(value.display.value_or("")), std::move(internal)};
 }
 std::optional<std::string> legacy_label(const ObjectGraph &g, const Value &v) {
   if (v.tag != 4)

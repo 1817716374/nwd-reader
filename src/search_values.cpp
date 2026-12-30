@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include <nwd/attributes.hpp>
 #include <bit>
 namespace nwd {
 namespace {
@@ -71,17 +72,16 @@ std::optional<bool> name_equal(SearchValueView a, SearchValueView b,
   if ((an.type != 52 && an.type != 82) || (bn.type != 52 && bn.type != 82) ||
       an.strings.size() != 2 || bn.strings.size() != 2)
     return {};
-  auto ai = source_string(ag, an.strings[1]),
-       bi = source_string(bg, bn.strings[1]);
-  // Older native name loading can repair malformed UTF-8 internal names.
-  // Without that source context, do not report a guessed comparison result.
+  auto avalue = metadata_name(ag, ar.object);
+  auto bvalue = metadata_name(bg, br.object);
+  auto ai = avalue.internal, bi = bvalue.internal;
+  // Keep invalid, unconverted keys out of Unicode comparisons.
   if ((ai && !utf16(*ai, max_text_units)) ||
       (bi && !utf16(*bi, max_text_units)))
     return {};
   if (ai != bi)
     return false;
-  auto ad = source_string(ag, an.strings[0]),
-       bd = source_string(bg, bn.strings[0]);
+  auto ad = avalue.display, bd = bvalue.display;
   if (!ad || !bd)
     return ad.has_value() == bd.has_value();
   auto av = utf16(*ad, max_text_units), bv = utf16(*bd, max_text_units);

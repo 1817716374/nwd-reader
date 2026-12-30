@@ -1,11 +1,19 @@
 #include "internal.hpp"
 #include <nwd/attributes.hpp>
+#include "xref_string.hpp"
 #include "spatial_rules.hpp"
 #include "geometry_stream.hpp"
 #include "shape_fields.hpp"
 #include "legacy_cs.hpp"
 namespace nwd::detail {
 static bool plot_type(uint32_t);
+static bool name_type(uint32_t type) { return type == 52 || type == 82; }
+enum NameChange : Id {
+  display_from_internal = 1,
+  internal_from_display = 2,
+  display_replaced = 4,
+  internal_replaced = 8
+};
 class GraphReader {
   Cursor r;
   ObjectGraph &graph;
@@ -24,6 +32,7 @@ class GraphReader {
   std::unordered_map<std::string, Id> strings;
   unsigned depth = 0;
   uint64_t url_budget;
+  uint64_t name_budget = options.max_decoded_chunk;
   std::optional<std::span<const SchemaDefinition>> schema_table;
   uint64_t schema_budget, plot_budget;
   size_t spatial_nodes = 0;
@@ -77,7 +86,7 @@ class GraphReader {
               "primitive attribute slot mismatch");
     }
   }
-  Id str() {
+  Id str(uint32_t limit = UINT32_MAX) {
     r.align(4);
     require(r.pos + 4 <= r.data.size(), "truncated string length");
     uint32_t n;
@@ -86,14 +95,71 @@ class GraphReader {
       r.pos += 4;
       return none;
     }
-    auto s = r.string();
+    require(n <= limit, "metadata string length limit");
+    return intern(r.string());
+  }
+  Id intern(std::string s) {
     auto it = strings.find(s);
     if (it != strings.end())
       return it->second;
+    require(graph.strings.size() < none, "metadata string ID limit");
     Id i = static_cast<Id>(graph.strings.size());
     graph.strings.push_back(s);
     strings.emplace(std::move(s), i);
     return i;
+  }
+  // ReadStub is registered under LcOaRefMultiString (52). Retain the
+  // original pair even when a converted value is needed for comparisons.
+  void read_name(Object &o) {
+    constexpr uint32_t name_limit = 0x1000000;
+    const Id label = str(name_limit);
+    const Id key = version < 3 ? none : str(name_limit);
+    o.strings = {label, key};
+    Id display = label, internal = key, changes = 0;
+    auto convert = [&](Id id, bool narrow, Id flag) {
+      auto raw = resolve_string(graph, id);
+      if (raw.empty() || (narrow && version >= 407))
+        return id;
+      if (std::none_of(raw.begin(), raw.end(),
+                       [](unsigned char x) { return x >= 128; }))
+        return id;
+      raw = raw.substr(0, raw.find('\0'));
+      auto wide = xref_string(raw);
+      // A valid narrow key is never re-encoded, even when it contains
+      // a separately encoded surrogate pair.
+      if (narrow && wide.valid)
+        return id;
+      auto utf8 = xref_utf8(wide.value);
+      if (utf8 == raw)
+        return id;
+      if (!wide.valid)
+        changes |= flag;
+      require(utf8.size() <= name_budget, "converted metadata name byte limit");
+      name_budget -= utf8.size();
+      return intern(std::move(utf8));
+    };
+    display = convert(label, false, display_replaced);
+    internal = convert(key, true, internal_replaced);
+    auto empty = [&](Id id) {
+      auto text = resolve_string(graph, id);
+      return text.empty() || text.front() == '\0';
+    };
+    if (display == none && !empty(internal)) {
+      display = convert(internal, false, display_replaced);
+      changes |= display_from_internal;
+    }
+    if (empty(internal) && !empty(display)) {
+      internal = display;
+      changes |= internal_from_display;
+    }
+    if (display != label || internal != key)
+      o.integers = {display, internal, changes};
+  }
+  Id name_ref() {
+    const auto id = object();
+    require(id == none || name_type(graph.objects[id].type),
+            "metadata name reference type");
+    return id;
   }
   Reference ref() { return {graph_id, object()}; }
   Reference legacy_base_ref(bool nullable) {
@@ -161,7 +227,7 @@ class GraphReader {
   void common(Object &o) {
     if (version >= 22) {
       o.name = str();
-      o.class_name = object();
+      o.class_name = name_ref();
     }
     o.flags = r.u32();
   }
@@ -1169,8 +1235,7 @@ public:
     }
     case 52:
     case 82:
-      o.strings.push_back(str());
-      o.strings.push_back(o.type == 82 && version < 3 ? none : str());
+      read_name(o);
       break;
     case 18:
       // Obsolete NodeModified keeps two Base object references. Native
@@ -1223,11 +1288,7 @@ public:
         }
         if (version < 22) {
           o.name = str();
-          o.class_name = object();
-          require(o.class_name == none ||
-                      graph.objects[o.class_name].type == 82 ||
-                      graph.objects[o.class_name].type == 52,
-                  "old geometry class name type");
+          o.class_name = name_ref();
         }
       } else if (!(root_partition && depth == 1 && o.type == 32 &&
                    version >= 28)) {
@@ -1324,21 +1385,21 @@ public:
     case 84:
     case 86: {
       common(o);
-      // Before metadata stream version 22 these attribute subclasses carry
-      // their own serialized names. ExPropertyAttribute adds a second opaque
-      // legacy string after the inherited property vector.
+      // ExPropertyAttribute writes its old class reference after all
+      // properties. A back-reference can reuse one of their names.
       if (version < 22)
         o.name = str();
       uint32_t n = count();
+      require(n <= (r.data.size() - r.pos) / 8, "truncated property vector");
       o.properties.reserve(n);
       for (uint32_t j = 0; j < n; ++j) {
         Property p;
-        p.name = object();
+        p.name = name_ref();
         p.value = value();
         o.properties.push_back(p);
       }
       if (o.type == 86 && version < 22)
-        o.strings.push_back(str());
+        o.class_name = name_ref();
       break;
     }
     case 40:
@@ -1381,7 +1442,7 @@ public:
       if (version < 22) {
         o.name = str();
         if (o.type == 70)
-          o.class_name = object();
+          o.class_name = name_ref();
       }
       break;
     case 102:
@@ -1396,7 +1457,7 @@ public:
       if (version < 22) {
         o.name = str();
         if (o.type == 76)
-          o.class_name = object();
+          o.class_name = name_ref();
       }
       o.strings.push_back(str());
       break;
@@ -1410,7 +1471,7 @@ public:
       if (version < 22 && o.type != 64) {
         if (o.type == 66)
           o.name = str();
-        o.class_name = object();
+        o.class_name = name_ref();
       }
       break;
     case 92: {
@@ -1439,7 +1500,7 @@ public:
       if (o.type == 79 && version < 5) {
         // ExURL stored a single nullable label, class, URL triple.
         const auto label = str();
-        o.class_name = object();
+        o.class_name = name_ref();
         const auto url = str();
         if (label == none && url == none) {
           o.integers.push_back(0);
@@ -1480,8 +1541,6 @@ public:
       graph.schema_attributes.push_back({index, {}});
       common(o);
       require(!(o.flags & 0x10000), "invalid schema attribute flags");
-      require(o.class_name == none || graph.objects.at(o.class_name).type == 82,
-              "schema attribute class type");
       graph.schema_attributes[slot].instance =
           read_schema_instance(r, *schema_table, &schema_budget);
       break;
@@ -1489,9 +1548,7 @@ public:
     case 88: {
       common(o);
       if (version < 22)
-        o.class_name = object();
-      require(o.class_name == none || graph.objects[o.class_name].type == 82,
-              "binary attribute class name type");
+        o.class_name = name_ref();
       require(version < 41 || !(o.flags & 0x10000),
               "invalid binary attribute property-vector flag");
       const auto size = r.u32();
@@ -2005,6 +2062,30 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
 } // namespace nwd::detail
 
 namespace nwd {
+MetadataName metadata_name(const ObjectGraph &graph, Id owner) {
+  using detail::require;
+  require(owner < graph.objects.size(), "metadata name owner");
+  const auto &o = graph.objects[owner];
+  require(detail::name_type(o.type) && o.strings.size() == 2 &&
+              (o.integers.empty() || o.integers.size() == 3),
+          "metadata name record");
+  auto field = [&](Id id) -> std::optional<std::string_view> {
+    if (id == none)
+      return {};
+    auto text = resolve_string(graph, id);
+    return text.substr(0, text.find('\0'));
+  };
+  const auto &ids = o.integers.empty() ? o.strings : o.integers;
+  const auto flags = o.integers.empty() ? 0u : o.integers[2];
+  return {owner,
+          field(ids[0]),
+          field(ids[1]),
+          bool(flags & detail::display_from_internal),
+          bool(flags & detail::internal_from_display),
+          bool(flags & detail::display_replaced),
+          bool(flags & detail::internal_replaced)};
+}
+
 std::optional<BinaryAttribute> binary_attribute(const ObjectGraph &graph,
                                                 Id owner, uint32_t version,
                                                 uint64_t max_bytes) {
@@ -2023,15 +2104,11 @@ std::optional<BinaryAttribute> binary_attribute(const ObjectGraph &graph,
   };
   if (o.class_name != none) {
     require(o.class_name < graph.objects.size(), "binary attribute name index");
-    const auto &name = graph.objects[o.class_name];
-    if (proxy && name.type != 82)
+    if (proxy && !detail::name_type(graph.objects[o.class_name].type))
       return {};
-    require(name.type == 82 && name.strings.size() == 2,
-            "binary attribute class name");
-    if (name.strings[0] != none)
-      out.display_name = string(name.strings[0]);
-    if (name.strings[1] != none)
-      out.internal_name = string(name.strings[1]);
+    const auto name = metadata_name(graph, o.class_name);
+    out.display_name = name.display;
+    out.internal_name = name.internal;
     if (!out.internal_name || out.internal_name->empty())
       out.internal_name = out.display_name;
   }

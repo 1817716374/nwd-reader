@@ -1905,6 +1905,36 @@ void visit_spatial_lists(const nwd::Scene& scene, nwd::Id model, Emit emit) {
 }
 ```
 
+## 属性名称与类别 / Property names and categories
+
+从节点的 `attributes` 取一个非空引用，按它的 `graph` 访问属性、类别和字段名。类型 86 在格式版本 22 之前将类别引用保存在属性列表后面。调用方仍从 `class_name` 读取，引用可以与某个字段名共享。不要把名称 ID 当成跨图的唯一标识。
+
+For a non-null entry in a node's `attributes`, use its graph for the attribute, category and property names. Type 86 stores its class reference after the property list before wire version 22. The reader exposes it through `class_name` in either layout. A category can share a name object with a field. IDs are local to each graph.
+
+```cpp
+#include <nwd/attributes.hpp>
+
+template<class Emit>
+void visit_property_names(const nwd::Model& model, nwd::Reference ref, Emit emit) {
+    const auto& graph = model.graphs.at(ref.graph);
+    const auto& attribute = graph.objects.at(ref.object);
+    if (attribute.type != 84 && attribute.type != 86) return;
+    std::optional<nwd::MetadataName> category;
+    if (attribute.class_name != nwd::none)
+        category = nwd::metadata_name(graph, attribute.class_name);
+    for (const auto& property : attribute.properties) {
+        std::optional<nwd::MetadataName> name;
+        if (property.name != nwd::none)
+            name = nwd::metadata_name(graph, property.name);
+        emit(ref, category, name, property.value);
+    }
+}
+```
+
+`metadata_name` 返回借用图中字符串的视图。格式版本 0 至 2 只保存显示名。缺少内部名或内部名为空时，可从显示名补全。UTF-8 流按较新读取器的规则处理旧数据，格式版本 407 之前会替换内部名中的无效编码。通过 `display_from_internal`、`internal_from_display` 和两个 `*_replaced` 标志区分补全和编码替换。原始显示名和内部名 ID 保留在名称对象的 `strings[0]`、`strings[1]` 中。应用程序的本地化资源和依赖系统代码页的转换不在此接口范围内。
+
+`metadata_name` borrows strings from the graph. Wire versions 0–2 store only the display name. A missing or empty internal name can fall back to the display name. For UTF-8 streams the reader follows the newer loader's handling of old data, including replacement of malformed internal sequences before wire version 407. Inspect `display_from_internal`, `internal_from_display` and the two `*_replaced` flags for fallback and conversion. The original display and internal IDs remain in the name object's `strings[0]` and `strings[1]`. This view excludes application resource translations and system code page conversions.
+
 ## 二进制属性与分页归属 / Binary attributes and property pages
 
 对采用独立逻辑树的模型，传入 `model.paths[i].object` 作为节点编号。共享节点只在首次前序访问时消耗页记录。所有路径共用该节点的属性。若只需导出一次，可按模型内的节点编号去重。示例采用严格策略，发现跨页、空记录、非属性对象或未核实类型时暂停导出。原始引用仍保存在 `Object::attributes`。

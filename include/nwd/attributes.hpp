@@ -2,6 +2,17 @@
 #include <nwd/reader.hpp>
 
 namespace nwd {
+// File-derived names in a UTF-8 stream, before optional resource translation.
+// Object::strings retains the source IDs, including nulls and empty strings.
+struct MetadataName {
+  Id owner = none;
+  std::optional<std::string_view> display, internal;
+  bool display_from_internal = false, internal_from_display = false;
+  bool display_replaced = false, internal_replaced = false;
+};
+MetadataName metadata_name(const ObjectGraph &, Id owner);
+MetadataName metadata_name(const ObjectGraph &&, Id) = delete;
+
 // Name views and direct payloads borrow the graph. A legacy text proxy owns
 // its converted bytes. The underlying Object is always left unchanged.
 struct BinaryAttribute {
