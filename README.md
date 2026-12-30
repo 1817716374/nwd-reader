@@ -1905,6 +1905,34 @@ void visit_spatial_lists(const nwd::Scene& scene, nwd::Id model, Emit emit) {
 }
 ```
 
+## 二进制属性与分页归属 / Binary attributes and property pages
+
+对采用独立逻辑树的模型，传入 `model.paths[i].object` 作为节点编号。共享节点只在首次前序访问时消耗页记录。所有路径共用该节点的属性。若只需导出一次，可按模型内的节点编号去重。示例采用严格策略，发现跨页、空记录、非属性对象或未核实类型时暂停导出。原始引用仍保存在 `Object::attributes`。
+
+For a separate hierarchy, pass `model.paths[i].object` as the owner. Property slots follow the first preorder visit to each node. All occurrences share those attributes. Deduplicate by owner within each model for a single export. This example stops on a split node, missing record, non-attribute or unverified class. Raw references remain accessible.
+
+```cpp
+#include <nwd/attributes.hpp>
+
+template<class Emit>
+void visit_binary(const nwd::Model& model, nwd::Id owner, Emit emit) {
+    const auto status = nwd::property_page_status(model, owner);
+    if (status.split || status.missing || status.non_attributes || status.unverified)
+        throw nwd::Error("check property page references");
+    const auto& node = model.graphs.at(1).objects.at(owner);
+    for (auto ref : node.attributes) {
+        if (ref.object == nwd::none) continue;
+        const auto& graph = model.graphs.at(ref.graph);
+        if (auto value = nwd::binary_attribute(graph, ref.object, model.fragment_version))
+            emit(ref, value->internal_name, value->bytes());
+    }
+}
+```
+
+`binary_attribute` 直接借用类型 88 的字节。格式版本低于 5 时也识别带指定前缀的类型 76 文本，按需转换并保留原文。返回值拥有转换后的字节，名称借用原图。回调外需要保留数据时请复制。直接载荷上限为 10 MiB，第四个参数限制返回字节数，默认 10 MiB。奇数个有效十六进制数字或超限会抛出 `nwd::Error`。
+
+Type 88 borrows its bytes from the graph. Before wire version 5, the helper also recognizes marked type 76 text proxies and owns the decoded bytes while preserving the original text. Names borrow the graph. Copy data retained beyond the callback. Direct payloads are limited to 10 MiB. The optional fourth argument caps returned bytes and defaults to 10 MiB. Odd counts of valid hex digits and exceeded limits raise `nwd::Error`.
+
 ## 支持范围与错误处理
 
 产品数据通过 `Document::read_products()` 单独读取，也可设置 `Options.products = true`，从 `Scene.products` 或 `ProjectSource.products` 获取。它默认关闭，便于只读取模型数据的调用方控制耗时与内存。

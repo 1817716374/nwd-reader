@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include <nwd/attributes.hpp>
 #include "spatial_rules.hpp"
 #include "geometry_stream.hpp"
 #include "shape_fields.hpp"
@@ -1169,7 +1170,7 @@ public:
     case 52:
     case 82:
       o.strings.push_back(str());
-      o.strings.push_back(str());
+      o.strings.push_back(o.type == 82 && version < 3 ? none : str());
       break;
     case 18:
       // Obsolete NodeModified keeps two Base object references. Native
@@ -1483,6 +1484,21 @@ public:
               "schema attribute class type");
       graph.schema_attributes[slot].instance =
           read_schema_instance(r, *schema_table, &schema_budget);
+      break;
+    }
+    case 88: {
+      common(o);
+      if (version < 22)
+        o.class_name = object();
+      require(o.class_name == none || graph.objects[o.class_name].type == 82,
+              "binary attribute class name type");
+      require(version < 41 || !(o.flags & 0x10000),
+              "invalid binary attribute property-vector flag");
+      const auto size = r.u32();
+      require(size <= 0xa00000 && size <= options.max_decoded_chunk,
+              "binary attribute size limit");
+      const auto bytes = r.raw(size);
+      o.bytes.assign(bytes.begin(), bytes.end());
       break;
     }
     case 200:
@@ -1920,36 +1936,30 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
   }
   auto &graph = model.graphs[1];
   size_t page = 2, slot = 0;
-  std::vector<Id> order(graph.objects.size());
-  for (size_t i = 0; i < order.size(); ++i)
-    order[i] = static_cast<Id>(i);
-  std::stable_sort(order.begin(), order.end(), [&](Id a, Id b) {
-    return graph.objects[a].stream_offset < graph.objects[b].stream_offset;
-  });
-  for (Id id : order)
-    for (auto &a : graph.objects[id].attributes)
-      if (a.object == none) {
-        while (page < model.graphs.size() &&
-               slot == model.graphs[page].roots.size()) {
-          ++page;
-          slot = 0;
-        }
-        require(page < model.graphs.size(),
-                "more attribute placeholders than property records");
-        a = {static_cast<Id>(page), model.graphs[page].roots[slot++]};
-        ++model.property_attribute_count;
+  // Pages follow the first forward logical occurrence of each node. A
+  // reference in another object can define a later node before that visit.
+  auto bind = [&](Object &node) {
+    for (auto &a : node.attributes) {
+      if (a.object != none)
+        continue;
+      while (page < model.graphs.size() &&
+             slot == model.graphs[page].roots.size()) {
+        ++page;
+        slot = 0;
       }
-  uint64_t expected = 0;
-  for (auto n : counts)
-    expected += n;
-  require(expected == model.property_attribute_count,
-          "unbound property page records");
+      require(page < model.graphs.size(),
+              "more attribute placeholders than property records");
+      a = {static_cast<Id>(page), model.graphs[page].roots[slot++]};
+      ++model.property_attribute_count;
+    }
+  };
   model.paths.push_back({none, 0});
-  std::vector<bool> active(graph.objects.size());
-  active[0] = true;
+  enum Visit : uint8_t { unseen, visiting, visited };
+  std::vector<Visit> state(graph.objects.size(), unseen);
+  state[0] = visiting;
   std::function<void(Id, Id, unsigned)> walk = [&](Id id, Id parent,
                                                    unsigned depth) {
-    require(depth < 512 && id < graph.objects.size() && !active[id],
+    require(depth < 512 && id < graph.objects.size() && state[id] != visiting,
             "invalid/cyclic hierarchy");
     require(model.paths.size() < options.max_objects && model.paths.size() < none,
             "expanded path count limit");
@@ -1958,7 +1968,9 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
       require(logical_node_type(type),
               "invalid legacy logical child type");
     }
-    active[id] = true;
+    if (state[id] == unseen)
+      bind(graph.objects[id]);
+    state[id] = visiting;
     Id path = static_cast<Id>(model.paths.size());
     model.paths.push_back({parent, id});
     const auto &children = graph.objects[id].children;
@@ -1969,7 +1981,7 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
       for (Id child : children)
         walk(child, path, depth + 1);
     }
-    active[id] = false;
+    state[id] = visited;
   };
   if (version < 37) {
     for (auto id = graph.roots.rbegin(); id != graph.roots.rend(); ++id)
@@ -1978,12 +1990,158 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
     for (Id id : graph.roots)
       walk(id, 0, 0);
   }
+  uint64_t expected = 0;
+  for (auto n : counts)
+    expected += n;
+  require(expected == model.property_attribute_count,
+          "unbound property page records");
+  for (size_t i = 1; i < state.size(); ++i)
+    if (state[i] == unseen && logical_node_type(graph.objects[i].type))
+      for (const auto &a : graph.objects[i].attributes)
+        require(a.object != none, "unreachable property placeholder");
   if (legacy)
     bind_fragment_ordinals(model, *legacy, version);
 }
 } // namespace nwd::detail
 
 namespace nwd {
+std::optional<BinaryAttribute> binary_attribute(const ObjectGraph &graph,
+                                                Id owner, uint32_t version,
+                                                uint64_t max_bytes) {
+  using detail::require;
+  require(owner < graph.objects.size(), "binary attribute owner");
+  const auto &o = graph.objects[owner];
+  const bool proxy = version < 5 && o.type == 76;
+  if (!proxy && o.type != 88)
+    return {};
+  BinaryAttribute out;
+  out.owner = owner;
+  out.class_name = o.class_name;
+  auto string = [&](Id id) {
+    auto s = resolve_string(graph, id);
+    return s.substr(0, s.find('\0'));
+  };
+  if (o.class_name != none) {
+    require(o.class_name < graph.objects.size(), "binary attribute name index");
+    const auto &name = graph.objects[o.class_name];
+    if (proxy && name.type != 82)
+      return {};
+    require(name.type == 82 && name.strings.size() == 2,
+            "binary attribute class name");
+    if (name.strings[0] != none)
+      out.display_name = string(name.strings[0]);
+    if (name.strings[1] != none)
+      out.internal_name = string(name.strings[1]);
+    if (!out.internal_name || out.internal_name->empty())
+      out.internal_name = out.display_name;
+  }
+  if (!proxy) {
+    require(o.bytes.size() <= max_bytes, "binary attribute byte budget");
+    out.stored = o.bytes;
+    return out;
+  }
+  constexpr std::string_view prefix = "LcOaBinaryAttributeProxy__";
+  if (!out.internal_name || !out.internal_name->starts_with(prefix))
+    return {};
+  out.internal_name->remove_prefix(prefix.size());
+  out.text_proxy = true;
+  require(o.strings.size() == 1, "missing binary attribute proxy text");
+  const auto text = string(o.strings.front());
+  // Only uppercase hexadecimal digits advance the native nibble cursor.
+  auto digit = [](char c) {
+    if (c >= '0' && c <= '9')
+      return c - '0';
+    return c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+  };
+  size_t digits = 0;
+  for (char c : text)
+    digits += digit(c) >= 0;
+  require(!(digits & 1), "odd binary attribute proxy digit count");
+  require(digits / 2 <= max_bytes, "binary attribute proxy byte budget");
+  out.decoded.reserve(digits / 2);
+  int high = -1;
+  for (char c : text) {
+    const int value = digit(c);
+    if (value < 0)
+      continue;
+    if (high < 0)
+      high = value;
+    else {
+      out.decoded.push_back(static_cast<uint8_t>((high << 4) | value));
+      high = -1;
+    }
+  }
+  return out;
+}
+
+PropertyPageStatus property_page_status(const Model &model, Id owner) {
+  using detail::require;
+  require(!model.inline_partition && model.graphs.size() > 1 &&
+              owner < model.graphs[1].objects.size(),
+          "property page hierarchy owner");
+  PropertyPageStatus result;
+  for (const auto &a : model.graphs[1].objects[owner].attributes) {
+    if (a.graph == 1)
+      continue;
+    require(a.graph >= 2 && a.graph < model.graphs.size(),
+            "property page graph index");
+    if (!result.slots)
+      result.first_graph = a.graph;
+    ++result.slots;
+    result.last_graph = a.graph;
+    result.split |= a.graph != result.first_graph;
+    if (a.object == none) {
+      ++result.missing;
+      continue;
+    }
+    const auto &objects = model.graphs[a.graph].objects;
+    require(a.object < objects.size(), "property page object index");
+    const auto type = objects[a.object].type;
+    switch (type) {
+    case 31:
+    case 38:
+    case 39:
+    case 40:
+    case 41:
+    case 64:
+    case 66:
+    case 67:
+    case 68:
+    case 70:
+    case 71:
+    case 74:
+    case 76:
+    case 77:
+    case 79:
+    case 84:
+    case 86:
+    case 88:
+    case 92:
+    case 97:
+    case 98:
+    case 180:
+    case 184:
+    case 200:
+      break;
+    case 1:
+    case 2:
+    case 44:
+    case 52:
+    case 73:
+    case 82:
+    case 89:
+      ++result.non_attributes;
+      break;
+    default:
+      if (logical_node_type(type))
+        ++result.non_attributes;
+      else
+        ++result.unverified;
+    }
+  }
+  return result;
+}
+
 std::array<double, 2>
 PlotTransform::vector(std::array<double, 2> v) const noexcept {
   return {v[0] * linear[0] + v[1] * linear[2],
