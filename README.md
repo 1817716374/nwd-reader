@@ -927,6 +927,28 @@ Before format version 34, each node override block owns a path map. `NodeOverrid
 
 NWF 缓存插件及选项保留在引用记录中。`CacheOption.value` 的字符串 ID 和对象引用属于 `NwfData.option_values`，枚举对象继续共享；这些设置仅供调用方读取。
 
+### 保存视点的局部路径 / Private paths in saved views
+
+从 `SavedItem::element_records` 取得记录 ID。流版本 3–33 的节点覆盖和材质覆盖使用局部编号。每条节点覆盖记录有一张路径表，每个材质组也各有一张表。两个组中相同的编号可以指向不同实例。版本 34 起请使用保存视点的 PathLink 关联。
+
+For stream versions 3–33, a node override record owns one path map and each material group owns its own path set. Equal IDs in different sets can select different occurrences. Pass a record ID from `SavedItem::element_records`. From version 34 onward, use the saved view's PathLink bindings.
+
+```cpp
+#include <nwd/reader.hpp>
+
+std::optional<nwd::SavedElementTargets>
+private_targets(const nwd::Model &partition, const nwd::SavedItems &saved,
+                nwd::Id record) {
+  if (!nwd::legacy_element_copy(saved.objects, record))
+    return std::nullopt;
+  return nwd::resolve_saved_element_paths(partition, saved, record);
+}
+```
+
+调用方需先确定所属分区。版本 3–32 可从 `LegacyElementCopy::partition` 取得分区描述，压缩副本的内部偏移相对于解压后的副本。版本 33 直接读取副本。返回的 `nodes` 与 `node_map->links` 对齐，`materials[i]` 与 `saved_material_snapshot(...).groups[i].local_paths` 对齐。检查 `complete` 和每个结果，`nwd::none` 表示空目标或未能唯一匹配。旧版压缩布局仍需更多真实文件验证。
+
+Supply the model of the owning partition. Versions 3–32 expose a partition descriptor in `LegacyElementCopy::partition`. Inner offsets are relative to the decompressed copy. Version 33 stores the copy inline. The returned `nodes` follow `node_map->links`, and `materials[i]` follows `saved_material_snapshot(...).groups[i].local_paths`. Check both `complete` and the individual IDs. A null or unresolved target yields `nwd::none`. The early compressed layout still needs confirmation on original files.
+
 ### 三维文字与样式 / 3D text and styles
 
 ```cpp

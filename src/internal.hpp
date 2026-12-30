@@ -319,6 +319,7 @@ void read_presenter_lights(PresenterLights &, Cursor &, uint32_t,
 void read_render_style(RenderStyleData &, Cursor &, uint32_t, const Options &);
 void read_path_identity(Cursor &, NwfPath &, uint32_t flags, uint64_t &budget);
 void read_path_bounds(Cursor &, NwfPath &, uint32_t flags);
+void read_inline_path(Cursor &, LegacyClashPath &, uint64_t &budget);
 void read_implicit_path_set(Cursor &, ImplicitPathSet &, std::vector<Id> &,
                             uint64_t &remaining);
 void read_implicit_path_map(Cursor &, uint32_t &kind, uint32_t &flags,
@@ -362,6 +363,7 @@ public:
                std::optional<std::span<const SchemaDefinition>> = {});
   ~ObjectReader();
   Id object(Cursor &);
+  Id element_record(Cursor &);
   Id string(Cursor &);
   std::span<const std::pair<uint32_t, Id>> wire_objects() const;
 };
@@ -552,6 +554,11 @@ template <class F> bool saved_path_links(const SavedItems &saved, F accept) {
       continue;
     if (o.strings[0] >= saved.objects.strings.size())
       return false;
+    // Private PathMap and PathSet IDs must never enter a PathLink namespace.
+    if (!saved.objects.legacy_element_copies.empty() &&
+        legacy_element_copy(saved.objects,
+                            Id(&o - saved.objects.objects.data())))
+      continue;
     const auto &name = saved.objects.strings[o.strings[0]];
     if (name == "LcOpShadOverridesElement") {
       if (o.integers.size() % 2)

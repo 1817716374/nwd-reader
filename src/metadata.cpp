@@ -495,6 +495,126 @@ class GraphReader {
     graph.spatial_child_lists.push_back({owner, first, n});
   }
 
+  uint64_t copy_bytes = options.max_decoded_chunk;
+  uint64_t copy_budget = options.max_objects;
+  bool private_copy = false;
+  void read_copy(Object &o, const std::string &element,
+                 LegacyElementCopy *local, uint64_t &budget) {
+    if (element == "LcOpShadOverridesElement") {
+      std::shared_ptr<OverridePathMap> map;
+      if (local) {
+        map = std::make_shared<OverridePathMap>();
+        require(budget > 0, "saved override map limit");
+        read_implicit_path_map(r, map->kind, map->flags, map->paths,
+                               budget - 1);
+        for (const auto &path : map->paths) {
+          require(budget > path.fragment_checksums.size(), "saved path budget");
+          budget -= 1 + path.fragment_checksums.size();
+        }
+        local->node_map = map;
+      }
+      for (;;) {
+        const auto flags = r.u32();
+        if (!flags)
+          break;
+        require(budget != 0, "node override count limit");
+        --budget;
+        const Id link = r.u32();
+        if (local) {
+          require(link == none || link < local->node_map->paths.size(),
+                  "saved path outside copy map");
+          map->links.push_back(link);
+        }
+        o.integers.push_back(flags);
+        o.integers.push_back(link);
+      }
+    } else if (element == "LcOpShadFragMaterialElement") {
+      const auto n = count();
+      require(n <= budget, "saved material group limit");
+      budget -= n;
+      o.integers.push_back(n);
+      for (uint32_t j = 0; j < n; ++j) {
+        auto appearance = ref();
+        require(appearance.object != none &&
+                    graph.objects[appearance.object].type == 55,
+                "saved material override appearance type");
+        o.references.push_back(appearance);
+        if (local) {
+          auto set = std::make_shared<ImplicitPathSet>();
+          std::vector<Id> selected;
+          read_implicit_path_set(r, *set, selected, budget);
+          local->material_sets.push_back(std::move(set));
+          o.integers.push_back(static_cast<Id>(selected.size()));
+          o.integers.insert(o.integers.end(), selected.begin(), selected.end());
+        } else {
+          const auto paths = count();
+          require(paths <= budget, "saved material path limit");
+          budget -= paths;
+          o.integers.push_back(paths);
+          for (uint32_t k = 0; k < paths; ++k)
+            o.integers.push_back(r.u32());
+        }
+      }
+      if (version >= 438)
+        o.references.push_back(ref());
+    } else {
+      throw UnsupportedLayout("element record copy " + element);
+    }
+  }
+  void read_element(Object &o, Id owner) {
+    require(!private_copy && version >= 3, "invalid element record context");
+    const Id name = str();
+    o.strings.push_back(name);
+    if (name == none)
+      return;
+    // Nested appearance reads can reallocate the graph's string table.
+    const auto element = graph.strings[name];
+    if (version >= 34) {
+      read_copy(o, element, nullptr, copy_budget);
+      return;
+    }
+    LegacyElementCopy local;
+    local.owner = owner;
+    local.version = version;
+    if (version == 33) {
+      read_copy(o, element, &local, copy_budget);
+    } else {
+      auto &partition = local.partition.emplace();
+      read_inline_path(r, partition, copy_budget);
+      require(partition.inline_size >= 0, "invalid element partition size");
+      Bytes packed;
+      constexpr int32_t page = 4064;
+      for (;;) {
+        const auto length = r.read<int32_t>();
+        require(length >= -1 && length <= page, "invalid element page size");
+        if (length <= 0) {
+          local.terminator = length;
+          break;
+        }
+        require(local.page_sizes.empty() || local.page_sizes.back() == page,
+                "short nonfinal element page");
+        require(copy_budget &&
+                    packed.size() + length <= options.max_decoded_chunk,
+                "element page budget");
+        --copy_budget;
+        local.page_sizes.push_back(length);
+        auto bytes = r.raw(length);
+        packed.insert(packed.end(), bytes.begin(), bytes.end());
+      }
+      require(!packed.empty(), "empty compressed element copy");
+      auto plain = inflate_one(packed, copy_bytes);
+      require(plain.consumed == packed.size(), "trailing element stream data");
+      local.decoded_bytes = plain.bytes.size();
+      copy_bytes -= local.decoded_bytes;
+      // Begin(false, false): headerless zlib with independent alignment and
+      // object numbering. Keep the resulting graph IDs unique in SavedItems.
+      GraphReader inner(plain.bytes, graph, graph_id, version, options);
+      inner.private_copy = true;
+      inner.read_copy(o, element, &local, copy_budget);
+      inner.r.exact();
+    }
+    graph.legacy_element_copies.push_back(std::move(local));
+  }
   void plot(Object &, Id);
 public:
   GraphReader(std::span<const uint8_t> b, ObjectGraph &g, Id gid, uint32_t ver,
@@ -533,6 +653,8 @@ public:
       ids.resize(id + 1, none);
     if (ids[id] != none)
       r.fail("duplicate metadata ID " + std::to_string(id));
+    require(graph.objects.size() < std::min<uint64_t>(options.max_objects, none),
+            "metadata graph object limit");
     Id index = static_cast<Id>(graph.objects.size());
     ids[id] = index;
     graph.objects.emplace_back();
@@ -990,47 +1112,9 @@ public:
     case 167:
       animation(o.type, index);
       break;
-    case 89: {
-      // LcOpElementRecord shares the stream object arena with name objects.
-      // The node override copy is a zero-terminated (flags, path-link) list.
-      // Freedom 2013 version 72 uses the >=33 ElementCopy branch; only the
-      // sample-observed element classes are handled by the current readers.
-      require(version >= 82 || version == 72, "legacy element record layout");
-      auto name = str();
-      o.strings.push_back(name);
-      if (name == none)
-        break;
-      const auto element = graph.strings[name];
-      if (element == "LcOpShadOverridesElement") {
-        for (;;) {
-          auto flags = r.u32();
-          if (!flags)
-            break;
-          require(o.integers.size() / 2 < options.max_objects,
-                  "node override count limit");
-          o.integers.push_back(flags);
-          o.integers.push_back(r.u32());
-        }
-      } else if (element == "LcOpShadFragMaterialElement") {
-        auto n = count();
-        o.integers.push_back(n);
-        for (uint32_t j = 0; j < n; ++j) {
-          auto appearance = ref();
-          require(appearance.object != none &&
-                      graph.objects[appearance.object].type == 55,
-                  "saved material override appearance type");
-          o.references.push_back(appearance);
-          auto paths = count();
-          o.integers.push_back(paths);
-          for (uint32_t k = 0; k < paths; ++k)
-            o.integers.push_back(r.u32());
-        }
-        if (version >= 438)
-          o.references.push_back(ref());
-      } else
-        throw UnsupportedLayout("element record copy " + element);
+    case 89:
+      read_element(o, index);
       break;
-    }
     case 54:
       for (unsigned i = 0; i < 14; ++i)
         o.numbers.push_back(r.f32());
@@ -1500,6 +1584,28 @@ public:
     graph.roots.push_back(object());
     r.exact();
   }
+  Id element_record(Cursor &input) {
+    if (version >= 5) {
+      r.pos = input.pos;
+      const auto id = object();
+      require(id == none || graph.objects.at(id).type == 89,
+              "saved view element type");
+      input.pos = r.pos;
+      return id;
+    }
+    require(graph.objects.size() < std::min<uint64_t>(options.max_objects, none),
+            "implicit element limit");
+    r.pos = input.pos;
+    const Id index = static_cast<Id>(graph.objects.size());
+    graph.objects.emplace_back().type = 89;
+    Object o;
+    o.type = 89;
+    o.stream_offset = r.pos;
+    read_element(o, index);
+    graph.objects[index] = std::move(o);
+    input.pos = r.pos;
+    return index;
+  }
   Id external(Cursor &input, bool is_string) {
     r.pos = input.pos;
     auto id = is_string ? str() : object();
@@ -1584,6 +1690,9 @@ ObjectReader::ObjectReader(std::span<const uint8_t> b, ObjectGraph &g,
                                   track, schemas)) {}
 ObjectReader::~ObjectReader() = default;
 Id ObjectReader::object(Cursor &r) { return impl->reader.external(r, false); }
+Id ObjectReader::element_record(Cursor &r) {
+  return impl->reader.element_record(r);
+}
 Id ObjectReader::string(Cursor &r) { return impl->reader.external(r, true); }
 std::span<const std::pair<uint32_t, Id>> ObjectReader::wire_objects() const {
   return impl->wire_objects;

@@ -51,40 +51,58 @@ std::vector<Id> first_source_paths(const Model &model) {
   return std::move(sequences.canonical);
 }
 
+namespace {
+struct EmbeddedPathResolver {
+  const Model &model;
+  std::optional<ModelIndex> index;
+  std::vector<Id> first_paths;
+  uint64_t work = 0;
+  explicit EmbeddedPathResolver(const Model &m) : model(m) {}
+  std::vector<Id> resolve(uint32_t kind, std::span<const NwfPath> paths) {
+    std::vector<Id> targets(paths.size(), none);
+    if (paths.empty() || model.paths.empty())
+      return targets;
+    if (kind != 0)
+      targets[0] = 0;
+    if (targets.size() > 1) {
+      if (!index) {
+        index.emplace(model);
+        first_paths = first_source_paths(model);
+        work = model.paths.size();
+      }
+      // PathMap selects a child slot. ReadPathContents then builds the full
+      // node sequence and FindLink picks its first source-order occurrence.
+      work += paths.size();
+      for (size_t i = 1; i < paths.size(); ++i) {
+        const auto &p = paths[i];
+        if (p.parent >= i || targets[p.parent] == none || (p.flags & 512))
+          continue; // GUIDs require a model-specific index
+        const auto children = path_children(model, *index, targets[p.parent], p);
+        if (children.size() > work)
+          break;
+        work -= children.size();
+        Id selected = none;
+        for (auto child : children) {
+          if (!match_path_fields(p, model, child, *index, false))
+            continue;
+          const auto first = first_paths[child];
+          if (selected != none && selected != first) {
+            selected = none;
+            break;
+          }
+          selected = first;
+        }
+        targets[i] = selected;
+      }
+    }
+    return targets;
+  }
+};
+} // namespace
+
 std::vector<Id> embedded_targets(const Model &model, uint32_t kind,
                                  std::span<const NwfPath> paths) {
-  std::vector<Id> targets(paths.size(), none);
-  if (kind != 0)
-    targets[0] = 0;
-  if (targets.size() > 1) {
-    ModelIndex index(model);
-    // PathMap selects a child slot. ReadPathContents then builds the full
-    // node sequence and FindLink picks its first source-order occurrence.
-    const auto first_paths = first_source_paths(model);
-    uint64_t work = uint64_t(model.paths.size()) + paths.size();
-    for (size_t i = 1; i < paths.size(); ++i) {
-      const auto &p = paths[i];
-      if (p.parent >= i || targets[p.parent] == none || (p.flags & 512))
-        continue; // GUIDs require a model-specific index
-      const auto children = path_children(model, index, targets[p.parent], p);
-      if (children.size() > work)
-        break;
-      work -= children.size();
-      Id selected = none;
-      for (auto child : children) {
-        if (!match_path_fields(p, model, child, index, false))
-          continue;
-        const auto first = first_paths[child];
-        if (selected != none && selected != first) {
-          selected = none;
-          break;
-        }
-        selected = first;
-      }
-      targets[i] = selected;
-    }
-  }
-  return targets;
+  return EmbeddedPathResolver(model).resolve(kind, paths);
 }
 
 bool bind_saved_map(SavedItems &saved, const Model &model) {
@@ -312,3 +330,56 @@ void bind_inline_partition(Model &model, const Options &options,
   model.inline_partition = std::move(index);
 }
 } // namespace nwd::detail
+
+namespace nwd {
+const LegacyElementCopy *legacy_element_copy(const ObjectGraph &graph,
+                                             Id id) noexcept {
+  const auto &entries = graph.legacy_element_copies;
+  auto it = std::lower_bound(entries.begin(), entries.end(), id,
+                             [](const LegacyElementCopy &copy, Id owner) {
+                               return copy.owner < owner;
+                             });
+  return it != entries.end() && it->owner == id ? &*it : nullptr;
+}
+
+SavedElementTargets resolve_saved_element_paths(const Model &model,
+                                                const SavedItems &saved,
+                                                Id record) {
+  const auto *local = legacy_element_copy(saved.objects, record);
+  detail::require(local && record < saved.objects.objects.size(),
+                  "expected a private element path table");
+  SavedElementTargets out;
+  const auto &o = saved.objects.objects[record];
+  out.complete = !model.paths.empty();
+  // Interpret the supplied model as the partition selected by the caller.
+  // Reuse one path index across the independent material sets.
+  detail::EmbeddedPathResolver resolver(model);
+  auto collect = [&](const auto &map, std::span<const Id> ids,
+                     std::vector<Id> &dest) {
+    detail::require(!map.paths.empty(), "empty element path table");
+    const auto targets = resolver.resolve(map.kind, map.paths);
+    dest.reserve(ids.size());
+    for (Id id : ids) {
+      Id target = id < targets.size() ? targets[id] : none;
+      if (target == none && id != none && !(id == 0 && map.kind == 0))
+        out.complete = false;
+      dest.push_back(target);
+    }
+  };
+  if (local->node_map) {
+    const auto &map = *local->node_map;
+    detail::require(o.type == 89 && o.integers.size() == 2 * map.links.size(),
+                    "saved override local path count");
+    for (size_t i = 0; i < map.links.size(); ++i)
+      detail::require(map.links[i] == o.integers[2 * i + 1],
+                      "saved override local link mismatch");
+    collect(map, map.links, out.nodes);
+  } else {
+    auto snapshot = saved_material_snapshot(saved, record, local->version);
+    for (const auto &group : snapshot.groups)
+      collect(*group.implicit_set, group.local_paths,
+              out.materials.emplace_back());
+  }
+  return out;
+}
+} // namespace nwd

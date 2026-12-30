@@ -489,6 +489,7 @@ const T *plot_fields(const ObjectGraph &graph, Id owner) noexcept {
   auto *p = plot_record(graph, owner);
   return p ? std::get_if<T>(&p->fields) : nullptr;
 }
+struct LegacyElementCopy;
 struct ObjectGraph {
   std::vector<std::string> strings;
   std::vector<Object> objects;
@@ -505,6 +506,7 @@ struct ObjectGraph {
   std::vector<SchemaPropertyAttribute> schema_attributes; // in owner ID order
   std::vector<LegacyNodeRecord> legacy_nodes; // version0, associate by owner ID
   std::vector<PlotRecord> plot_records; // sparse, ordered by owner ID
+  std::vector<LegacyElementCopy> legacy_element_copies; // sorted by owner
 };
 struct Path {
   Id parent = none, object = none;
@@ -3751,12 +3753,40 @@ struct SavedItems {
            (item.parent == none ? 0u : items.at(item.parent).loaded_child_list());
   }
 };
+// Before version 34 a saved view copy owns either one node map or one
+// independent path set per material group. All selectors below are local.
+// Versions 3..32 also wrap the copy in a private compressed stream.
+struct ImplicitPathSet;
+struct OverridePathMap;
+struct LegacyElementCopy {
+  Id owner = none;
+  uint32_t version = 0;
+  std::optional<LegacyClashPath> partition;
+  std::vector<uint32_t> page_sizes;
+  int32_t terminator = -1;
+  uint64_t decoded_bytes = 0;
+  std::shared_ptr<const OverridePathMap> node_map;
+  std::vector<std::shared_ptr<const ImplicitPathSet>> material_sets;
+};
+const LegacyElementCopy *legacy_element_copy(const ObjectGraph &, Id) noexcept;
+struct SavedElementTargets {
+  // Model paths parallel to node_map->links or to each group's local IDs.
+  std::vector<Id> nodes;
+  std::vector<std::vector<Id>> materials;
+  bool complete = false;
+};
+// Supply the owning partition explicitly. Missing/ambiguous targets are none.
+// A nested partition must be resolved against its own scene first.
+SavedElementTargets resolve_saved_element_paths(const Model &, const SavedItems &,
+                                               Id record);
 // Saved viewpoint element (type 89). All IDs, including the returned
 // Appearance's material and asset, index SavedItems::objects.objects.
 // PathLink spans borrow the record's integers; no model binding is implied.
 struct SavedMaterialGroup {
   Id appearance = none;
-  std::span<const Id> path_links;
+  std::span<const Id> path_links; // empty for a private path set
+  const ImplicitPathSet *implicit_set = nullptr;
+  std::span<const Id> local_paths;
 };
 struct SavedMaterialSnapshot {
   std::vector<SavedMaterialGroup> groups;

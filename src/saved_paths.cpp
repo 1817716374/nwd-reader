@@ -37,6 +37,12 @@ SavedMaterialSnapshot saved_material_snapshot(const SavedItems &saved,
                       !o.integers.empty() && o.integers[0] < o.integers.size() &&
                       o.references.size() == size_t(o.integers[0]) + tail,
                   "saved material element fields");
+  const auto *local = legacy_element_copy(graph, record);
+  detail::require(
+      (version < 34) == bool(local) &&
+          (!local || (local->version == version && !local->node_map &&
+                      local->material_sets.size() == o.integers[0])),
+      "saved material path set count or version");
   SavedMaterialSnapshot result;
   result.groups.reserve(o.integers[0]);
   const bool valid = detail::material_groups(o, [&](Id i, auto links) {
@@ -44,7 +50,14 @@ SavedMaterialSnapshot saved_material_snapshot(const SavedItems &saved,
     if (ref.graph != 0 || ref.object >= graph.objects.size() ||
         graph.objects[ref.object].type != 55)
       return false;
-    result.groups.push_back({ref.object, links});
+    if (local) {
+      const auto *set = local->material_sets[i].get();
+      if (!set)
+        return false;
+      result.groups.push_back({ref.object, {}, set, links});
+    } else {
+      result.groups.push_back({ref.object, links, nullptr, {}});
+    }
     return true;
   });
   detail::require(valid, "saved material groups");

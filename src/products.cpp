@@ -7,6 +7,29 @@
 #include <map>
 #include <zlib.h>
 namespace nwd {
+namespace detail {
+void read_inline_path(Cursor &r, LegacyClashPath &out, uint64_t &budget) {
+  out.inline_size = r.read<int32_t>();
+  require(out.inline_size >= -1, "inline path size");
+  if (out.inline_size <= 0)
+    return;
+  const auto size = static_cast<uint32_t>(out.inline_size);
+  require(size <= 512 && size <= budget, "inline path limit");
+  budget -= size;
+  out.nodes.emplace_back();
+  if (size > 1) {
+    out.flags = r.u32();
+    require(!(out.flags & ~0x3ffu), "unknown inline path fields");
+    // Inline descriptors put terminal bounds before the node identities.
+    read_path_bounds(r, out.nodes.front(), out.flags);
+    for (Id i = 1; i < size; ++i) {
+      auto &node = out.nodes.emplace_back();
+      node.parent = i - 1;
+      read_path_identity(r, node, out.flags, budget);
+    }
+  }
+}
+} // namespace detail
 namespace {
 using namespace detail;
 using Unsupported = UnsupportedLayout;
@@ -390,25 +413,7 @@ LegacyClashPath early_path(Cursor &r, const LegacyClashMap *map,
   if (result_side)
     for (auto &x : out.fragment_bounds.emplace())
       x = r.read<double>();
-  out.inline_size = r.read<int32_t>();
-  require(out.inline_size >= -1, "legacy clash inline path size");
-  if (out.inline_size <= 0)
-    return out;
-  const auto size = static_cast<uint32_t>(out.inline_size);
-  require(size <= 512 && size <= budget, "legacy clash inline path limit");
-  budget -= size;
-  out.nodes.emplace_back();
-  if (size > 1) {
-    out.flags = r.u32();
-    require(!(out.flags & ~0x3ffu), "unknown inline clash path fields");
-    // Inline descriptors put terminal bounds before the node identities.
-    read_path_bounds(r, out.nodes.front(), out.flags);
-    for (Id i = 1; i < size; ++i) {
-      auto &node = out.nodes.emplace_back();
-      node.parent = i - 1;
-      read_path_identity(r, node, out.flags, budget);
-    }
-  }
+  read_inline_path(r, out, budget);
   return out;
 }
 void early_selection(Cursor &r, LegacyClashSelection &out,
@@ -809,7 +814,7 @@ void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
         s.redlines.push_back(redline(r, version, options));
       s.element_record_count = count(r, options.max_objects);
       for (uint32_t c = 0; c < s.element_record_count; ++c)
-        s.element_records.push_back(objects.object(r));
+        s.element_records.push_back(objects.element_record(r));
       break;
     case 1:
       s.animation_flags = r.u32();
