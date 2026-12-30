@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "utf8.hpp"
 #include "expat/nwd_expat_prefix.h"
 #define XML_STATIC 1
 #include "expat/lib/expat.h"
@@ -51,45 +52,6 @@ uint32_t zip_crc32(std::span<const uint8_t> bytes) {
     at += count;
   }
   return static_cast<uint32_t>(crc);
-}
-bool zip_valid_utf8(std::string_view value) {
-  size_t i = 0;
-  while (i < value.size()) {
-    const auto first = static_cast<uint8_t>(value[i]);
-    if (first <= 0x7f) {
-      ++i;
-      continue;
-    }
-    uint32_t codepoint = 0;
-    size_t count = 0;
-    if (first >= 0xc2 && first <= 0xdf) {
-      codepoint = first & 0x1f;
-      count = 1;
-    } else if (first >= 0xe0 && first <= 0xef) {
-      codepoint = first & 0x0f;
-      count = 2;
-    } else if (first >= 0xf0 && first <= 0xf4) {
-      codepoint = first & 0x07;
-      count = 3;
-    } else {
-      return false;
-    }
-    if (count > value.size() - i - 1)
-      return false;
-    for (size_t j = 1; j <= count; ++j) {
-      const auto byte = static_cast<uint8_t>(value[i + j]);
-      if ((byte & 0xc0) != 0x80)
-        return false;
-      codepoint = (codepoint << 6) | (byte & 0x3f);
-    }
-    if ((count == 2 && codepoint < 0x800) ||
-        (count == 3 && codepoint < 0x10000) ||
-        (codepoint >= 0xd800 && codepoint <= 0xdfff) ||
-        codepoint > 0x10ffff)
-      return false;
-    i += count + 1;
-  }
-  return true;
 }
 void zip_append_utf8(std::string &out, uint32_t cp) {
   if (cp <= 0x7f) {
@@ -171,7 +133,7 @@ zip_unicode_extra(std::span<const uint8_t> extra,
       }
       const std::string_view text(
           reinterpret_cast<const char *>(field.data() + 5), size - 5);
-      if (zip_valid_utf8(text)) {
+      if (detail::is_valid_utf8(text)) {
         if (result.text && *result.text != text)
           result.conflict = true;
         else
@@ -206,7 +168,7 @@ zip_decode_name(std::span<const uint8_t> raw_name, uint16_t flags,
   const std::string_view raw(reinterpret_cast<const char *>(raw_name.data()),
                              raw_name.size());
   if (flags & 0x0800) {
-    detail::require(zip_valid_utf8(raw), "invalid UTF-8 RCP ZIP filename");
+    detail::require(detail::is_valid_utf8(raw), "invalid UTF-8 RCP ZIP filename");
     return {std::string(raw), RcpTextEncoding::utf8_flag};
   }
   const auto central = zip_unicode_extra(central_extra, raw_name, 0x7075);
@@ -236,7 +198,7 @@ zip_decode_comment(std::span<const uint8_t> raw_comment, uint16_t flags,
                              : reinterpret_cast<const char *>(raw_comment.data());
   const std::string_view raw(raw_data, raw_comment.size());
   if (flags & 0x0800) {
-    detail::require(zip_valid_utf8(raw),
+    detail::require(detail::is_valid_utf8(raw),
                     "invalid UTF-8 RCP ZIP comment");
     return {std::string(raw), RcpTextEncoding::utf8_flag};
   }

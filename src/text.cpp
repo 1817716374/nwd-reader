@@ -66,9 +66,10 @@ std::optional<TextGeometryView> text_geometry(const Model &m,
   return describe_text(*v.special, resolve_graph_text_style(m, v));
 }
 std::optional<Matrix> text_local_matrix(const TextGeometryView &t) {
-  if (!t.transform)
+  const auto transform = t.effective_transform();
+  if (!transform)
     return {};
-  const auto &[scale, angle, axis] = *t.transform;
+  const auto &[scale, angle, axis] = *transform;
   if (!std::isfinite(scale[0]) || !std::isfinite(scale[1]) ||
       !std::isfinite(angle))
     return {};

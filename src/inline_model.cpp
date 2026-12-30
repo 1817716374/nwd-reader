@@ -1,5 +1,7 @@
 #include "geometry_stream.hpp"
 #include "fragment_order.hpp"
+#include "utf8.hpp"
+#include <nwd/text.hpp>
 #include <zlib.h>
 namespace nwd::detail {
 template <class T>
@@ -34,6 +36,58 @@ struct GeometryChecksum {
   void word(uint32_t v) {
     align(4);
     append(&v, sizeof(v));
+  }
+  bool string(std::optional<std::string_view> value) {
+    if (!value) {
+      word(UINT32_MAX);
+      return true;
+    }
+    // Keep the wire value in the graph. Do not guess a lossy conversion.
+    if (value->size() > 0x1000000 || value->find('\0') != value->npos ||
+        !is_valid_utf8(*value))
+      return false;
+    word(static_cast<uint32_t>(value->size()));
+    append(value->data(), value->size());
+    return true;
+  }
+  bool text(const TextGeometryView &view, Id style_id) {
+    const auto transform = view.effective_transform();
+    if (!transform || !string(view.text))
+      return false;
+    align(4);
+    append(transform->scale.data(), 2 * sizeof(float));
+    append(&transform->angle_radians, sizeof(float));
+    append(transform->axis.data(), 3 * sizeof(float));
+    append(view.bounds.data(), 6 * sizeof(float));
+    if (view.resolution.status == TextStyleStatus::null_style) {
+      word(0);
+      return true;
+    }
+    if (!view.style)
+      return false;
+    // A fresh runtime archive emits the style object, even for a shared
+    // source style. Its ID follows the leaf in the new archive.
+    const auto &style = *view.style;
+    word(style_id);
+    word(102);
+    if (!string(style.typeface))
+      return false;
+    align(8);
+    append(&style.font_height, sizeof(double));
+    word(static_cast<uint32_t>(style.point_size));
+    word(static_cast<uint32_t>(style.weight));
+    word(style.style_flags);
+    word(style.render_style);
+    return true;
+  }
+  uint32_t finish(std::span<const BillboardFields *const> parents) {
+    // The child is written first, followed by the innermost axes.
+    align(8);
+    for (auto it = parents.rbegin(); it != parents.rend(); ++it) {
+      append((*it)->up.data(), 3 * sizeof(double));
+      append((*it)->right.data(), 3 * sizeof(double));
+    }
+    return sum;
   }
   template <typename T>
   bool convert(const AttributeArray &a, unsigned components) {
@@ -105,13 +159,14 @@ primitive_checksum(const GeometryPrimitiveObject &p,
                    const GeometryCoordinateObject *coords,
                    const GeometryObjectArena &arena, const ObjectGraph &graph,
                    std::optional<InlineDisplayOptions> selected,
-                   InlineModelProjection::DisplayKeys *alternatives) {
+                   InlineModelProjection::DisplayKeys *alternatives,
+                   GeometryChecksum prefix = {}, Id root = 100,
+                   std::span<const BillboardFields *const> parents = {}) {
   if (p.type != 94 && p.type != 95 && p.type != 96)
     return {};
-  GeometryChecksum prefix;
-  prefix.word(100);
+  prefix.word(root);
   prefix.word(p.type);
-  Id next = 101;
+  Id next = root + 1;
   if (coords) {
     if (coords->quantization ||
         coords->values.size() != coords->indices.size() * 3)
@@ -172,8 +227,7 @@ primitive_checksum(const GeometryPrimitiveObject &p,
         sink.word(0); // no explicit array before stream 20
       }
     }
-    sink.align(8);
-    return sink.sum;
+    return sink.finish(parents);
   };
   if (selected || (!normals && !colors)) {
     const auto mode = selected.value_or(InlineDisplayOptions{});
@@ -210,6 +264,51 @@ primitive_checksum(const GeometryPrimitiveObject &p,
     return keys[0];
   return {};
 }
+// Use graph-owned leaves during parallel projection. Another worker may
+// still be building the corresponding Model::geometries entry.
+static std::optional<uint32_t>
+special_checksum(const Model &model, const ObjectGraph &graph, Id owner,
+                 std::optional<InlineDisplayOptions> selected,
+                 InlineModelProjection::DisplayKeys *alternatives) {
+  GeometryChecksum sink;
+  Id next = 100;
+  auto view = geometry_object_view(graph, owner);
+  std::vector<const BillboardFields *> parents;
+  while (view.special && view.special->type == 101) {
+    const auto *b = view.special->billboard.get();
+    if (!b || parents.size() >= 511 || parents.size() >= graph.objects.size())
+      return {};
+    parents.push_back(b);
+    sink.word(next++);
+    sink.word(101);
+    if (b->child.object == none) {
+      sink.word(0);
+      return sink.finish(parents);
+    }
+    view = billboard_child(view);
+  }
+  if (view.primitive)
+    return primitive_checksum(*view.primitive, view.coordinates,
+                              *graph.geometry_arena, graph, selected,
+                              alternatives, sink, next, parents);
+  if (!view.special)
+    return {};
+  const auto &g = *view.special;
+  sink.word(next++);
+  sink.word(g.type);
+  if (g.type == 103) {
+    const auto text = text_geometry(model, view);
+    if (!text || !sink.text(*text, next))
+      return {};
+  } else if (g.type == 104 || g.type == 105) {
+    sink.word(g.flags);
+    sink.append(g.parameters.data(), (g.type == 104 ? 10 : 13) * sizeof(float));
+  } else {
+    return {};
+  }
+  return sink.finish(parents);
+}
+
 void project_inline_model(Model &model, uint32_t version,
                           const Options &options) {
   require(version < 28 && model.inline_partition &&
@@ -343,14 +442,11 @@ void project_inline_model(Model &model, uint32_t version,
     if (special_geometry_type(type)) {
       const auto &g = owned(arena.special, binding.owner).data;
       model.geometries[binding.value] = g;
-      if (version < 5 && (type == 104 || type == 105)) {
-        // Root header, flags and 10 or 13 floats, padded to eight bytes.
-        std::array<uint32_t, 16> data{100, type, g.flags};
-        std::memcpy(data.data() + 3, g.parameters.data(),
-                    (type == 104 ? 10 : 13) * sizeof(float));
-        projection->runtime_checksums[binding.value] = static_cast<uint32_t>(
-            adler32(1, reinterpret_cast<const Bytef *>(data.data()),
-                    type == 104 ? 56 : 64));
+      if (version < 5) {
+        auto &keys = projection->display_checksums;
+        projection->runtime_checksums[binding.value] = special_checksum(
+            model, graph, binding.owner, options.inline_display,
+            keys.empty() ? nullptr : &keys[binding.value]);
       }
       return;
     }

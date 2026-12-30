@@ -39,13 +39,21 @@ struct TextGeometryView {
   // Geometry-local min XYZ, max XYZ. Do not apply transform again.
   std::array<float, 6> bounds{};
   bool has_bounds() const noexcept;
+  // Pre-103 readers discard the saved pair, retaining the constructor's
+  // unit scale and zero rotation. Keep the saved transform separate.
+  std::optional<TextTransform> effective_transform() const noexcept {
+    if (!transform && legacy_pair)
+      return TextTransform{};
+    return transform;
+  }
 };
 // Nullopt for non-text geometry. Pass the complete child view for graph-local
 // styles.
 std::optional<TextGeometryView> text_geometry(const Model &, const Geometry &);
 std::optional<TextGeometryView> text_geometry(const Model &,
                                               const GeometryObjectView &);
-// Column-major R * diag(sx, sy, 1). Nullopt for absent or invalid placement.
+// Column-major R * diag(sx, sy, 1). Identity for the legacy pair.
+// Nullopt for absent or invalid placement.
 std::optional<std::array<double, 16>>
 text_local_matrix(const TextGeometryView &);
 // Estimate the pre-transform layout rectangle [0,width] x [-height/4,height]
@@ -57,7 +65,7 @@ struct TextLayoutEstimate {
       0; // max box discrepancy / max absolute saved coordinate
 };
 // Nullopt for missing, singular or inconsistent data. The fit tests only the
-// saved scale/rotation model. An original shear is not generally recoverable.
+// effective scale/rotation model. An original shear is not generally recoverable.
 std::optional<TextLayoutEstimate>
 estimate_text_layout(const TextGeometryView &,
                      double max_relative_error = 1e-5);
