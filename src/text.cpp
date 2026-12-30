@@ -89,6 +89,49 @@ std::optional<Matrix> text_local_matrix(const TextGeometryView &t) {
       m[4 * col + row] *= scale[col];
   return m;
 }
+std::optional<TextLayoutEstimate>
+estimate_text_layout(const TextGeometryView &t, double max_relative_error) {
+  require(std::isfinite(max_relative_error) && max_relative_error >= 0,
+          "invalid text layout tolerance");
+  if (!t.has_bounds())
+    return {};
+  const auto matrix = text_local_matrix(t);
+  if (!matrix)
+    return {};
+  const auto &m = *matrix;
+  // A linear transform of a rectangle is centrally symmetric, as is its AABB.
+  // Project the centre onto the two orthogonal (possibly mirrored) columns.
+  double x = 0, y = 0, xx = 0, yy = 0, largest = 0;
+  for (unsigned i = 0; i < 3; ++i) {
+    const double a = t.bounds[i], b = t.bounds[i + 3], c = (a + b) * .5;
+    x += m[i] * c;
+    y += m[4 + i] * c;
+    xx += m[i] * m[i];
+    yy += m[4 + i] * m[4 + i];
+    largest = std::max({largest, std::abs(a), std::abs(b)});
+  }
+  if (xx == 0 || yy == 0)
+    return {};
+  TextLayoutEstimate result;
+  result.width = 2 * x / xx;
+  result.height = (8. / 3.) * y / yy;
+  if (result.width < 0 || result.height < 0)
+    return {};
+  double error = 0;
+  for (unsigned i = 0; i < 3; ++i) {
+    const double u = m[i] * result.width, v = m[i + 4] * result.height;
+    result.baseline_end[i] = u;
+    const double lo = std::min(0., u) + std::min(-.25 * v, v);
+    const double hi = std::max(0., u) + std::max(-.25 * v, v);
+    error = std::max(
+        {error, std::abs(t.bounds[i] - lo), std::abs(t.bounds[i + 3] - hi)});
+  }
+  if (largest > 0)
+    result.relative_error = error / largest;
+  if (result.relative_error > max_relative_error)
+    return {};
+  return result;
+}
 std::optional<Matrix> project_text_matrix(const Project &p, Id node,
                                           Id instance) {
   const auto &n = p.nodes.at(node);

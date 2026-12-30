@@ -1,6 +1,7 @@
 #pragma once
 #include <nwd/reader.hpp>
 namespace nwd {
+enum class TextGlyphMode { polygons, lines, unknown };
 // Views borrow the geometry, graph and strings. Keep their owners alive.
 struct TextStyleView {
   std::optional<std::string_view> typeface;
@@ -10,7 +11,16 @@ struct TextStyleView {
   bool italic() const noexcept { return (style_flags & 1) != 0; }
   bool underline() const noexcept { return (style_flags & 2) != 0; }
   bool strikeout() const noexcept { return (style_flags & 4) != 0; }
-  bool filled() const noexcept { return render_style == 0; }
+  TextGlyphMode glyph_mode() const noexcept {
+    if (render_style == 0)
+      return TextGlyphMode::polygons;
+    if (render_style == 1)
+      return TextGlyphMode::lines;
+    return TextGlyphMode::unknown;
+  }
+  bool filled() const noexcept {
+    return glyph_mode() == TextGlyphMode::polygons;
+  }
 };
 // Nullopt for a null ID or another class. Invalid indices/layouts throw.
 std::optional<TextStyleView> text_style_fields(const ObjectGraph &, Id);
@@ -38,6 +48,19 @@ std::optional<TextGeometryView> text_geometry(const Model &,
 // Column-major R * diag(sx, sy, 1). Nullopt for absent or invalid placement.
 std::optional<std::array<double, 16>>
 text_local_matrix(const TextGeometryView &);
+// Estimate the pre-transform layout rectangle [0,width] x [-height/4,height]
+// from a saved box. This is not the font height or a glyph outline.
+struct TextLayoutEstimate {
+  double width = 0, height = 0;
+  std::array<double, 3> baseline_end{}; // geometry-local, measured from (0,0,0)
+  double relative_error =
+      0; // max box discrepancy / max absolute saved coordinate
+};
+// Nullopt for missing, singular or inconsistent data. The fit tests only the
+// saved scale/rotation model. An original shear is not generally recoverable.
+std::optional<TextLayoutEstimate>
+estimate_text_layout(const TextGeometryView &,
+                     double max_relative_error = 1e-5);
 // Direct text occurrences only. Includes project_world_matrix (metres) and
 // propagates its errors. Does not infer view-dependent billboard placement.
 std::optional<std::array<double, 16>> project_text_matrix(const Project &,

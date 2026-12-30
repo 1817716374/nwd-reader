@@ -454,9 +454,9 @@ NWF diagnostics score the bit 16 path box first and use the node box for bit 32 
 
 **Billboard 子几何 / Billboard child geometry**
 
-类型 101 的 `geometry.billboard` 保存子几何引用、向上向量 `up` 和向右向量 `right`。库保留原始双精度值，不根据相机生成朝向。子几何可能为空、嵌套或被多个对象共享。下面的视图借用源数据，使用时需保持模型或独立记录存活。
+类型 101 的 `geometry.billboard` 保存子几何引用、向上向量 `up` 和向右向量 `right`。库保留原始双精度值，按需计算朝向。子几何可能为空、嵌套或被多个对象共享。下面的视图借用源数据，使用时需保持模型或独立记录存活。
 
-Type 101 stores a nullable child geometry and two double-precision vectors, `up` and `right`. These are the saved values. The library does not compute a camera-facing transform. Keep the model or standalone record alive while using borrowed views.
+Type 101 stores a nullable child geometry and two double-precision vectors, `up` and `right`. These are the saved values. Camera placement is an optional query. Keep the model or standalone record alive while using borrowed views.
 
 ```cpp
 if (geometry.billboard) {
@@ -478,6 +478,28 @@ if (geometry.billboard) {
 `geometry_object_view(graph, owner)` 可直接访问共享对象。使用 `decode_billboard_record(bytes, version, compression, shared_nodes, schemas)` 单独解码几何页内的一条完整记录时，`shared_nodes` 表示文字样式使用共享表。嵌套的外部几何仍由工程加载器解析，记录归属的几何编号指向该页的外层 Billboard。
 
 Use `geometry_object_view(graph, owner)` for a shared object. For a standalone page record, call `decode_billboard_record(bytes, version, compression, shared_nodes, schemas)`. The Boolean selects shared text styles. For an external descriptor nested in a page, the project loader reports the enclosing billboard’s geometry ID.
+
+**按相机定位 / Camera-dependent placement**
+
+```cpp
+#include <nwd/billboard.hpp>
+
+std::optional<nwd::BillboardOccurrence>
+locate(const nwd::Project &project, nwd::Id node, nwd::Id instance,
+       const nwd::CurrentView &project_view) {
+  if (!(project_view.parts & 1))
+    return std::nullopt;
+  return nwd::project_billboard(project, node, instance, project_view.camera);
+}
+```
+
+相机和几何已经在同一局部坐标系时，用 `billboard_placement(fields, billboard_view_axes(camera))`。传入项目相机时，`project_billboard` 会把观察方向和相机上方向变换到实例局部坐标，计算右向量和绕局部原点的旋转。若视线与 Billboard 竖轴平行，则改用相机上方向。缺少相机时请保留原记录。非单位的保存向量、不可逆或非仿射的项目定位会抛出异常。
+
+`child` 指向直接子项，`leaf` 指向末级对象。按简单图元遍历规则，嵌套 Billboard 只在最外层应用一次相机旋转。`child_to_world` 把子几何坐标转换成项目米制坐标。文字子项的包围盒可直接使用此矩阵，字形坐标还要先应用文字局部矩阵。返回视图借用项目数据。
+
+Use `billboard_placement(fields, billboard_view_axes(camera))` for a camera in geometry coordinates. For a project camera, `project_billboard` maps its forward and up directions into instance space. The target right vector uses the camera up direction when the line of sight is parallel to the saved up axis. Invalid saved unit vectors and singular or projective placements throw. Skip placement when no camera is available.
+
+The borrowed result preserves the direct child and terminal leaf. Simple primitive traversal applies the outer camera rotation once across nested wrappers. `child_to_world` maps the child geometry to project metres. For text, apply it directly to the saved bounds and compose it with the text-local matrix for glyph coordinates.
 
 **二维图纸 / 2D drawings**
 
@@ -925,7 +947,11 @@ std::optional<std::string_view> text_font(const nwd::Model &model,
 
 For type 103 text, pass the geometry or the full billboard child view to keep graph-local style IDs in scope. The borrowed text and typeface distinguish null from empty strings. Check `resolution` for missing or mismatched styles. Type 102 styles expose the saved font height, point size, weight, italic, underline, strikeout, raw flags and render style.
 
-From wire version 103, the column-major local matrix applies XY scale followed by axis-angle rotation in radians. For direct text instances, `project_text_matrix` includes placement in metres and propagates project placement errors. Earlier records expose a raw pair and bounds without a local matrix. Apply only `project_world_matrix` to the saved geometry-local bounds. The API does not synthesize glyphs or camera-facing billboard transforms.
+From wire version 103, the column-major local matrix applies XY scale followed by axis-angle rotation in radians. For direct text instances, `project_text_matrix` includes placement in metres and propagates project placement errors. Earlier records expose a raw pair and bounds without a local matrix. Apply only `project_world_matrix` to the saved geometry-local bounds. The text query does not synthesize glyphs. For billboard children, use the separate billboard placement query.
+
+样式的 `glyph_mode()` 区分填充多边形、线段和未知值，`render_style` 保留原始编号。写入器按字形产生的图元计数，读取时沿用 `Instance::primitive_count`。`estimate_text_layout(*text)` 按基线下方预留四分之一高度的规则估算变换前的排版宽高，另给出几何局部坐标下的基线终点。排版高度与字体高度可能不同。可用 `relative_error` 检查回算包围盒的误差，缺少变换、缩放为零或误差超限时返回空值。
+
+`glyph_mode()` reports polygons, lines or an unknown saved mode. The writer counts generated glyph primitives. Use the stored instance count. `estimate_text_layout(*text)` estimates layout width and height before placement, assuming a quarter-height allowance below the baseline. It also returns the baseline endpoint in geometry coordinates and the relative box reconstruction error. The result is empty for missing transforms, zero scale or an inconsistent fit. A matching box alone cannot establish original font metrics or rule out shear.
 
 ### 实例与几何图元 / Fragments and primitives
 
