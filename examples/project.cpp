@@ -72,6 +72,29 @@ static int run(const std::filesystem::path &file) {
     options.appearance_recovery = nwd::NwfAppearanceRecovery::inspect;
     options.index_nwf_paths = true;
     auto project = nwd::load_project(file, options);
+    size_t available = 0, ambiguous = 0, unresolved = 0;
+    for (const auto &use : project.texture_uses) {
+      if (use.thumbnail || !use.enabled_path)
+        continue;
+      if (use.count > 1) {
+        ++ambiguous;
+        continue;
+      }
+      // A URI can have both a saved embedded slot and a generated request.
+      const auto id = use.count ? project.texture_targets.at(use.first)
+                                : use.request;
+      if (id == nwd::none)
+        continue; // no file and no request, e.g. an empty URI
+      const auto &texture = project.textures.at(id);
+      if (texture.bytes)
+        ++available;
+      else
+        ++unresolved;
+    }
+    if (!project.texture_uses.empty())
+      std::cout << "Enabled material URIs with bytes " << available
+                << ", ambiguous " << ambiguous << ", unavailable "
+                << unresolved << '\n';
     const nwd::PathDictionaryIndex dictionaries(project);
     for (const auto &binding : project.product_bindings) {
       if (binding.kind != nwd::ProductBindingKind::property_override ||

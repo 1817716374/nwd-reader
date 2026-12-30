@@ -5133,6 +5133,17 @@ struct TextureFile {
   // Index in Asset::files. Embedded-only entries and generated URI requests
   // have no file slot. Equal paths may have distinct slots within one asset.
   Id asset_file = none;
+  // Embedded slot providing the bytes, including unique alias matches.
+  Id embedded_file = none;
+};
+// One string value in AssetGraph::description.uris. Indices are local to
+// this asset, except for request and the range into Project::texture_targets.
+struct AssetTextureUse {
+  Id source = none, model = none, asset = none;
+  Id owner = none, parameter = none, ordinal = none;
+  Id first = 0, count = 0; // saved candidates, in original file order
+  Id request = none; // generated URI request in Project::textures, if any
+  bool thumbnail = false, reachable = false, enabled_path = false;
 };
 enum class PresenterResourceOwnerKind : uint8_t {
   background,
@@ -5246,6 +5257,9 @@ struct Project {
   std::vector<PlotResourceFile> plot_resources;
   std::vector<PlotLinkIssue> plot_link_issues;
   std::vector<DwfxOccurrence> dwfx_sheets;
+  // Present when texture collection is enabled. Equal aliases share ranges.
+  std::vector<AssetTextureUse> texture_uses;
+  std::vector<Id> texture_targets; // indices into textures
 };
 // One dictionary lookup in one source layer. A hit with an empty list
 // explicitly clears that value. Different blocks are never merged by name.

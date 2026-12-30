@@ -919,6 +919,27 @@ Call `auto graph = nwd::asset_graph(asset);` once per shared version 2 JSON asse
 
 `graph.uris[i]` corresponds to `graph.description.uris[i]`. The latter's `owner`, `parameter` and `ordinal` identify the property value. Matches use exact nonempty aliases within one asset and retain all duplicates. Use `match.first` and `match.count` to select entries in `graph.candidates`, then index `graph.files` by each entry. Exactly one of `file` and `embedded` indexes `asset.files` or `asset.embedded_files`, respectively. For external slots, check `TextureFile::status` for actual availability.
 
+#### 项目纹理关联 / Project texture bindings
+
+启用 `ProjectOptions::load_textures` 后，`project.texture_uses` 为每个 JSON URI 字符串保留一条记录，包括空串、预览和未启用的引用。用 `source/model/asset` 定位共享资产，再用 `owner/parameter/ordinal` 定位该图中的属性值。`reachable` 和 `enabled_path` 只描述从根节点出发的路径。资产是否被当前实例选中还会影响 `TextureFile::active`。根缺失或没有 URI 信息时，文件检查采取保守策略。
+
+With `ProjectOptions::load_textures` enabled, `project.texture_uses` retains one entry per JSON URI string, including empty strings, previews and disabled references. Locate the shared asset by `source/model/asset` and its property value by `owner/parameter/ordinal`. The `reachable` and `enabled_path` flags describe graph paths from roots. Instance selection also affects `TextureFile::active`. File checks remain conservative for missing roots or absent URI information.
+
+```cpp
+for (const auto &use : project.texture_uses) {
+    if (use.thumbnail || !use.enabled_path) continue;
+    for (nwd::Id i = 0; i < use.count; ++i) {
+        auto id = project.texture_targets.at(use.first + i);
+        const auto &file = project.textures.at(id);
+        // Inspect each candidate's status, bytes, asset_file and embedded_file.
+    }
+}
+```
+
+同名候选共享区间，按原文件顺序排列。`count > 1` 表示有歧义。`request` 非空时直接索引 `project.textures`，表示没有同名外部槽时生成的请求，可能与内嵌候选共用数据。`embedded_file` 索引 `asset.embedded_files`。多个内嵌项匹配同一请求时返回 `ambiguous_embedded`，不自动选择。外部路径为空时保留空值。
+
+Equal aliases share a range of candidates in saved order. A `count` above one indicates ambiguity. When present (`request != nwd::none`), `request` directly indexes `project.textures` for a generated request without a matching external slot. It can share bytes with an embedded candidate. `embedded_file` indexes `asset.embedded_files`. Multiple embedded matches yield `ambiguous_embedded` without picking a payload. Empty external paths stay empty.
+
 ### 旧式 Protein 资产
 
 `Asset.protein` 存在时表示原始 Protein 对象图，此时不要调用只接受 JSON 资产的 `describe_asset()`。`record_graph` 存在时拥有共享图；否则 `graph` 索引所属 `Model.graphs`。`object` 标明资产根，不同根可以共享子资产或形成循环。

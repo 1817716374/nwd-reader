@@ -1,4 +1,5 @@
 #include "geometry_stream.hpp"
+#include "asset_textures.hpp"
 #include "nwd/studio.hpp"
 #include "studio_points.hpp"
 #include "dwfx_cache.hpp"
@@ -4002,89 +4003,53 @@ class Loader {
           }
           continue;
         }
-        AssetDescription desc;
+        AssetGraph graph;
         try {
-          desc = describe_asset(a);
+          if (!a.json.empty())
+            graph = asset_graph(a, options.reader.max_objects);
         } catch (const Error &e) {
           if (active)
             missing(e.what());
-        }
-        auto preview = [&](const std::string &alias) {
-          bool found = false;
-          for (const auto &u : desc.uris)
-            if (u.value == alias) {
-              if (!u.thumbnail)
-                return false;
-              found = true;
-            }
-          return found;
-        };
-        std::vector<std::pair<std::string, std::string>> files = a.files;
-        // URI-only resources also need an explicit availability result.
-        for (const auto &u : desc.uris)
-          if (!u.thumbnail && !u.value.empty() &&
-              std::none_of(files.begin(), files.end(),
-                           [&](const auto &f) { return f.first == u.value; }))
-            files.emplace_back(u.value, u.value);
-        for (const auto &f : a.embedded_files) {
-          TextureFile t;
-          t.source = sid;
-          t.model = mid;
-          t.asset = aid;
-          t.alias = f.name;
-          t.active = active;
-          t.thumbnail = preview(f.name);
-          t.status = "embedded";
-          if (s.scene)
-            t.bytes = {s.scene, &f.bytes};
           else
-            t.bytes = {s.nwf, &f.bytes};
-          out.textures.push_back(std::move(t));
+            out.warnings.push_back(std::string("inactive JSON asset: ") +
+                                   e.what());
         }
-        size_t file_number = 0;
-        for (const auto &[alias, stored] : files) {
-          const unsigned mode = file_number < a.files.size() ? 1u : 2u;
-          TextureFile t;
-          if (mode == 1) {
-            require(file_number < none, "asset file index overflow");
-            t.asset_file = static_cast<Id>(file_number);
-          }
-          ++file_number;
-          t.source = sid;
-          t.model = mid;
-          t.asset = aid;
-          t.alias = alias;
-          t.active = active;
-          t.thumbnail = preview(alias);
-          t.requested_path = mode == 1 ? stored : alias;
-          const auto &requested = t.requested_path;
-          auto embedded =
-              std::find_if(a.embedded_files.begin(), a.embedded_files.end(),
-                           [&](const auto &f) {
-                             return f.name == requested || f.name == alias;
-                           });
-          if (embedded != a.embedded_files.end()) {
-            t.status = "embedded_alias";
+        const size_t first = out.textures.size();
+        append_asset_textures(out, sid, mid, aid, a, graph, active,
+                              options.reader.max_objects);
+        for (auto &t : std::span(out.textures).subspan(first)) {
+          if (t.embedded_file != none) {
+            const auto &bytes = a.embedded_files[t.embedded_file].bytes;
             if (s.scene)
-              t.bytes = {s.scene, &embedded->bytes};
+              t.bytes = {s.scene, &bytes};
             else
-              t.bytes = {s.nwf, &embedded->bytes};
-          } else {
-            t.reference = file_reference(sid, requested, mode);
-            t.status = t.reference->status;
-            t.resolved_path = t.reference->file;
-            try {
-              t.bytes = reference_bytes(*t.reference);
-            } catch (const std::exception &e) {
-              t.status = "resource_read_error";
-              if (t.active && !t.thumbnail)
-                missing("texture resource read failed: " + requested + ": " +
-                        e.what());
-            }
-            if (!t.bytes && t.active && !t.thumbnail)
-              missing("texture " + t.status + ": " + requested);
+              t.bytes = {s.nwf, &bytes};
+            continue;
           }
-          out.textures.push_back(std::move(t));
+          const auto &requested = t.requested_path;
+          if (t.status == "ambiguous_embedded") {
+            const auto msg = "ambiguous embedded texture: " + t.alias +
+                             " (" + requested + ")";
+            if (t.active && !t.thumbnail)
+              missing(msg);
+            else
+              out.warnings.push_back(msg);
+            continue;
+          }
+          t.reference =
+              file_reference(sid, requested, t.asset_file == none ? 2u : 1u);
+          t.status = t.reference->status;
+          t.resolved_path = t.reference->file;
+          try {
+            t.bytes = reference_bytes(*t.reference);
+          } catch (const std::exception &e) {
+            t.status = "resource_read_error";
+            if (t.active && !t.thumbnail)
+              missing("texture resource read failed: " + requested + ": " +
+                      e.what());
+          }
+          if (!t.bytes && t.active && !t.thumbnail)
+            missing("texture " + t.status + ": " + requested);
         }
       }
     };
