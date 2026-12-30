@@ -39,7 +39,35 @@ Vector linear(const std::array<double, 16> &m, const Vector &v) {
   finite(out);
   return out;
 }
+SurfaceFrame fit_frame(SurfaceFrame out, const Vector &y, const Vector &z) {
+  const auto product = cross(out.x, y);
+  out.z = unit(product);
+  out.y = unit(cross(out.z, out.x));
+  const double sign = dot(product, z);
+  if (!std::isfinite(sign))
+    throw Error("surface frame: handedness overflow");
+  if (sign < 0)
+    for (double &x : out.z)
+      x = -x;
+  return out;
+}
 } // namespace
+
+SurfaceFrame loaded_grid_frame(const GridSystem &system) {
+  const auto &v = system.frame;
+  SurfaceFrame out;
+  out.location = {v[0], v[1], v[2]};
+  out.x = {v[3], v[4], v[5]};
+  const Vector y{v[6], v[7], v[8]}, hint{v[9], v[10], v[11]};
+  finite(out.location);
+  finite(out.x);
+  finite(y);
+  finite(hint);
+  out = fit_frame(out, y, hint);
+  if (!dot(out.y, out.y) || !dot(out.z, out.z))
+    throw Error("grid frame: degenerate axes");
+  return out;
+}
 
 SurfaceFrame loaded_clip_frame(const ClipPlaneFrame &raw) {
   finite(raw.location);
@@ -96,12 +124,6 @@ SurfaceFrame transformed_surface_frame(const SurfaceFrame &source,
   out.x = unit(linear(m, source.x));
   const auto transformed_y = unit(linear(m, source.y));
   const auto transformed_z = unit(linear(m, source.z));
-  const auto product = cross(out.x, transformed_y);
-  out.z = unit(product);
-  out.y = unit(cross(out.z, out.x));
-  if (dot(product, transformed_z) < 0)
-    for (double &x : out.z)
-      x = -x;
-  return out;
+  return fit_frame(out, transformed_y, transformed_z);
 }
 } // namespace nwd::detail

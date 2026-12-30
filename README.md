@@ -1606,6 +1606,46 @@ Choose the loading profile explicitly. `native2017` copies saved directions, whi
 
 `NwfData.texture_spaces` 返回盒形、平面、圆柱、球形和显式 UV 映射。向量、旋转和方向枚举保持序列化顺序，`parameters_present` 指明文件是否保存了参数。`Project.texture_space_assignments` 将记录关联到模型路径；通过 `owner` 找到所属 NWF，再以 `record` 访问记录。`node_scope` 表示共享节点赋值，可用 `path_reference()` 获取 graph/object 身份。这是赋值记录接口，多层映射覆盖的最终优先级由调用方处理。
 
+### 轴网和楼层 / Grids and levels
+
+对 `Document::read_products()` 返回的每个块，可按活动轴网和局部标高提取穿过该层的轴线段中点。示例跳过未知边界和无效曲线。返回点沿用源文件坐标和单位，导入引用时还需应用该次引用的变换。
+
+For each block from `Document::read_products()`, this example finds segment midpoints on the preferred level of the active grid at a local elevation. It skips unknown limits and invalid curves. Points use the source document's coordinates and units. Apply the occurrence transform separately for a referenced model.
+
+```cpp
+#include <nwd/grid.hpp>
+
+template <class Emit>
+void grid_midpoints(const nwd::ProductBlock& block, double height, Emit emit) {
+    if (block.status != nwd::ProductStatus::decoded) return;
+    const auto* grids = std::get_if<nwd::Grids>(&block.value);
+    if (!grids) return;
+    const auto id = nwd::grid_active_system(*grids);
+    if (id == nwd::none) return;
+    const auto& system = grids->systems[id];
+    nwd::GridSystemView view(system);
+    const auto level = view.levels_at(height).preferred();
+    if (level == nwd::none) return;
+    for (const auto& line : system.lines) {
+        if (!nwd::grid_cuts_level(line, system.levels[level]).value_or(false))
+            continue;
+        for (const auto& segment : line.segments)
+            if (auto curve = nwd::grid_curve(segment))
+                emit(id, level, line.label, view.point_at(level, curve->midpoint()));
+    }
+}
+```
+
+- `GridSystemView` 借用不可变的系统，保留原始 X，根据 X、Y 重建竖直方向。第四组数只用于判断镜像，有些文件会重复写入 Y。无效坐标系或非有限标高会抛出 `nwd::Error`。
+- `levels_at` 按文件顺序找首个严格高于查询值的楼层。`preferred()` 优先取其前一层，同标高连续出现时取最后一个。如查询点低于全部楼层，则取首层。已排序时使用二分查找。
+- `grid_vertical_extents` 解码轴线的局部标高上下界。类型 0 包含端点，1 排除端点，2 表示无界。未知类型下 `grid_cuts_level` 返回 `std::nullopt`。系统、轴线和楼层的 `label_is_null` 区分空值与空字符串。
+- `grid_curve` 保留原始点，直线按距离参数化，圆弧按相对于起始半径的逆时针弧度参数化。半径取自起点，终点只决定方向。起终点重合时不推断整圆。
+- `grid_render_mode` 返回上下层、上层、下层、全部、锁定或未知。流版本 401 前默认显示上下层，非空列表默认选择首个系统及首个锁定层。显式负索引和越界索引返回 `nwd::none`。
+
+Keep the system alive and unchanged while using `GridSystemView`. It preserves X, fits the vertical axis from X and Y, and uses the fourth vector only for handedness. Some files repeat Y there. Invalid frames and nonfinite elevations throw `nwd::Error`. Level lookup uses the first strictly higher entry in file order, with binary search on sorted levels. The preferred level is the preceding entry, including the last equal elevation, or the first entry if below all levels.
+
+Limit codes 0, 1 and 2 mean closed, open and unbounded. Unknown codes give an indeterminate cut result. `label_is_null` distinguishes null from empty labels. Lines use distance. Arcs use counterclockwise radians from the start radius, with the end supplying direction only. Coincident endpoints do not imply a full turn. Before stream version 401 the mode defaults to above and below, and active system and locked level default to the first entry when available. Explicit invalid indices resolve to `nwd::none`.
+
 ## 支持范围与错误处理
 
 产品数据通过 `Document::read_products()` 单独读取，也可设置 `Options.products = true`，从 `Scene.products` 或 `ProjectSource.products` 获取。它默认关闭，便于只读取模型数据的调用方控制耗时与内存。

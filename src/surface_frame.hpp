@@ -12,6 +12,8 @@ SurfaceFrame loaded_clip_frame(const ClipPlaneFrame &);
 // its raw length; origin is distance*normal, X/Y follow native axis selection.
 // Caller handles alignment0, which skips geometry loading altogether.
 SurfaceFrame loaded_legacy_clip_frame(const LegacyClipPlane &);
+// Origin, X, Y, handedness hint. Some writers repeat Y in the last slot.
+SurfaceFrame loaded_grid_frame(const GridSystem &);
 // Affine frame propagation: preserves transformed X, reconstructs Y/Z and the
 // handedness implied by transformed source axes. Does not change clip state,
 // alignment, box settings, or infer a document/world placement.

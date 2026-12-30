@@ -4048,20 +4048,23 @@ struct GridSegment {
 };
 struct GridLine {
   std::string label;
-  std::array<double, 2> parameters{}; // serialized line extent parameters
-  std::array<uint8_t, 2> flags{};
+  std::array<double, 2> parameters{}; // local minimum and maximum elevations
+  std::array<uint8_t, 2> flags{}; // lower/upper limit types (see grid.hpp)
   std::vector<GridSegment> segments;
+  bool label_is_null = false;
 };
 struct GridLevel {
   std::string label;
   double elevation = 0;
+  bool label_is_null = false;
 };
 struct GridSystem {
   std::string label;
-  std::array<double, 12> frame{}; // four source 3-vectors; no normalization
+  std::array<double, 12> frame{}; // raw origin, X, Y, handedness hint
   std::vector<GridLine> lines;
   std::vector<GridLevel> levels;
   std::optional<int32_t> locked_level;
+  bool label_is_null = false;
 };
 struct Grids {
   std::vector<GridSystem> systems;

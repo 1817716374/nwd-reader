@@ -1572,12 +1572,12 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     };
     for (auto n = grid_count(); n; --n) {
       auto &s = v.systems.emplace_back();
-      s.label = r.string();
+      s.label = r.string(&s.label_is_null);
       for (auto &x : s.frame)
         x = r.read<double>();
       for (auto c = grid_count(); c; --c) {
         auto &l = s.lines.emplace_back();
-        l.label = r.string();
+        l.label = r.string(&l.label_is_null);
         for (auto &x : l.parameters)
           x = r.read<double>();
         for (auto &x : l.flags)
@@ -1597,7 +1597,7 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
       }
       for (auto c = grid_count(); c; --c) {
         auto &level = s.levels.emplace_back();
-        level.label = r.string();
+        level.label = r.string(&level.label_is_null);
         level.elevation = r.read<double>();
       }
       if (version >= 401)
