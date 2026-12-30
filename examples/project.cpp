@@ -29,6 +29,37 @@ static const char *content_status(
   }
   return "unknown";
 }
+// Query each shared asset once, even if several occurrences select it.
+static void inspect_assets(const nwd::Model &model) {
+  size_t count = 0, nodes = 0, roles = 0, files = 0, embedded = 0;
+  for (const auto &asset : model.assets) {
+    if (asset.json.empty() || asset.protein)
+      continue;
+    const auto graph = nwd::asset_graph(asset);
+    ++count;
+    nodes += graph.nodes.size();
+    for (size_t i = 0; i < graph.uris.size(); ++i) {
+      const auto &uri = graph.description.uris[i];
+      if (uri.thumbnail || uri.value.empty() ||
+          !graph.nodes.at(uri.owner).enabled_path)
+        continue;
+      ++roles;
+      const auto &match = graph.uris[i];
+      if (match.count != 1)
+        continue;
+      const auto slot = graph.candidates.at(match.first);
+      const auto &target = graph.files.at(slot);
+      if (target.file != nwd::none)
+        ++files; // Match TextureFile::asset_file within this asset.
+      else
+        ++embedded; // Read asset.embedded_files.at(target.embedded).bytes.
+    }
+  }
+  if (count)
+    std::cout << "JSON assets " << count << ", nodes " << nodes
+              << ", nonempty texture URIs " << roles << ", file slots "
+              << files << ", embedded matches " << embedded << '\n';
+}
 static int run(const std::filesystem::path &file) {
   try {
     nwd::ProjectOptions options;
@@ -105,6 +136,8 @@ static int run(const std::filesystem::path &file) {
                 << ", accepted " << options.accept_studio_bounds << '\n';
     // Inspect each source once, even if the project places it many times.
     for (const auto &source : project.sources) {
+      if (source.nwf)
+        inspect_assets(source.nwf->appearance_values);
       if (!source.scene)
         continue;
       const auto &scene = *source.scene;
@@ -119,6 +152,7 @@ static int run(const std::filesystem::path &file) {
         }
       };
       for (const auto &model : scene.models) {
+        inspect_assets(model);
         for (const auto &geometry : model.geometries) {
           if (!geometry.billboard)
             continue;
@@ -197,10 +231,6 @@ static int run(const std::filesystem::path &file) {
               if (fields.ui_name && *fields.ui_name != nwd::none)
                 std::cout << ": " << graph.strings.at(*fields.ui_name);
               std::cout << '\n';
-            } else {
-              const auto graph = nwd::describe_asset(asset);
-              std::cout << graph.nodes.size() << " asset nodes, "
-                        << graph.uris.size() << " URIs\n";
             }
           }
         }

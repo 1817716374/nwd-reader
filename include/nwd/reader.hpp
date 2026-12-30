@@ -1163,14 +1163,26 @@ struct AssetParameter {
   std::string category, name, values_json;
   std::vector<std::string> connections;
   bool connections_enabled = true;
+  std::optional<std::string> units; // present empty strings remain distinct
+  bool has_connection_flag = false;
+};
+struct AssetPropertyExtra {
+  std::string category;
+  std::optional<std::string> name; // absent for a non-object category
+  std::string json;
 };
 struct AssetNode {
   std::string id, definition, name;
   std::vector<AssetParameter> parameters;
+  std::optional<std::string> instance_identifier;
+  using Labels = std::variant<std::monostate, std::string, std::vector<std::string>>;
+  Labels keywords, categories;
+  std::vector<AssetPropertyExtra> extra;
 };
 struct AssetUri {
   std::string node, property, value;
   bool thumbnail = false;
+  Id owner = none, parameter = none, ordinal = none;
 };
 struct AssetDescription {
   std::vector<std::string> roots;
@@ -1178,6 +1190,35 @@ struct AssetDescription {
   std::vector<AssetUri> uris;
 };
 AssetDescription describe_asset(const Asset &);
+struct AssetConnection {
+  Id owner = none, parameter = none, ordinal = none;
+  Id target = none; // exact material ID in description.nodes, none if missing
+  bool enabled = false;
+};
+struct AssetNodeLinks {
+  Id first = 0, count = 0; // outgoing connections
+  bool reachable = false, enabled_path = false; // from any userassets root
+};
+struct AssetFileSlot {
+  // Exactly one index is set, into Asset::files or Asset::embedded_files.
+  Id file = none, embedded = none;
+};
+struct AssetUriMatch {
+  enum class Status { empty, missing, external, embedded, ambiguous };
+  Status status = Status::empty;
+  Id first = 0, count = 0; // range in AssetGraph::candidates
+};
+struct AssetGraph {
+  AssetDescription description;
+  std::vector<Id> roots; // parallel to description.roots, none if missing
+  std::vector<AssetNodeLinks> nodes; // parallel to description.nodes
+  std::vector<AssetConnection> connections;
+  std::vector<AssetFileSlot> files; // original interleaved file order
+  std::vector<Id> candidates; // indices into files, shared for equal aliases
+  std::vector<AssetUriMatch> uris; // parallel to description.uris
+};
+// Structural links only. An external file match does not imply a usable path.
+AssetGraph asset_graph(const Asset &, uint64_t max_records = 4000000);
 struct ProteinConnection {
   Id owner = none, property = none, ordinal = none, target = none;
   Id native_ordinal = none; // null saved entries are absent from native vector

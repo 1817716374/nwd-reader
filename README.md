@@ -301,7 +301,7 @@ cmake --build build-examples --config Release --parallel
 | `loaded_appearance()` | 查询引用实例经过各层 NWF 默认外观、重置及路径组处理后的永久外观 |
 | `effective_appearance()` | 兼容查询，取最后显式指定材质的路径组或基础外观 |
 | `saved_material_snapshot()` / `saved_appearance()` | 读取视点材质组、原始路径、默认外观和对象图引用 |
-| `describe_asset()` | 获取材质资产节点、参数、连接和纹理 URI |
+| `describe_asset()` / `asset_graph()` | 获取材质节点、参数、连接、纹理 URI 与文件槽位 |
 | `Scene.schemas` / `Model.schema_references` | 共享字段定义及分区引用 |
 | `NwfData.option_values` / `NwfReference.cache_plugins` | 缓存插件配置、嵌套选项及枚举对象 |
 | `Project.textures` | 获取纹理归属、路径、状态和共享原始字节 |
@@ -904,6 +904,20 @@ Before format version 34, each node override block owns a path map. `NodeOverrid
 `Scene.schemas` 保存字段名、显示名、类型、默认值和嵌套结构。`ExternalGeometry.schema` 与 `Model.schema_references` 使用这个表的零基 ID，`none` 表示空引用。外部描述的 `properties.children` 与定义中的字段顺序对应；`payload_decoded` 表示描述载荷已经读取，外部点坐标是否可用需要另外判断。GUID 保留原始16字节。
 
 NWF 缓存插件及选项保留在引用记录中。`CacheOption.value` 的字符串 ID 和对象引用属于 `NwfData.option_values`，枚举对象继续共享；这些设置仅供调用方读取。
+
+### JSON 材质图 / JSON material graphs
+
+对每个共享的版本 2 JSON 资产调用一次 `auto graph = nwd::asset_graph(asset);`。`graph.description` 包含 `describe_asset()` 的节点、参数和 URI。节点保留 `InstanceIdentifier`、关键词、分类和非对象属性。参数的 `units` 区分未提供和显式空串，`values_json` 保留 JSON 值类型。原始文本仍可从 `asset.json` 取得。旧式 `asset.protein` 使用 `ProteinGraphIndex`。
+
+Call `auto graph = nwd::asset_graph(asset);` once per shared version 2 JSON asset. `graph.description` includes the nodes, parameters and URIs returned by `describe_asset()`. Nodes retain `InstanceIdentifier`, keywords, categories and non-object properties. Parameter `units` distinguishes absence from an explicit empty string. `values_json` preserves JSON value types. The original text remains in `asset.json`. Use `ProteinGraphIndex` for legacy `asset.protein` graphs.
+
+`roots` 按 `userassets` 顺序记录节点下标，缺失目标为 `nwd::none`。`nodes[i].first` 和 `count` 指向 `connections` 中的出边。每条连接保留来源节点、参数下标、参数内序号、目标和启用状态。`reachable` 表示任意根可达，`enabled_path` 要求至少有一条沿途连接全部启用的路径。两者均可处理环和共享子节点。
+
+`roots` lists node indices in `userassets` order. Missing targets use `nwd::none`. Each node's `first` and `count` select its outgoing edges in `connections`. Edges retain their owner, parameter index, ordinal, target and enabled state. `reachable` includes any route from a root. `enabled_path` requires at least one route with every connection enabled. Both handle cycles and shared nodes.
+
+`graph.uris[i]` 对应 `graph.description.uris[i]`。通过后者的 `owner`、`parameter` 和 `ordinal` 定位属性值。匹配只使用同一资产的非空原始别名，同名项全部保留。`match.first` 和 `match.count` 选出 `graph.candidates` 中的文件编号，再用编号索引 `graph.files`。其中的 `file` 和 `embedded` 分别索引 `asset.files` 和 `asset.embedded_files`，只有一项有效。外部槽位的实际加载结果见 `TextureFile::status`。
+
+`graph.uris[i]` corresponds to `graph.description.uris[i]`. The latter's `owner`, `parameter` and `ordinal` identify the property value. Matches use exact nonempty aliases within one asset and retain all duplicates. Use `match.first` and `match.count` to select entries in `graph.candidates`, then index `graph.files` by each entry. Exactly one of `file` and `embedded` indexes `asset.files` or `asset.embedded_files`, respectively. For external slots, check `TextureFile::status` for actual availability.
 
 ### 旧式 Protein 资产
 
