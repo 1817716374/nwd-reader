@@ -1,5 +1,6 @@
 #include "dwfx_cache.hpp"
 #include "internal.hpp"
+#include "matrix4.hpp"
 #include <charconv>
 #include <map>
 
@@ -322,6 +323,30 @@ std::optional<std::pair<View, View>> plot_address(View address) {
     return {};
   return std::pair{title, view};
 }
+// Both DWF transforms use row vectors. The same memory represents the
+// transpose in the project's column-major helpers, so reverse the product.
+// The adjugate of the viewport matrix and its inverse are equivalent after
+// homogeneous division. Preserve the original transform on the coordinate.
+std::optional<PlotMeasureSpace>
+viewport_measure(const std::array<double, 16> &paper_inverse,
+                 const std::array<double, 16> &viewport) {
+  using namespace detail::matrix4;
+  if (viewport == identity())
+    return PlotMeasureSpace{};
+  auto m = multiply(inverse(viewport), paper_inverse);
+  constexpr size_t index[] = {0, 1, 3, 4, 5, 7, 12, 13, 15};
+  PlotMeasureSpace out;
+  out.has_matrix = true;
+  for (size_t i = 0; i < 9; ++i) {
+    out.matrix[i] = m[index[i]];
+    if (!std::isfinite(out.matrix[i]))
+      return {};
+  }
+  if (out.matrix[2] == 0 && out.matrix[5] == 0 && out.matrix[8] == 0)
+    return {};
+  return out;
+}
+
 struct Decoder {
   DwfxSheet s;
   Lookup files, roles, visual_names, numbers;
@@ -927,6 +952,25 @@ struct Decoder {
       s.annotations.push_back(a);
     }
   }
+  void measurements() {
+    if (!s.graphic_transform)
+      return;
+    std::array<double, 16> inverse;
+    try {
+      inverse = detail::matrix4::inverse(*s.graphic_transform);
+    } catch (const Error &) {
+      return;
+    }
+    for (auto &c : s.coordinates) {
+      if (c.kind != DwfxCoordinate::Kind::viewport || !c.transform)
+        continue;
+      try {
+        c.measure = viewport_measure(inverse, *c.transform);
+      } catch (const Error &) {
+        // A singular viewport must not invalidate other viewports or geometry.
+      }
+    }
+  }
   void rendition_state() {
     s.renditions.resize(s.visuals.size());
     if (!s.extension)
@@ -934,6 +978,12 @@ struct Decoder {
     const auto &d = *s.extension;
     std::vector<Id> objects(s.visuals.size(), none);
     std::vector<bool> changed(s.visuals.size());
+    // links() collects Units first, then Viewports in XML node order.
+    auto first_view =
+        std::find_if(s.coordinates.begin(), s.coordinates.end(),
+                     [](const DwfxCoordinate &c) {
+                       return c.kind == DwfxCoordinate::Kind::viewport;
+                     });
     bool ordered = true;
     Id previous = none;
     children(d, d.root(), "RenditionSync", [&](Id i) {
@@ -979,6 +1029,13 @@ struct Decoder {
           auto name = tag(d, j);
           if (name == "Viewport") {
             state.viewport = j;
+            auto it = std::lower_bound(
+                first_view, s.coordinates.end(), j,
+                [](const DwfxCoordinate &c, Id node) { return c.node < node; });
+            state.viewport_coordinate =
+                it != s.coordinates.end() && it->node == j
+                    ? static_cast<Id>(it - s.coordinates.begin())
+                    : none;
             state.object_link = none;
           } else if (name == "Layer") {
             state.layer = j;
@@ -1065,6 +1122,7 @@ DwfxSheet decode(std::shared_ptr<const RcpReader> zip, View id,
   d.visual_tree();
   d.instances();
   d.links();
+  d.measurements();
   d.viewport_data();
   d.annotations();
   d.rendition_state();
@@ -1088,6 +1146,114 @@ DwfxSheet::centered_paper_point(Id visual,
       return {};
   }
   return out;
+}
+
+DwfxPathCursor::DwfxPathCursor(const DwfxSheet &s, const DwfxRange &r)
+    : index_(r.first), end_(r.first + r.count), commands_(s.commands),
+      values_(s.values) {
+  require(end_ >= index_ && end_ <= commands_.size(),
+          "invalid DWFX path range");
+  if (index_ < end_) {
+    char op = commands_[index_].op;
+    require(op == 'M' || op == 'm', "DWFX path must start with a move");
+  }
+}
+bool DwfxPathCursor::next(DwfxSegment &out) {
+  if (index_ == end_)
+    return false;
+  using Kind = DwfxSegment::Kind;
+  using Point = std::array<double, 2>;
+  const auto &c = commands_[index_];
+  bool rel = c.op >= 'a' && c.op <= 'z';
+  char op = rel ? char(c.op - 32) : c.op;
+  require(c.count == arity(op) && uint64_t(c.first) + c.count <= values_.size(),
+          "invalid DWFX operands");
+  auto v = values_.subspan(c.first, c.count);
+  auto point = [&](size_t i) -> Point {
+    if (!rel)
+      return {v[i], v[i + 1]};
+    return {pen_[0] + v[i], pen_[1] + v[i + 1]};
+  };
+  auto reflect = [&](Kind k) -> Point {
+    if (previous_ != k)
+      return pen_;
+    return {pen_[0] + (pen_[0] - control_[0]),
+            pen_[1] + (pen_[1] - control_[1])};
+  };
+  DwfxSegment a;
+  a.command = index_;
+  a.from = pen_;
+  switch (op) {
+  case 'M':
+    a.kind = Kind::move;
+    a.to = point(0);
+    break;
+  case 'L':
+    a.kind = Kind::line;
+    a.to = point(0);
+    break;
+  case 'V':
+  case 'H': {
+    size_t axis = op == 'V';
+    a.kind = Kind::line;
+    a.to = pen_;
+    a.to[axis] = rel ? pen_[axis] + v[0] : v[0];
+    break;
+  }
+  case 'Q':
+  case 'T':
+    a.kind = Kind::quadratic;
+    a.control1 = op == 'T' ? reflect(a.kind) : point(0);
+    a.to = point(c.count - 2);
+    break;
+  case 'C':
+  case 'S':
+    a.kind = Kind::cubic;
+    a.control1 = op == 'S' ? reflect(a.kind) : point(0);
+    a.control2 = point(c.count - 4);
+    a.to = point(c.count - 2);
+    break;
+  case 'A':
+    a.kind = Kind::arc;
+    a.radii = {v[0], v[1]};
+    a.rotation_degrees = v[2];
+    a.large_arc = v[3] != 0;
+    a.sweep = v[4] != 0;
+    a.to = point(5);
+    break;
+  case 'Z':
+    a.kind = Kind::close;
+    a.to = start_;
+    break;
+  default:
+    throw Error("unknown DWFX path command");
+  }
+  auto finite = [](Point p) {
+    return std::isfinite(p[0]) && std::isfinite(p[1]);
+  };
+  require(finite(a.to) && finite(a.control1) && finite(a.control2) &&
+              finite(a.radii) && std::isfinite(a.rotation_degrees),
+          "nonfinite DWFX segment");
+  if (a.kind == Kind::move)
+    start_ = a.to;
+  control_ = a.kind == Kind::cubic ? a.control2 : a.control1;
+  previous_ = a.kind;
+  pen_ = a.to;
+  ++index_;
+  out = a;
+  return true;
+}
+
+const DwfxCoordinate *DwfxSheet::viewport_for(Id visual) const noexcept {
+  if (visual >= renditions.size())
+    return nullptr;
+  auto &state = renditions[visual];
+  if (state.viewport_coordinate >= coordinates.size())
+    return nullptr;
+  auto &c = coordinates[state.viewport_coordinate];
+  return c.kind == DwfxCoordinate::Kind::viewport && c.node == state.viewport
+             ? &c
+             : nullptr;
 }
 std::string_view DwfxHyperlink::address(const DwfxSheet &sheet) const {
   if (!sheet.extension || definition == none ||

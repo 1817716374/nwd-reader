@@ -49,6 +49,9 @@ struct DwfxCoordinate {
   Id node = none, visual = none; // W2X XML, visual targeted by refName
   std::string name, label;
   std::optional<std::array<double, 16>> transform;
+  // Viewport only. Input is centered paper space, output is in label units.
+  // Equivalent up to homogeneous scale. Empty if the transform is unavailable.
+  std::optional<PlotMeasureSpace> measure;
 };
 struct DwfxGlyphs {
   Id visual = none;
@@ -65,6 +68,7 @@ struct DwfxRendition {
   Id font = none, text_align = none, line_weight = none, line_style = none,
      url = none;
   bool inherited_object = false;
+  Id viewport_coordinate = none; // sheet.coordinates, distinct from the XML ID
 };
 struct DwfxAnnotation {
   enum class Kind {
@@ -123,11 +127,38 @@ struct DwfxSheet {
   std::vector<DwfxAnnotation> annotations;
   std::vector<DwfxViewportData> viewport_data;
   std::vector<DwfxHyperlink> hyperlinks;
+  const DwfxCoordinate *viewport_for(Id visual) const noexcept;
   // Local visual coordinates to paper coordinates, origin at sheet center,
   // positive Y up. No model or measurement scale is applied.
   std::optional<std::array<double, 2>>
   centered_paper_point(Id visual, std::array<double, 2> point) const noexcept;
 };
+// Absolute XPS path geometry in local visual coordinates. The corresponding
+// command still gives access to the original operands and relative flags.
+struct DwfxSegment {
+  enum class Kind { move, line, quadratic, cubic, arc, close };
+  Kind kind = Kind::move;
+  Id command = none;
+  std::array<double, 2> from{}, to{}, control1{}, control2{};
+  // Arc endpoints use the XPS ellipse parameters without tessellation.
+  std::array<double, 2> radii{};
+  double rotation_degrees = 0;
+  bool large_arc = false, sweep = false;
+};
+class DwfxPathCursor {
+  Id index_, end_;
+  std::span<const DwfxCommand> commands_;
+  std::span<const double> values_;
+  std::array<double, 2> pen_{}, start_{}, control_{};
+  DwfxSegment::Kind previous_ = DwfxSegment::Kind::move;
+
+public:
+  // Borrows the command/value arrays. Use a whole visual.data or visual.clip
+  // range so preceding relative moves and reflected controls are available.
+  DwfxPathCursor(const DwfxSheet &, const DwfxRange &);
+  bool next(DwfxSegment &);
+};
+
 // Optional ePlot projection. Indices are local to one DwfxSheet. A fragment
 // spans complete source subpaths. Relative commands still use the preceding
 // pen position within the visual. Draw orders are one-based and inclusive.

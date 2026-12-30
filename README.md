@@ -590,6 +590,34 @@ void print_drawing_targets(const nwd::Project& project) {
 
 Call `auto layout = nwd::dwfx_layout(sheet);` once per shared sheet. When `layout.status == nwd::DwfxLayout::Status::projected`, `layout.fragments` lists visuals, instances and source command ranges in drawing order. Relative commands retain the preceding pen position within the visual. Read text through the visual. For a matched selector, `layout.instances.at(selector.instance).matches_layout(path)` compares the first and last drawing orders and fragment count with the NWF drawing path. An empty optional means insufficient evidence. This comparison neither checks checksum values nor resolves identity. The projection supports ePlot line strokes, closed fills, two-arc full ellipses, text and images. If projection fails, inspect `problem_visual` and `sheet.issues`. Partial orders are discarded.
 
+**从图纸路径读取测量坐标 / Measuring a drawing path**
+
+`DwfxPathCursor` 借用图纸的命令和值数组，按图元遍历 `data` 或 `clip`。它将相对指令转换为图元局部绝对坐标，返回贝塞尔控制点和椭圆弧参数。请从图元开头读取，使用 `segment.command` 对照片段范围。保持图纸及数组有效，避免从中间片段重置笔位置。
+
+`DwfxPathCursor` borrows the sheet's command and value arrays. Traverse a full visual's `data` or `clip` to resolve relative commands, Bézier controls and elliptical arc parameters in local coordinates. Keep the arrays alive and unchanged. Start at the beginning of the visual and compare `segment.command` with fragment ranges to preserve the pen position.
+
+```cpp
+#include <nwd/dwfx.hpp>
+
+void inspect(const nwd::DwfxSheet& sheet, nwd::Id visual) {
+    const auto* viewport = sheet.viewport_for(visual);
+    if (!viewport || !viewport->measure) return;
+    nwd::DwfxPathCursor path(sheet, sheet.visuals.at(visual).data);
+    nwd::DwfxSegment segment;
+    while (path.next(segment)) {
+        auto paper = sheet.centered_paper_point(visual, segment.to);
+        if (!paper) continue;
+        auto point = viewport->measure->project(*paper);
+        if (!point) continue;
+        // Use *point in viewport->label units.
+    }
+}
+```
+
+`viewport_for` 按图元的有效 W2X 视口查询。测量矩阵由图形资源和视口变换导出。缺少矩阵或矩阵不可逆时，`measure` 为空。显式单位视口沿用纸张坐标。结果适用于同一视口内的二维测量，尚未应用 Revit 原点或三维模型定位。不要把端点范围当作含笔宽、裁剪和文字的显示包围盒。
+
+`viewport_for` looks up the active W2X viewport. The measurement matrix combines the graphics resource and viewport transforms. Missing or singular matrices leave `measure` empty. An explicit identity viewport retains paper coordinates. Use these points for 2D measurements within one viewport. Revit origin and 3D model placement are separate. Endpoint ranges alone do not account for stroke width, clipping or text extents.
+
 - `renditions[i]` 与 `visuals[i]` 对应。用 `object_link` 查 `object_links`，`inherited_object` 标明同一画布内沿用的对象。样式字段指向 W2X 最近一次变更，完整属性请查 `extension`。用 `annotations` 查文字起点、轮廓、椭圆和图像参数。
 - `renditions[i]` describes `visuals[i]`. Follow `object_link` into `object_links`. `inherited_object` flags state carried between siblings on the same canvas. Style fields point to the latest W2X changes. Inspect `extension` for full attributes and `annotations` for text origins, contours, ellipses and images.
 - `centered_paper_point` 把局部点转换到以纸张中心为原点、Y 轴向上的纸面坐标。页面宽高按纸幅归一化。`viewport_data` 中的来源、比例和原点保留原值。`hyperlinks` 可定位到清单中标题唯一的图纸，`view_name(sheet)` 返回目标视口名。库不会打开外部地址。
