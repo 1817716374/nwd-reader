@@ -10,6 +10,10 @@ Entry names and central-directory comments are exposed as UTF-8 in `RcpArchiveEn
 
 `RcpProjectReader` selects the only XML member automatically or accepts an explicit member index. It resolves external RCS references in this order: exact `RcpPathRemap`, `RelativePath` beside the RCP, absolute saved `Path`, caller-provided search directories, then filename-only candidates in those directories. It reports ambiguous, missing and invalid files separately, and external loading can be disabled. Each runtime occurrence stays distinct; references to the same canonical file share one read-only `RcsReader` mapping.
 
+每个 `RcpExternalRcsFile` 都保留来自 XML 的 `runtime_guid`。读取成功后，用 `scan_guid_matches` 核对该记录和文件头。它的三个结果分别为一致、不一致、标识不可用。若同一个文件被多个运行时记录引用，每条记录单独比较。
+
+`RcpExternalRcsFile::runtime_guid` comes from the runtime XML ID. Check `scan_guid_matches` independently of the file status. A loaded file may identify a different scan, including after a user remap. An empty optional means either ID was unavailable. Each occurrence is compared separately even when the file mapping is shared.
+
 ```cpp
 #include <nwd/reader.hpp>
 

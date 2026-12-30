@@ -110,6 +110,9 @@ int main(int argc, char **argv) {
           std::cout << "unresolved";
         const auto &external = external_files[runtime_index];
         std::cout << " RCS=" << status_name(external.status);
+        if (external.scan_guid_matches)
+          std::cout << " scan_guid="
+                    << (*external.scan_guid_matches ? "match" : "mismatch");
         if (external.rcs)
           std::cout << " voxels=" << external.rcs->index().voxels.size();
         else if (!external.diagnostic.empty())

@@ -1,4 +1,5 @@
 #include "nwd/reader.hpp"
+#include "guid_text.hpp"
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -264,6 +265,69 @@ bool RcsUmbrellaOctreeRecordView::has_default_empty_box() const noexcept {
   return true;
 }
 
+VxlBinding resolve_vxl(const ExternalGeometry &e,
+                       std::span<const SchemaDefinition> schemas,
+                       std::span<const RcsScanView> scans) {
+  VxlBinding out;
+  if (e.loader != "lcldrc" || e.format != "VXL")
+    return out;
+  out.status = VxlStatus::invalid_schema;
+  if (!e.payload_decoded || e.schema >= schemas.size())
+    return out;
+  const auto &schema = schemas[e.schema];
+  const auto &fields = schema.root.children;
+  const auto &values = e.properties.children;
+  if (schema.names.size() != 1 || schema.names.front() != "v1" ||
+      schema.root.type != 20 || e.properties.type != 20 ||
+      fields.size() != 3 || values.size() != 3)
+    return out;
+  constexpr std::string_view names[] = {"scan", "guid", "index"};
+  constexpr uint32_t types[] = {2, 1, 2};
+  for (size_t i = 0; i < 3; ++i)
+    if (fields[i].name_is_null || fields[i].name != names[i] ||
+        fields[i].type != types[i] || values[i].type != types[i] ||
+        !fields[i].children.empty() || !values[i].children.empty())
+      return out;
+  out.saved_scan = values[0].integer;
+  out.saved_guid = values[1].guid;
+  out.saved_voxel = values[2].integer;
+  if (out.saved_scan < 0) {
+    out.status = VxlStatus::negative_scan;
+    return out;
+  }
+  if (scans.size() >= none)
+    throw Error("VXL scan count limit");
+  const Id pos = static_cast<Id>(out.saved_scan);
+  auto matches = [&](Id i) {
+    return scans[i].guid && *scans[i].guid == out.saved_guid;
+  };
+  if (pos < scans.size() && matches(pos))
+    out.scan = pos;
+  else if (out.saved_guid != std::array<uint8_t, 16>{}) {
+    for (Id i = 0; i < scans.size(); ++i)
+      if (matches(i)) {
+        out.scan = i;
+        out.guid_fallback = true;
+        break;
+      }
+  }
+  if (out.scan == none) {
+    const bool missing = scans.empty() ||
+                         std::any_of(scans.begin(), scans.end(),
+                                     [](const auto &s) { return !s.guid; });
+    out.status = missing ? VxlStatus::scan_unavailable : VxlStatus::guid_mismatch;
+    return out;
+  }
+  if (out.saved_voxel < 0 ||
+      uint64_t(out.saved_voxel) >= scans[out.scan].voxel_count) {
+    out.status = VxlStatus::invalid_voxel;
+    return out;
+  }
+  out.voxel = static_cast<Id>(out.saved_voxel);
+  out.status = VxlStatus::resolved;
+  return out;
+}
+
 RcsFileIndex read_rcs_index(std::span<const uint8_t> file,
                             uint64_t max_voxels,
                             uint64_t max_other_data_fields) {
@@ -277,6 +341,10 @@ RcsFileIndex read_rcs_index(std::span<const uint8_t> file,
   if (!((result.version_major == 3 && result.version_minor >= 1) ||
         (result.version_major == 4 && result.version_minor == 0)))
     throw Error("unsupported RCS file version");
+
+  std::memcpy(result.scan_id.data(), file.data() + 0xe3, result.scan_id.size());
+  std::string_view id(result.scan_id.data(), result.scan_id.size());
+  result.scan_guid = detail::read_scan_guid(id.substr(0, id.find(char(0))));
 
   uint32_t chunk_count = u32(file, chunk_count_offset);
   if (chunk_count > 0x1000)

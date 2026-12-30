@@ -167,7 +167,17 @@ auto camera_in_target = nwd::transformed_camera(saved_camera, placement);
 
 `parse_embedded_reference()` 将 `nwd:///文件#资源` 拆成文件名和 `nwd:` 资源块名，保留 NUL、UTF-16 代理码点和多个 `#` 的读取规则。`expand_embedded_reference_path()` 用明确的当前文件名展开本地占位符。`EmbeddedResourceIndex(document.chunks())` 在明确选定的容器内返回首个匹配块和全部重复块号，再调用 `read_resource()` 获取原始字节，不按同名资源跨文件合并。资源索引借用目录名字，目录需保持有效且不变；匹配编号视图则依赖索引的有效期。
 
-`load_project()` 自动关联 JSON 材质文件项和外部几何描述。`TextureFile.reference` 和 `Project.external_geometry_files` 提供原始路径、读取路径、引用表条目、容器文件、资源块身份及失败诊断。相同源的查询结果与资源缓冲会共享；空映射目标不会自动退回原路径。调用方显式 `remaps` 仍可覆盖文件位置，保存映射的身份保持可查。对已解析到的 `.rcs` 文件，项目加载器默认共享只读 RCS 映射，并用外部几何 Schema 的唯一 `int32 index` 字段关联 voxel 描述；`ExternalGeometryFile::rcs_voxel` 是 RCS 描述表索引，`rcs` 与点数据视图共享映射生命周期。`load_external_rcs=false` 可关闭该步骤，`max_external_rcs_voxels` 限制索引规模。加载状态保存在 `content_status`，未解析引用、索引问题和未支持的外部格式会加入 `warnings` 并使 `Project.complete` 为 false。关联只保留点云数据与外部几何记录身份；调用方仍需依据模型实例和项目上下文处理坐标变换。RCP 容器、项目 XML、外部 RCS 路径解析和项目内 ID 关联均提供独立读取接口；其他 XML 字段语义及跨版本、其他插件格式仍有兼容边界。
+`load_project()` 自动关联 JSON 材质文件项和外部几何描述。`TextureFile.reference` 和 `Project.external_geometry_files` 提供原始路径、读取路径、引用表条目、容器文件、资源块身份及失败诊断。相同源的查询结果与资源缓冲会共享；空映射目标不会自动退回原路径。调用方显式 `remaps` 仍可覆盖文件位置，保存映射的身份保持可查。对已解析到的 `.rcs` 文件，项目加载器默认共享只读 RCS 映射，并按加载器和字段定义关联 voxel 描述；`ExternalGeometryFile::rcs_voxel` 是 RCS 描述表索引，`rcs` 与点数据视图共享映射生命周期。`load_external_rcs=false` 可关闭该步骤，`max_external_rcs_voxels` 限制索引规模。加载状态保存在 `content_status`，未解析引用、索引问题和未支持的外部格式会加入 `warnings` 并使 `Project.complete` 为 false。关联只保留点云数据与外部几何记录身份；调用方仍需依据模型实例和项目上下文处理坐标变换。RCP 容器、项目 XML、外部 RCS 路径解析和项目内 ID 关联均提供独立读取接口；其他 XML 字段语义及跨版本、其他插件格式仍有兼容边界。
+
+**点云扫描身份 / Point cloud scan identity**
+
+`RcsFileIndex::scan_id` 保留 38 字节原始标识，`scan_guid` 是解析出的可选 GUID。`load_project()` 将单个 RCS 作为一条扫描处理。对于 `lcldrc` 的 VXL v1 描述，先检查 `ExternalGeometryFile::vxl.status`。只有 `resolved` 才能按 `rcs_voxel` 取点。扫描不符时仍可检查已打开的 RCS。其他加载器保留按唯一 `int32 index` 关联的兼容路径。
+
+`RcsFileIndex::scan_id` retains 38 raw bytes, which need not be null-terminated. `scan_guid` is the parsed optional identity. For a direct RCS, `load_project()` checks the VXL v1 scan GUID before using its voxel index. The reader remains available for inspection on a mismatch. Other loaders retain the unique `int32 index` lookup.
+
+多扫描源可将按原始顺序排列的 `RcsScanView` 传给 `resolve_vxl(descriptor, scene.schemas, scans)`。负扫描编号无效。先检查保存位置的 GUID，失败后仅非零 GUID 可以从头找首个相同项。选定扫描后再检查体素范围。不要删除缺失扫描的槽位。`RcpExternalRcsFile::scan_guid_matches` 独立报告 XML 运行时记录与文件头的 GUID 是否相符，缺少有效标识时返回空值。
+
+For a multi-scan source, pass ordered `RcsScanView` entries to `resolve_vxl`, retaining placeholders for unavailable scans. Negative scan indices fail. The saved slot wins on a GUID match. Otherwise a nonzero GUID selects the first matching slot, then the voxel index is checked against that scan. For RCP links, `scan_guid_matches` compares the runtime XML ID and RCS header independently of file loading. An empty optional means that one or both IDs could not be read.
 
 文件搜索采用调用方配置和库的目录查找策略，尚未完整复现产品的交互搜索、下载、取消及版本相关后处理。ACP 编码模式、异常 JSON 边界、插件协议和旧 Protein 的完整材质语义仍有兼容限制。
 
@@ -777,6 +787,39 @@ auto geometry = nwd::decode_primitive_record(
 For type 184 in file versions 410 and later, use the node attribute reference to call `schema_attribute(model.graphs.at(ref.graph), ref.object)`. A missing attribute returns a null pointer. A stored null instance returns a pointer with `schema == nwd::none`. For shared objects, query `model.shared_nodes`. Resolve the instance against its source file’s `scene.schemas`. The partition’s `schema_references` do not renumber that table.
 
 `visit_schema_values(instance, scene.schemas, visitor)` visits containers before children in saved order. Each callback receives a temporary root-to-value path with field definitions, values and zero-based field or element indices. The root index is `nwd::none`. Use `text_is_null` to distinguish null and empty strings. Return `false` to stop early. Copy any path information you need after the callback.
+
+要把嵌套属性按标量读取，可用 `visit_schema_properties`。它接受类型 184 的实例、`SavedItem::properties` 中的实例或已解码的 `ExternalGeometry`。每次回调提供叶字段序号、来源路径、显示标识和属性类型。版本 419 之前用字段 ID 查显示名，此后用单独保存的显示标识。数组下标保存在路径中，多个叶字段可能同名。需要在回调结束后使用的文本和路径请自行复制。
+
+Use `visit_schema_properties` to visit scalar leaves of a type 184 instance, a saved item property instance, or a decoded external descriptor. Before wire version 419 the display ID comes from the field ID. Later versions store a separate display ID. Localization is application-specific. Keep the ordinal and path to distinguish repeated names. Copy any borrowed text or path needed after the callback.
+
+```cpp
+#include <nwd/reader.hpp>
+
+template<class Emit>
+void read_attributes(const nwd::Scene& scene, const nwd::Model& model,
+                     nwd::Reference ref, Emit emit) {
+    const auto& graph = model.graphs.at(ref.graph);
+    if (const auto* instance = nwd::schema_attribute(graph, ref.object)) {
+        nwd::visit_schema_properties(*instance, scene.schemas, scene.version,
+            [&](const nwd::SchemaPropertyView& p) {
+                emit(ref, p.ordinal, p.display_id, p.tag, p.value(), p.text, p.path);
+                return true;
+            });
+    }
+}
+```
+
+| 来源 / Source | `tag` | 读取 / Access |
+| --- | --- | --- |
+| 浮点 / Double | 1 | `p.value().number` |
+| 长度、面积、体积、角度 / Length, area, volume, angle | 6, 10, 11, 7 | `p.value().number` |
+| 整数 / Int32 | 2 | `p.value().integer` |
+| 布尔实例 / Boolean instance | 3 | `p.value().integer != 0` |
+| 字符串或 GUID / String or GUID | 4 | `p.text` |
+
+`unit_group(version)` 返回版本 418 起保存的浮点单位组，数值保持原单位。GUID 保留原始字节、所有权枚举值和目标概念，可通过 `p.value().guid`、`p.field().ownership_semantics()` 和 `p.field().target_concept()` 查询。字符串空指针和空字符串分别表示为无值和长度为零的文本。
+
+`unit_group(version)` exposes the stored double qualifier from version 418 onward. Values retain their original units. A GUID provides both lowercase text and its original bytes, plus the raw ownership code and optional target concept. Check `p.field().type == 1` for GUIDs. A null string produces an absent `p.text`, while a stored empty string produces a present, empty view.
 
 **属性覆盖与路径字典 / Property overrides and path dictionaries**
 
@@ -2264,7 +2307,7 @@ A single-reference NWF reuses the child partition. Empty and multi-reference set
 - 旧式 TimeLiner 定义通过 `LegacyTimeLinerDefinitions` 返回；状态参数和旧名称保持原值，尚未全部转换为现代阶段枚举与外观关联。
 - 碰撞容器支持内部版本 `103/112` 与 `301–450` 的已实现布局；可通过 `SavedItem.type == 58` 和 `selection.path_links` 访问碰撞选择路径。
 - NWD/NWC 保存项的显式 PathLink 支持分区绑定。`load_project()` 会将 NWF PathMap 的外部文件根按引用 GUID 绑定到对应 NWC 出现及其模型根，再在该模型中解析子路径；根 GUID 缺失时才按文件名匹配，重复引用保留各自出现身份。PathMap 子节点带 GUID 字段时，会在所属模型的 `GuidStore` 中做精确 16 字节匹配；带 fragment checksum 数组时，会按序比对该节点直接实例的几何引用 checksum。内部版本 72 的 NWF 引用版本 103 的模型时，对带类型、类名、实体 ID、同级序号及 bit16 包围盒的多片段几何，还支持按几何引用表索引顺序核对校验值，并对共用同一变换的片段在局部合并包围盒后统一变换。全局 bit16 的单组六值 bounds（bit32 未启用）与 checksum 同存时，也会和项目坐标下的直接实例包围盒严格校验；无 checksum 时，bounds 只用于缩小歧义候选，不拒绝已有的唯一结构匹配。`NwfPath.bounds_bit16` 与 `bounds_bit32` 分别保留两个全局掩码对应的六值区块，原有 `bounds` 仍保留串接的原始顺序。无效或不匹配的 GUID/checksum/强校验 bounds 不退回名称匹配。无法唯一匹配的路径仍标为 unresolved。NWF 保存项也支持选择集名称定位；属性树等其他定位根、动态搜索和跨保存项关系尚未全部求值，未知子类型保留诊断。
-- 外部 `.rcs` 路径成功解析时，项目加载器通过 Schema 的唯一 `int32 index` 关联 RCS voxel；RCP 的 ZIP/XML、外部 RCS 加载及 Scan、ShotInfo、GroupInfo、保存视点 ID 关联已提供；其他 XML 字段语义、格式版本和坐标变换上下文仍有限制。
+- 外部 `.rcs` 路径成功解析时，项目加载器对 VXL v1 校验扫描身份并关联 RCS voxel；RCP 的 ZIP/XML、外部 RCS 加载及 Scan、ShotInfo、GroupInfo、保存视点 ID 关联已提供；其他 XML 字段语义、格式版本和坐标变换上下文仍有限制。
 - NWF 的多分区聚合放置、嵌套方向变化、早期内联模型的内部变换校正，以及跨文件部分 Appearance 的最终字段合成语义仍未完整支持。原始覆盖层和字段标志已保留。
 - 嵌套引用中的对象覆盖、源模型已有覆盖的重置仍有限制，项目会报告不完整并拒绝提供对应世界矩阵。
 - 纹理映射向量和方向枚举尚未全部赋予通用语义。

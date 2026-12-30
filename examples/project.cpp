@@ -27,6 +27,10 @@ static const char *content_status(
   case Status::descriptor_index_ambiguous:
     return "descriptor_index_ambiguous";
   case Status::descriptor_index_invalid: return "descriptor_index_invalid";
+  case Status::descriptor_schema_invalid: return "descriptor_schema_invalid";
+  case Status::descriptor_scan_invalid: return "descriptor_scan_invalid";
+  case Status::descriptor_scan_unavailable: return "descriptor_scan_unavailable";
+  case Status::descriptor_guid_mismatch: return "descriptor_guid_mismatch";
   case Status::unsupported: return "unsupported";
   case Status::failed: return "failed";
   }

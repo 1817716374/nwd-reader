@@ -563,7 +563,7 @@ struct SchemaValue {
   uint32_t type =
       20; // 0 double, 1 GUID, 2 int32, 3 bool, 4 string, 20 struct, 21 vector
   double number = 0;
-  int32_t integer = 0;
+  int32_t integer = 0; // type 3 retains the raw word. Nonzero instances are true.
   std::string text;
   std::array<uint8_t, 16> guid{};
   std::vector<SchemaValue> children; // ordered fields or vector elements
@@ -575,6 +575,30 @@ struct SchemaField {
   std::vector<std::string> concepts;
   SchemaValue default_value;
   std::vector<SchemaField> children;
+  // Saved strings remain separate from the ID used for property lookup.
+  bool name_is_null = false, display_name_is_null = false;
+  bool qualifier_name_is_null = false;
+  std::optional<std::string_view> display_id(uint32_t version) const noexcept {
+    const bool old = version < 419;
+    if (old ? name_is_null : display_name_is_null)
+      return {};
+    return old ? std::string_view(name) : std::string_view(display_name);
+  }
+  std::optional<uint32_t> unit_group(uint32_t version) const noexcept {
+    if (type == 0 && version >= 418)
+      return qualifier;
+    return {};
+  }
+  std::optional<uint32_t> ownership_semantics() const noexcept {
+    if (type == 1)
+      return qualifier;
+    return {};
+  }
+  std::optional<std::string_view> target_concept() const noexcept {
+    if (type == 1 && !qualifier_name_is_null)
+      return qualifier_name;
+    return {};
+  }
 };
 struct SchemaDefinition {
   std::vector<std::string> names;
@@ -616,6 +640,26 @@ struct ExternalGeometry {
   std::array<float, 6> bounds{};
   std::array<bool, 3> null_strings{}; // loader, format, saved source path
 };
+// Scalar projection in saved traversal order. All views, including generated
+// GUID text and the path, are valid only during the current callback.
+struct SchemaPropertyView {
+  Id ordinal;
+  std::span<const SchemaValueStep> path;
+  std::optional<std::string_view> display_id; // before resource localization
+  uint32_t tag; // Value tag. Read numbers from value(), text from text.
+  std::optional<std::string_view> text; // tag 4, null distinct from empty
+  const SchemaField &field() const noexcept { return *path.back().field; }
+  const SchemaValue &value() const noexcept { return *path.back().value; }
+};
+using SchemaPropertyVisitor = std::function<bool(const SchemaPropertyView &)>;
+// The version and table must come from the same file as the instance.
+// A stored null instance has no leaves. Returning false stops traversal.
+bool visit_schema_properties(const SchemaInstance &,
+                             std::span<const SchemaDefinition>, uint32_t version,
+                             const SchemaPropertyVisitor &);
+bool visit_schema_properties(const ExternalGeometry &,
+                             std::span<const SchemaDefinition>, uint32_t version,
+                             const SchemaPropertyVisitor &);
 // Read-only index for Autodesk Reality Capture Scan (RCS) files. The parsed
 // descriptor retains all wire fields, including values not yet semantically
 // identified.
@@ -712,7 +756,32 @@ struct RcsFileIndex {
   int32_t other_data_count = 0; // raw chunk header, signed natively
   uint64_t other_data_records_end_offset = 0;
   std::vector<RcsOtherDataField> other_data_fields;
+  // Fixed-width header field. A scan ID can be absent or malformed.
+  std::array<char, 38> scan_id{};
+  std::optional<std::array<uint8_t, 16>> scan_guid;
 };
+struct RcsScanView {
+  std::optional<std::array<uint8_t, 16>> guid;
+  uint64_t voxel_count = 0;
+};
+enum class VxlStatus {
+  not_applicable, invalid_schema, negative_scan, scan_unavailable,
+  guid_mismatch, invalid_voxel, resolved
+};
+struct VxlBinding {
+  VxlStatus status = VxlStatus::not_applicable;
+  // Saved selectors are available once the v1 schema is validated.
+  int32_t saved_scan = 0, saved_voxel = 0;
+  std::array<uint8_t, 16> saved_guid{};
+  Id scan = none; // selected position in the supplied scan list
+  Id voxel = none; // only when resolved
+  bool guid_fallback = false;
+};
+// Supply scans in source order. Nonzero GUID fallback selects the first
+// equal scan only after testing the saved position. Never matches by filename.
+VxlBinding resolve_vxl(const ExternalGeometry &,
+                       std::span<const SchemaDefinition>,
+                       std::span<const RcsScanView>);
 struct RcsUmbrellaChildCandidate {
   uint8_t presence_bit = 0;
   uint8_t child_ordinal = 0;
@@ -1024,6 +1093,9 @@ struct RcpExternalRcsFile {
   std::filesystem::path resolved_path; // candidate retained even if RCS is invalid
   std::string diagnostic;
   std::shared_ptr<const RcsReader> rcs; // shared mapping for duplicate references
+  // File availability and scan identity are independent.
+  std::optional<std::array<uint8_t, 16>> runtime_guid;
+  std::optional<bool> scan_guid_matches; // empty if either ID cannot be checked
 };
 // Loads one RCP project XML and resolves its external RCS paths. Explicit
 // remaps win; otherwise RelativePath is tested beside the RCP, then saved
@@ -5316,12 +5388,17 @@ struct ExternalGeometryFile {
     descriptor_index_ambiguous,
     descriptor_index_invalid,
     unsupported,
-    failed
+    failed,
+    descriptor_schema_invalid,
+    descriptor_scan_invalid,
+    descriptor_scan_unavailable,
+    descriptor_guid_mismatch
   } content_status = ContentStatus::not_applicable;
   std::string diagnostic;
   // geometry is a page or projected slot, or none for graph-only records.
   // record identifies the exact descriptor, including nested page objects.
   ModelRecord record;
+  VxlBinding vxl; // direct RCS is a one-scan source
 };
 struct TextureFile {
   Id source = none, model = none, asset = none;

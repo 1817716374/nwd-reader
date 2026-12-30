@@ -1,5 +1,6 @@
 #include "internal.hpp"
 #include "utf8.hpp"
+#include "guid_text.hpp"
 #include "expat/nwd_expat_prefix.h"
 #define XML_STATIC 1
 #include "expat/lib/expat.h"
@@ -1449,6 +1450,8 @@ struct RcpProjectReader::Impl {
       const auto &record = runtime[i];
       RcpExternalRcsFile file;
       file.runtime_index = i;
+      if (record.id)
+        file.runtime_guid = detail::read_scan_guid(*record.id);
       file.saved_relative_path = record.relative_path;
       file.saved_path = record.path;
       if (!options.load_external_rcs) {
@@ -1487,6 +1490,9 @@ struct RcpProjectReader::Impl {
           }
         }
       }
+      if (file.rcs && file.runtime_guid && file.rcs->index().scan_guid)
+        file.scan_guid_matches =
+            *file.runtime_guid == *file.rcs->index().scan_guid;
       external.push_back(std::move(file));
     }
   }

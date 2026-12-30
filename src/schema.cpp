@@ -1,5 +1,6 @@
 #include "internal.hpp"
 #include "geometry_stream.hpp"
+#include "guid_text.hpp"
 namespace nwd {
 namespace {
 using namespace detail;
@@ -30,11 +31,8 @@ SchemaValue scalar(Cursor &r, uint32_t type) {
     read_guid(r, v.guid);
     break;
   case 2:
-    v.integer = r.read<int32_t>();
-    break;
   case 3:
     v.integer = r.read<int32_t>();
-    require(v.integer == 0 || v.integer == 1, "schema boolean value");
     break;
   case 4:
     v.text = r.string(&v.text_is_null);
@@ -50,13 +48,13 @@ SchemaField field(Cursor &r, uint32_t type, uint32_t version, unsigned depth,
   --budget;
   SchemaField f;
   f.type = type;
-  f.name = r.string();
+  f.name = r.string(&f.name_is_null);
   if (version < 419)
-    f.display_name = r.string();
+    f.display_name = r.string(&f.display_name_is_null);
   if (version >= 413)
     f.concepts = strings(r);
   if (version >= 419)
-    f.display_name = r.string();
+    f.display_name = r.string(&f.display_name_is_null);
   f.default_value.type = type;
   switch (type) {
   case 0:
@@ -67,7 +65,7 @@ SchemaField field(Cursor &r, uint32_t type, uint32_t version, unsigned depth,
     break;
   case 1:
     f.qualifier = r.u32();
-    f.qualifier_name = r.string();
+    f.qualifier_name = r.string(&f.qualifier_name_is_null);
     if (version >= 418)
       f.default_value = scalar(r, type);
     break;
@@ -170,6 +168,71 @@ bool visit_schema_values(const SchemaInstance &instance,
                   "schema instance reference outside table");
   return visit_schema_values(schemas[instance.schema].root, instance.value,
                              visitor);
+}
+namespace {
+uint32_t double_property_tag(const SchemaField &field, uint32_t version) {
+  switch (field.unit_group(version).value_or(0)) {
+  case 0x2000:
+    return 6; // length
+  case 0x3000:
+    return 10; // area
+  case 0x4000:
+    return 11; // volume
+  case 0x8000:
+    return 7; // angle
+  default:
+    return 1;
+  }
+}
+bool project_properties(Id schema, const SchemaValue &value,
+                        std::span<const SchemaDefinition> schemas,
+                        uint32_t version, const SchemaPropertyVisitor &visitor) {
+  if (schema == none)
+    return true;
+  detail::require(schema < schemas.size(), "schema property reference");
+  Id ordinal = 0;
+  return visit_schema_values(
+      schemas[schema].root, value, [&](std::span<const SchemaValueStep> path) {
+        const auto &v = *path.back().value;
+        if (v.type > 4)
+          return true;
+        detail::require(ordinal != none, "schema property count limit");
+        const auto &field = *path.back().field;
+        SchemaPropertyView p{ordinal++, path, field.display_id(version), v.type,
+                             {}};
+        switch (v.type) {
+        case 0:
+          p.tag = double_property_tag(field, version);
+          break;
+        case 1: {
+          const auto text = detail::guid_text(v.guid);
+          p.tag = 4;
+          p.text = std::string_view(text.data(), text.size());
+          return visitor(p);
+        }
+        case 4:
+          if (!v.text_is_null)
+            p.text = v.text;
+          break;
+        }
+        return visitor(p);
+      });
+}
+} // namespace
+bool visit_schema_properties(const SchemaInstance &instance,
+                             std::span<const SchemaDefinition> schemas,
+                             uint32_t version,
+                             const SchemaPropertyVisitor &visitor) {
+  return project_properties(instance.schema, instance.value, schemas, version,
+                            visitor);
+}
+bool visit_schema_properties(const ExternalGeometry &external,
+                             std::span<const SchemaDefinition> schemas,
+                             uint32_t version,
+                             const SchemaPropertyVisitor &visitor) {
+  detail::require(external.payload_decoded, "undecoded external schema payload");
+  return project_properties(external.schema, external.properties, schemas,
+                            version, visitor);
 }
 namespace detail {
 SchemaInstance read_schema_instance(Cursor &r,
