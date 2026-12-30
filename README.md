@@ -149,7 +149,7 @@ auto camera_in_target = nwd::transformed_camera(saved_camera, placement);
 
 文字的 `Geometry::text_fields` 保留参数数量、字符串是否为 NULL，以及样式采用共享表索引还是图内对象引用。通过 `resolve_text_style(model, geometry)` 获取样式与状态：`resolved` 表示可用的文字样式，`null_style` 表示空样式，`unavailable` 表示表未加载或索引不可用，`wrong_type` 表示原始引用指向其他类别。返回的图视图依赖所属 Model/Geometry 的有效期；原始引用仍可检查，不能把不同索引空间混用。
 
-内部版本 103 前文字保存 8 个参数，之后为 12 个，均按原始顺序存入 `parameters`。圆的前 9 个参数分别是原点、X 轴和 Y 轴，最后一个是半径；圆柱保存两个原点、截面的 X 轴和 Y 轴以及半径。库返回参数，不生成字形或离散曲面；负值、负零及非有限值保留，调用方自行决定处理策略。
+内部版本 103 前文字保存 8 个参数，103 起为 12 个，均按原始顺序存入 `parameters`。圆的前 9 个参数分别是原点、X 轴和 Y 轴，最后一个是半径；圆柱保存两个原点、截面的 X 轴和 Y 轴以及半径。库返回参数，不生成字形或离散曲面；负值、负零及非有限值保留，调用方自行决定处理策略。
 
 `Geometry::external` 保存 loader、format、原始路径、Schema 属性、标志和边界。`null_strings` 区分三个源字符串的 NULL 状态。`payload_decoded` 仅表示描述字段已解码；`unparsed_payload` 保留原始载荷，即使字段已解码也不丢弃。共享描述及其属性按源对象复用。
 
@@ -904,6 +904,28 @@ Before format version 34, each node override block owns a path map. `NodeOverrid
 `Scene.schemas` 保存字段名、显示名、类型、默认值和嵌套结构。`ExternalGeometry.schema` 与 `Model.schema_references` 使用这个表的零基 ID，`none` 表示空引用。外部描述的 `properties.children` 与定义中的字段顺序对应；`payload_decoded` 表示描述载荷已经读取，外部点坐标是否可用需要另外判断。GUID 保留原始16字节。
 
 NWF 缓存插件及选项保留在引用记录中。`CacheOption.value` 的字符串 ID 和对象引用属于 `NwfData.option_values`，枚举对象继续共享；这些设置仅供调用方读取。
+
+### 三维文字与样式 / 3D text and styles
+
+```cpp
+#include <nwd/text.hpp>
+
+std::optional<std::string_view> text_font(const nwd::Model &model,
+                                          const nwd::Geometry &geometry) {
+  auto text = nwd::text_geometry(model, geometry);
+  if (!text || !text->style)
+    return std::nullopt;
+  return text->style->typeface;
+}
+```
+
+用 `text_geometry(model, geometry)` 读取 103 类文字。对于 Billboard 子项，传入完整的 `GeometryObjectView` 以保留所在对象图。返回值借用原数据，`text` 和 `typeface` 区分空引用与空字符串。`resolution` 给出样式状态、对象图和对象编号。也可以用 `text_style_fields(graph, id)` 单独读取 102 类样式的字体、字体高度、字号、字重、斜体、下划线、删除线和渲染方式。未知标志位保留在 `style_flags` 中。
+
+内部版本 103 起，`text_local_matrix(*text)` 返回列主序矩阵，先缩放 XY，再围绕保存的轴按弧度旋转。直接文字实例可用 `project_text_matrix(project, node, instance)` 得到包含项目定位的米制矩阵。旧版前两个值保留在 `legacy_pair`，缺少变换或非零旋转的轴无效时不返回矩阵。已保存的 `bounds` 是几何局部坐标下的最小和最大 XYZ，转换它只需 `project_world_matrix`，无需重复应用文字变换。保留实例原始图元数，不能按字符数推算。
+
+For type 103 text, pass the geometry or the full billboard child view to keep graph-local style IDs in scope. The borrowed text and typeface distinguish null from empty strings. Check `resolution` for missing or mismatched styles. Type 102 styles expose the saved font height, point size, weight, italic, underline, strikeout, raw flags and render style.
+
+From wire version 103, the column-major local matrix applies XY scale followed by axis-angle rotation in radians. For direct text instances, `project_text_matrix` includes placement in metres and propagates project placement errors. Earlier records expose a raw pair and bounds without a local matrix. Apply only `project_world_matrix` to the saved geometry-local bounds. The API does not synthesize glyphs or camera-facing billboard transforms.
 
 ### 实例与几何图元 / Fragments and primitives
 

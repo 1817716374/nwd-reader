@@ -1,6 +1,7 @@
 #include <nwd/reader.hpp>
 #include <nwd/asset_values.hpp>
 #include <nwd/primitives.hpp>
+#include <nwd/text.hpp>
 #include <nwd/studio.hpp>
 #include <iostream>
 static void print_record(const nwd::ModelRecord &record) {
@@ -190,7 +191,13 @@ static int run(const std::filesystem::path &file) {
       };
       for (const auto &model : scene.models) {
         inspect_assets(model);
+        size_t texts = 0, styled = 0;
         for (const auto &geometry : model.geometries) {
+          if (const auto text = nwd::text_geometry(model, geometry)) {
+            ++texts;
+            if (text->style)
+              ++styled;
+          }
           if (!geometry.billboard)
             continue;
           auto child = nwd::billboard_child(model, geometry);
@@ -199,12 +206,13 @@ static int run(const std::filesystem::path &file) {
           if (child.primitive)
             std::cout << "billboard vertices " << child.primitive->vertex_count
                       << '\n';
-          if (child.special && child.special->type == 103) {
-            const auto style = nwd::resolve_graph_text_style(model, child);
-            if (style.status == nwd::TextStyleStatus::resolved)
-              std::cout << "billboard text " << child.special->text << '\n';
-          }
+          if (const auto text = nwd::text_geometry(model, child))
+            if (text->style && text->text)
+              std::cout << "billboard text " << *text->text << '\n';
         }
+        if (texts)
+          std::cout << "text geometries " << texts << ", styled " << styled
+                    << '\n';
         inspect(model.shared_nodes);
         for (const auto &graph : model.graphs)
           inspect(graph);
