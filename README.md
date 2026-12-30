@@ -1646,6 +1646,43 @@ Keep the system alive and unchanged while using `GridSystemView`. It preserves X
 
 Limit codes 0, 1 and 2 mean closed, open and unbounded. Unknown codes give an indeterminate cut result. `label_is_null` distinguishes null from empty labels. Lines use distance. Arcs use counterclockwise radians from the start radius, with the end supplying direction only. Coincident endpoints do not imply a full turn. Before stream version 401 the mode defaults to above and below, and active system and locked level default to the first entry when available. Explicit invalid indices resolve to `nwd::none`.
 
+#### 轴网交点 / Grid intersections
+
+`GridIntersectionIndex` 按需建立，借用一个不可变的轴网系统。每组线段的交点只计算一次，多个楼层共享结果。用 `on_level(i, level)` 检查交点是否属于某层，用 `closest_on_level` 指定楼层查询。每个交点保留两条轴线在文件中的索引、段索引、参数和源坐标系下的切向量。相同坐标可能对应多组线段，不能按坐标合并。
+
+Build one index per immutable grid system and keep the system alive. Each solution belongs to a pair of segments and can span several levels. Use `on_level(i, level)` for membership and `closest_on_level` for a specified level. Each arm carries its saved line and segment indices, parameter and source-space tangent. Coincident positions can represent distinct pairs.
+
+```cpp
+#include <nwd/grid.hpp>
+
+template<class Emit>
+void nearest_grid(const nwd::Grids& grids,
+                  std::span<const std::array<double, 3>> points, Emit emit) {
+    const auto id = nwd::grid_active_system(grids);
+    if (id == nwd::none) return;
+    const auto mode = nwd::grid_render_mode(grids);
+    nwd::GridIntersectionIndex index(grids.systems[id]);
+    for (const auto& point : points) {
+        if (auto match = index.closest(point, mode)) {
+            const auto& hit = index.intersections()[match->intersection];
+            emit(id, match->level, match->point, hit.arms);
+        }
+    }
+}
+```
+
+`closest` 在锁定模式下只查锁定层，否则采用 `levels_at` 的首选层。距离在该层的二维平面中计算，等距保留首个结果。没有候选或锁定层无效时返回空值。`display_order` 单独给出标签顺序，按点号分段，对 ASCII 做自然排序，非 ASCII 按 UTF-8 字节比较。`GridIntersectionOptions` 可调整分辨率与资源限制。未知标高边界、参与计算的无效曲线、非法查询或预算超限会抛出 `nwd::Error`。
+
+`closest` uses the locked level in locked mode and the preferred level otherwise. It minimizes planar distance and retains the first tie. No candidate or an invalid lock yields `std::nullopt`. For labels, `display_order` uses dot-separated tokens, natural ASCII ordering and byte comparisons for non-ASCII UTF-8. `GridIntersectionOptions` controls resolution and resource limits. Unknown bounds, invalid participating curves, invalid queries and exceeded budgets raise `nwd::Error`.
+
+一般导入使用 `arms[i].direction` 获取切线方向。需要复现旧版按平面点求方向的行为时，可显式调用 `legacy_plane_direction(intersection, level, i)`。该结果包含楼层原点的影响，无法根据保存版本自动确定调用方所需的行为。
+
+Use `arms[i].direction` for geometric tangents. For compatibility with older readers, `legacy_plane_direction(intersection, level, i)` normalizes a point evaluated on the level plane. Its result depends on the level origin. Select this behavior explicitly, independently of the file version.
+
+圆弧跨过 2π 时，默认直接用归一化角度检查区间。设置 `GridIntersectionOptions::unwrap_arc_parameters = true` 可把低于起始角的候选参数加上 2π 后再检查，返回的参数也会相应展开。此选项不会改变原始弧段或容差。
+
+For arcs crossing 2π the default test compares normalized angles directly with the parameter interval. Set `GridIntersectionOptions::unwrap_arc_parameters = true` to lift angles below the start by one turn before testing. Returned parameters reflect that lift. The source arc and tolerance stay unchanged.
+
 ## 支持范围与错误处理
 
 产品数据通过 `Document::read_products()` 单独读取，也可设置 `Options.products = true`，从 `Scene.products` 或 `ProjectSource.products` 获取。它默认关闭，便于只读取模型数据的调用方控制耗时与内存。

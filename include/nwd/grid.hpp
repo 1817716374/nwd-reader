@@ -83,4 +83,68 @@ struct GridCurve {
 // Unknown type, wrong point count, zero direction or invalid arithmetic
 // returns nullopt. A coincident pair of arc endpoints does not imply a turn.
 std::optional<GridCurve> grid_curve(const GridSegment &) noexcept;
+
+// Limits apply to the complete system. A budget or arithmetic failure
+// throws Error before an index can be returned.
+struct GridIntersectionOptions {
+  double resolution = 1e-10;
+  uint64_t max_levels = 1'000'000;
+  uint64_t max_lines = 1'000'000, max_segments = 1'000'000;
+  uint64_t max_line_pairs = 16'000'000, max_segment_pairs = 16'000'000;
+  uint64_t max_intersections = 1'000'000;
+  // Also test t + 2*pi if a normalized angle precedes a wrapped arc.
+  // Off by default to preserve the saved reader's direct interval test.
+  bool unwrap_arc_parameters = false;
+};
+struct GridIntersectionArm {
+  Id line = none, segment = none; // segment index within this line
+  double parameter = 0;
+  std::array<double, 3> direction{}; // source coordinates, increasing parameter
+};
+struct GridIntersection {
+  std::array<double, 2> xy{};
+  std::array<GridIntersectionArm, 2> arms{}; // saved line order
+};
+struct GridIntersectionMatch {
+  Id level = none, intersection = none;
+  std::array<double, 3> point{}; // source coordinates
+  double distance = 0;           // in the selected level's local XY plane
+};
+
+// Borrows one immutable system. Each segment-pair solution is stored once,
+// even when it lies on multiple levels. Equal positions are not identities.
+class GridIntersectionIndex {
+  GridSystemView view_;
+  struct Range {
+    Id begin, end;
+  };
+  std::vector<Id> rank_;
+  std::vector<GridIntersection> intersections_;
+  std::vector<Range> ranges_;
+
+public:
+  explicit GridIntersectionIndex(const GridSystem &,
+                                 GridIntersectionOptions = {});
+  GridIntersectionIndex(GridSystem &&, GridIntersectionOptions = {}) = delete;
+  GridIntersectionIndex(const GridSystem &&,
+                        GridIntersectionOptions = {}) = delete;
+  const GridSystemView &view() const noexcept { return view_; }
+  std::span<const GridIntersection> intersections() const noexcept {
+    return intersections_;
+  }
+  bool on_level(Id intersection, Id level) const;
+  // Compatibility with readers that evaluated a plane point for a direction.
+  // Includes the level origin. Use arm.direction for geometric tangents.
+  std::array<double, 3> legacy_plane_direction(Id intersection, Id level,
+                                               unsigned arm) const;
+  // Arm indices for display. ASCII natural ordering by dot-separated token,
+  // UTF-8 byte order for non-ASCII. Does not change source order.
+  std::array<unsigned, 2> display_order(Id intersection) const;
+  std::optional<GridIntersectionMatch>
+  closest_on_level(Id level, const std::array<double, 3> &point) const;
+  // Uses the preferred level unless locked. Invalid lock or no hits -> nullopt.
+  std::optional<GridIntersectionMatch>
+  closest(const std::array<double, 3> &point,
+          GridRenderMode mode = GridRenderMode::above_and_below) const;
+};
 } // namespace nwd
