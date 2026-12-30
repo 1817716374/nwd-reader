@@ -1,5 +1,6 @@
 #include "internal.hpp"
 #include "json.hpp"
+#include "fragment_order.hpp"
 namespace nwd {
 using namespace detail;
 ExternalReferenceTable detail::read_xref_table(Cursor &r,
@@ -292,39 +293,35 @@ bool detail::match_path_fields(const NwfPath &p, const Model &m, Id id,
     if (instances.size() != p.fragment_checksums.size())
       return false;
     const auto wire = m.fragment_version;
-    // Below 5 the runtime computes a checksum from a fresh serialization.
-    // A missing word cannot be used as a zero-valued identity.
-    if (wire < 5 && !instances.empty())
-      return false;
-    const bool reverse = wire < 28 && m.inline_projection;
-    bool ordered = true;
-    for (size_t i = 0; i < instances.size(); ++i) {
-      const auto instance_id = instances[reverse ? instances.size() - 1 - i : i];
-      if (instance_id >= m.instances.size())
+    if (wire < 5) {
+      if (!early_sequence(m, instances, p.fragment_checksums))
         return false;
-      const auto reference = m.instances[instance_id].geometry_reference;
-      if (reference >= m.geometry_references.size())
-        return false;
-      auto checksum = m.geometry_references[reference].checksum;
-      if (wire < 79 && !checksum)
-        checksum = 1;
-      if (checksum != p.fragment_checksums[i]) {
-        if (!legacy_fragments)
+    } else {
+      const bool reverse = wire < 28 && m.inline_projection;
+      bool ordered = true;
+      for (size_t i = 0; i < instances.size(); ++i) {
+        const auto instance_id = instances[reverse ? instances.size() - 1 - i : i];
+        const auto checksum = fragment_key(m, instance_id);
+        if (!checksum)
           return false;
-        ordered = false;
+        if (*checksum != p.fragment_checksums[i]) {
+          if (!legacy_fragments)
+            return false;
+          ordered = false;
+        }
       }
-    }
-    if (!ordered) {
-      // The old PathMap can enumerate geometry references in table order
-      // even when a later scene writer permuted the instance slots.
-      std::vector<Id> refs;
-      refs.reserve(instances.size());
-      for (auto i : instances)
-        refs.push_back(m.instances[i].geometry_reference);
-      std::sort(refs.begin(), refs.end());
-      for (size_t i = 0; i < refs.size(); ++i)
-        if (m.geometry_references[refs[i]].checksum != p.fragment_checksums[i])
-          return false;
+      if (!ordered) {
+        // The old PathMap can enumerate geometry references in table order
+        // even when a later scene writer permuted the instance slots.
+        std::vector<Id> refs;
+        refs.reserve(instances.size());
+        for (auto i : instances)
+          refs.push_back(m.instances[i].geometry_reference);
+        std::sort(refs.begin(), refs.end());
+        for (size_t i = 0; i < refs.size(); ++i)
+          if (m.geometry_references[refs[i]].checksum != p.fragment_checksums[i])
+            return false;
+      }
     }
   }
   if ((flags | exact_attributes) & (8 | 128)) {

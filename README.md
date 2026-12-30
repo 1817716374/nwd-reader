@@ -913,6 +913,10 @@ Before format version 34, each node override block owns a path map. `NodeOverrid
 
 `primitive_types(model, instance)` 区分面、线、点、捕捉点和文字。用 `index.primitives(model, path)` 可在不展开几何的情况下取得直接实例的图元总数 `count`、类型并集 `types` 和实体判断 `all_surfaces_solid`。重复实例分别计数，子路径不计入。只有存在含面的片段且每个这样的片段都带有效实体标志时，实体判断才为真。版本号指文件内部格式编号，10 以前默认为面，65 以前忽略实体位，96 起识别文字位。
 
+对内部版本 5 以前的内联模型，按几何编号查询 `model.inline_projection->runtime_checksums`。解析器可以重算圆、圆柱、点集和带状线面等几何的运行时校验值，支持原始 UV 数组。带法线或颜色等尚未确认编码的几何返回空值。零是有效校验值。按路径编号查询 `first_instances` 可得到 NWF 变换和外观重置使用的首个实例，空路径或顺序未确定时返回 `nwd::none`。这两个数组只在版本 5 以前填充，原始校验字段和实例顺序保持不变。
+
+For inline streams before version 5, index `model.inline_projection->runtime_checksums` by geometry ID. The reader reconstructs runtime keys for circles, cylinders, point sets and strips, including raw UV arrays. Unsupported encodings such as normal or color arrays yield an empty optional. Zero is a valid key. Index `first_instances` by path ID for the first instance used by NWF transforms and appearance resets. Empty paths and uncertain order return `nwd::none`. Both arrays are empty from version 5 onward. The original checksum fields and instance order are preserved.
+
 `fragment_flags(model, instance)` decodes the saved flags for the source version. The packed appearance index is separate from the appearance object ID. Use `primitive_types(model, instance)` for one fragment or `index.primitives(model, path)` for the count and combined types of direct instances, including repeats. The solidity result requires at least one surface and uses saved flags without testing mesh topology.
 
 `triangle_indices()` 返回的索引指向顶点槽。位置通过 `geometry.coordinate_indices[slot]` 索引 `geometry.coordinates`，顶点属性通过 `attribute_value(attribute, slot)` 获取，以保留 UV 和法线接缝。

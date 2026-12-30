@@ -2816,6 +2816,12 @@ struct InlineModelProjection {
   std::vector<InlineFragmentSlot> fragment_slots;
   // Parallel to spatial_occurrences, none for a group or an unbound shape.
   std::vector<Id> spatial_instances;
+  // Before stream 5, indexed by Model::geometries. A missing entry means
+  // the runtime key could not be reconstructed. Zero is a valid key.
+  std::vector<std::optional<uint32_t>> runtime_checksums;
+  // Before stream 5, indexed by Model::paths. First runtime instance,
+  // or none when the path is empty or its first fragment is uncertain.
+  std::vector<Id> first_instances;
 };
 // Separate fragment streams in versions 28..31 use ordinal IDs. Each
 // candidate is a Model.paths occurrence, never an object or wire ID.

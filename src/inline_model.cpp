@@ -1,4 +1,6 @@
 #include "geometry_stream.hpp"
+#include "fragment_order.hpp"
+#include <zlib.h>
 namespace nwd::detail {
 template <class T>
 static const T &owned(const std::vector<T> &values, Id owner) {
@@ -11,6 +13,88 @@ static const T &owned(const std::vector<T> &values, Id owner) {
 }
 static Id mapped(const std::vector<InlineObjectBinding> &values, Id owner) {
   return owner == none ? none : owned(values, owner).value;
+}
+// The pre-5 reader serializes a fresh, uncompressed geometry object using
+// current array widths. Hash the original arrays, including unused vertices.
+// Projected strip_indices may be expanded even when the wire array is empty.
+static std::optional<uint32_t>
+primitive_checksum(const GeometryPrimitiveObject &p,
+                   const GeometryCoordinateObject *coords,
+                   const GeometryObjectArena &arena) {
+  if ((p.type != 94 && p.type != 95 && p.type != 96) ||
+      p.attributes[1] != none || p.attributes[2] != none)
+    return {};
+  uint32_t sum = 1;
+  size_t bytes = 0;
+  auto append = [&](const void *data, size_t n) {
+    if (n) {
+      sum = static_cast<uint32_t>(
+          adler32_z(sum, static_cast<const Bytef *>(data), n));
+      bytes += n;
+    }
+  };
+  auto word = [&](uint32_t v) { append(&v, sizeof(v)); };
+  word(100);
+  word(p.type);
+  if (coords) {
+    // Early streams store raw XYZ triples, with no coordinate palette.
+    if (coords->quantization || coords->values.size() != coords->indices.size() * 3)
+      return {};
+    for (size_t i = 0; i < coords->indices.size(); ++i)
+      if (coords->indices[i] != i)
+        return {};
+    word(101);
+    word(60);
+    word(static_cast<uint32_t>(coords->indices.size()));
+    append(coords->values.data(), coords->values.size() * sizeof(float));
+  } else {
+    word(0);
+  }
+  if (p.attributes[0] != none) {
+    const auto &uv = owned(arena.attributes, p.attributes[0]).data;
+    if (uv.type != 61 || !uv.raw || uv.bits != 32 ||
+        uv.indices.size() != uv.palette_count ||
+        uv.packed_palette.size() != uv.indices.size() * 8)
+      return {};
+    for (size_t i = 0; i < uv.indices.size(); ++i)
+      if (uv.indices[i] != static_cast<int32_t>(i))
+        return {};
+    word(coords ? 102 : 101);
+    word(61);
+    word(uv.palette_count);
+    append(uv.packed_palette.data(), uv.packed_palette.size());
+  } else {
+    word(0);
+  }
+  word(0); // normals
+  word(0); // colors
+  if (p.type == 96) {
+    word(p.flags);
+  } else {
+    word(static_cast<uint32_t>(p.lengths.size()));
+    std::array<uint16_t, 256> lengths;
+    size_t used = 0;
+    for (auto length : p.lengths) {
+      if (length > UINT16_MAX)
+        return {};
+      lengths[used++] = static_cast<uint16_t>(length);
+      if (used == lengths.size()) {
+        append(lengths.data(), used * sizeof(uint16_t));
+        used = 0;
+      }
+    }
+    append(lengths.data(), used * sizeof(uint16_t));
+    if (p.type == 94) {
+      if (!p.implicit_indices || !p.indices.empty())
+        return {};
+      const uint32_t zero = 0;
+      append(&zero, (4 - bytes % 4) % 4);
+      word(0); // no explicit array before stream 20
+    }
+  }
+  const uint64_t zero = 0;
+  append(&zero, (8 - bytes % 8) % 8);
+  return sum;
 }
 void project_inline_model(Model &model, uint32_t version,
                           const Options &options) {
@@ -125,21 +209,36 @@ void project_inline_model(Model &model, uint32_t version,
               store_count + projection->geometries.size() <=
                   options.max_objects,
           "inline model geometry count limit");
+  if (version < 5) {
+    budget(store_count + projection->geometries.size(), sizeof(std::optional<uint32_t>));
+    projection->runtime_checksums.resize(store_count + projection->geometries.size());
+  }
   model.geometries.resize(store_count + projection->geometries.size());
   parallel_for(projection->geometries.size(), options.threads, [&](size_t i) {
     const auto binding = projection->geometries[i];
     const auto type = graph.objects[binding.owner].type;
     if (special_geometry_type(type)) {
-      model.geometries[binding.value] =
-          owned(arena.special, binding.owner).data;
+      const auto &g = owned(arena.special, binding.owner).data;
+      model.geometries[binding.value] = g;
+      if (version < 5 && (type == 104 || type == 105)) {
+        // Root header, flags and 10 or 13 floats, padded to eight bytes.
+        std::array<uint32_t, 16> data{100, type, g.flags};
+        std::memcpy(data.data() + 3, g.parameters.data(),
+                    (type == 104 ? 10 : 13) * sizeof(float));
+        projection->runtime_checksums[binding.value] = static_cast<uint32_t>(
+            adler32(1, reinterpret_cast<const Bytef *>(data.data()),
+                    type == 104 ? 56 : 64));
+      }
       return;
     }
     const auto &p = primitive(binding.owner);
     Geometry g;
     g.type = p.type;
     g.flags = p.flags;
+    const GeometryCoordinateObject *coords = nullptr;
     if (p.coordinates != none) {
       const auto &coordinates = owned(arena.coordinates, p.coordinates);
+      coords = &coordinates;
       require(p.vertex_count <= coordinates.indices.size(),
               "inline coordinate prefix");
       g.coordinates = coordinates.values;
@@ -179,6 +278,8 @@ void project_inline_model(Model &model, uint32_t version,
                          source.indices.begin() + p.vertex_count);
         g.attributes.push_back(std::move(a));
       }
+    if (version < 5)
+      projection->runtime_checksums[binding.value] = primitive_checksum(p, coords, arena);
     model.geometries[binding.value] = std::move(g);
   });
   model.geometry_references.resize(projection->geometry_references.size());
@@ -331,6 +432,10 @@ void project_inline_model(Model &model, uint32_t version,
                               ? mapped(projection->instances, id)
                               : none;
     projection->spatial_instances.push_back(instance);
+  }
+  if (version < 5) {
+    budget(model.paths.size(), sizeof(Id));
+    index_early_fragments(model, *projection);
   }
   model.fragment_version = version;
   model.inline_projection = std::move(projection);

@@ -1,4 +1,5 @@
 #include "geometry_stream.hpp"
+#include "fragment_order.hpp"
 #include "asset_textures.hpp"
 #include "nwd/studio.hpp"
 #include "studio_points.hpp"
@@ -283,8 +284,11 @@ ProjectAppearance resolve_appearance(const Project &p, Id node, Id instance,
   const auto ids = leaf.appearance_reset_index->instances(
       model.instances.at(instance).path);
   require(!ids.empty(), "NWF appearance reset path");
-  const auto first = model.inline_projection ? ids.back() : ids.front();
-  const auto original = model.instances[first].appearance;
+  const auto first = first_fragment(model, ids);
+  // If the first fragment is ambiguous, retain each source appearance.
+  // Reset preparation reports a conflict when these appearances differ.
+  const auto original = first == none ? stack.base.appearance
+                                      : model.instances[first].appearance;
   if (original != none)
     return {leaf.source, leaf.model, original};
   // Descendant occurrences have larger IDs. Within a block the default
@@ -586,12 +590,19 @@ class Loader {
       if (!prior)
         continue;
       leaf.appearance_reset_index = model_index(node);
-      if (out.sources[leaf.source].version < 5 && model(node).inline_projection) {
-        for (const auto &frag : model(node).instances)
-          if (leaf.appearance_reset_index->instances(frag.path).size() > 1) {
+      const auto &m = model(node);
+      if (m.fragment_version < 5 && m.inline_projection) {
+        for (Id i = 0; i < m.instances.size(); ++i) {
+          const auto &frag = m.instances[i];
+          const auto ids = leaf.appearance_reset_index->instances(frag.path);
+          if (ids.size() > 1 && ids.front() == i && first_fragment(m, ids) == none &&
+              std::any_of(ids.begin(), ids.end(), [&](Id id) {
+                return m.instances[id].appearance != frag.appearance;
+              })) {
             missing("unknown pre-5 inline fragment ordering for NWF appearance reset");
             break;
           }
+        }
       }
     }
   }
@@ -2257,20 +2268,15 @@ class Loader {
           if (auto g = path_guid(node, k))
             if (auto pos = guids.find(*g); pos != guids.end())
               pos->second.push_back(k);
-        if (buckets.empty() || m.fragment_version < 5)
+        if (buckets.empty())
           continue;
         const auto instances = index.instances(k);
         if (instances.empty())
           continue;
-        const bool reverse = m.fragment_version < 28 && m.inline_projection;
-        const auto instance = reverse ? instances.back() : instances.front();
-        auto ref = m.instances.at(instance).geometry_reference;
-        if (ref >= m.geometry_references.size())
+        const auto word = fragment_key(m, first_fragment(m, instances));
+        if (!word)
           continue;
-        auto word = m.geometry_references[ref].checksum;
-        if (m.fragment_version < 79 && !word)
-          word = 1;
-        if (auto pos = buckets.find({instances.size(), word}); pos != buckets.end())
+        if (auto pos = buckets.find({instances.size(), *word}); pos != buckets.end())
           pos->second.push_back(k);
       }
 
@@ -3516,15 +3522,8 @@ class Loader {
             require(std::isfinite(v), "nonfinite NWF snapshot product");
           continue;
         }
-        const auto source_version = out.sources[node.source].version;
-        // Separate tables append. Inline ReadStub inserts the new shape
-        // before its geometry is assigned. Its key is then zero, while each
-        // completed predecessor has a positive key in versions 5..27.
-        // Keep ModelIndex and source instances in their original order.
-        const auto first_id = m.inline_projection ? instances.back()
-                                                  : instances.front();
-        const auto &first = m.instances[first_id];
-        if (version < 240 && source_version < 5 && instances.size() > 1 &&
+        const auto first_id = first_fragment(m, instances);
+        if (version < 240 && first_id == none &&
             std::any_of(instances.begin(), instances.end(), [&](Id id) {
               return fragment_flags(m, m.instances[id]).has_internal_frame();
             })) {
@@ -3532,7 +3531,9 @@ class Loader {
           node.placement_supported = false;
           continue;
         }
-        if (version < 240 && fragment_flags(m, first).has_internal_frame()) {
+        if (version < 240 && first_id != none &&
+            fragment_flags(m, m.instances[first_id]).has_internal_frame()) {
+          const auto &first = m.instances[first_id];
           try {
             auto it = legacy_frames.find(leaf);
             if (it == legacy_frames.end()) {
