@@ -3216,6 +3216,8 @@ struct SavedComment {
   int64_t timestamp = 0; // source stream time, without timezone conversion
   uint64_t id = 0;
   int32_t status = 0;
+  // True only for an explicit null marker in the serialized comment.
+  bool author_is_null = false, text_is_null = false;
   // This field uses a different enumeration from ClashResult::status.
   std::optional<SavedCommentStatus> named_status(uint32_t version) const noexcept {
     if (version < 52 || status < 0 || status > 3)
@@ -3412,6 +3414,7 @@ struct Redline {
   bool tag_position_flag = false, tag_bounds_flag = false;
   std::array<double, 3> tag_position{};
   std::array<double, 6> tag_bounds{};
+  bool text_is_null = false; // explicit null marker on a text redline
 };
 struct AnimationKeyFrame {
   double time = 0;

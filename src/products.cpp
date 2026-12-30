@@ -115,8 +115,8 @@ void comments(Cursor &r, std::vector<SavedComment> &out,
               const Options &options, uint32_t version) {
   for (auto n = count(r, options.max_objects); n; --n) {
     SavedComment v;
-    v.author = r.string();
-    v.text = r.string();
+    v.author = r.string(&v.author_is_null);
+    v.text = r.string(&v.text_is_null);
     v.timestamp = version >= 5 ? r.read<int64_t>() : r.read<int32_t>();
     if (version >= 47)
       v.id = r.u64();
@@ -323,7 +323,7 @@ Redline redline(Cursor &r, uint32_t version, const Options &options) {
     v.points.push_back(p);
   };
   if (v.type == RedlineType::text) {
-    v.text = r.string();
+    v.text = r.string(&v.text_is_null);
     point();
   } else if (v.type == RedlineType::cloud) {
     for (auto n = count(r, options.max_objects); n; --n)

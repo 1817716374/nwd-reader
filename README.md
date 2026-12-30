@@ -1750,6 +1750,40 @@ With no grid lines, the default assigns plane points (0, 0) and (10, 10) directl
 
 In supported streams through version 450, types 5 and 2 carry line and arc data. Other segment codes occupy a slot with just the type. The decoder preserves the index and reports these slots in `ProductBlock::diagnostic`. An invalid suffix or an unknown type in a later stream yields a `partial` block with bytes following the first unknown code retained. Use `grid_null_segment` on decoded records. Bounds and intersection queries reject participating null slots by default. Both options structs accept `skip_null_segments = true`. Skipped slots still count toward resource limits and intersection arms keep the saved segment indices.
 
+### 视点批注坐标 / Redline coordinates
+
+`RedlineMapping` 把保存视点和碰撞视图中的二维批注点映射到归一化窗口或屏幕。以下示例保留批注和点在原列表中的下标。图纸传入 `RedlineSpace::sheet`，三维模型传入 `RedlineSpace::model`。标签的三维锚点与包围盒是独立数据，分别由 `tag_position_flag` 和 `tag_bounds_flag` 指示有效性。
+
+Use `RedlineMapping` for the 2D points of a saved viewpoint or clash view. The example keeps the original redline and point indices. Pass `RedlineSpace::sheet` for sheets and `RedlineSpace::model` for models. The separate 3D tag anchor and box have their own validity flags, `tag_position_flag` and `tag_bounds_flag`.
+
+```cpp
+#include <nwd/redline.hpp>
+
+template<class Emit>
+void redline_points(const nwd::SavedItem& item, nwd::RedlineSpace space,
+                    uint32_t width, uint32_t height, Emit emit) {
+    auto mapping = nwd::RedlineMapping::from_item(item, space);
+    if (!mapping) return;
+    for (size_t i = 0; i < item.redlines.size(); ++i) {
+        const auto& points = item.redlines[i].points;
+        for (size_t j = 0; j < points.size(); ++j)
+            emit(i, j, mapping->to_screen(points[j], width, height));
+    }
+}
+```
+
+`from_item` 在缺少视点或相机时返回空值。映射使用相机宽高比、垂直视角或高度、右移和上移比例，图纸另计相机 XY 平移。窗口坐标从左下角 (0, 0) 到右上角 (1, 1)。`to_screen` 仅按视口宽高缩放，不翻转 Y、不取整、不裁剪。可用 `to_window`、`to_camera` 和 `from_screen` 做双向换算。若目标视口已调整相机宽高比，直接用调整后的 `Camera` 构造映射。
+
+`from_item` returns no value if the view or camera is missing. Mapping uses aspect, vertical angle or height, and right/up offsets. Sheets also use the camera XY position. Window coordinates run from (0, 0) at bottom left to (1, 1) at top right. `to_screen` scales by viewport size without flipping Y, rounding or clipping. Use `to_window`, `to_camera` and `from_screen` for conversions. If your viewport adjusts the camera aspect, construct the mapping directly from that adjusted `Camera`.
+
+`redline_cameras_compatible` 比较同一坐标系下的投影和旋转。模型透视相机还须位置相同。正交相机默认检查位置和视向，`RedlineCameraRule::legacy_view_axis` 允许目标位置沿源视轴移动。图纸忽略位置差异。此判断不保证屏幕坐标相同。
+
+`redline_cameras_compatible` compares projection and rotation in a common coordinate system. Perspective model cameras require equal positions. Orthographic model cameras check position and direction by default. `RedlineCameraRule::legacy_view_axis` permits motion along the source view axis. Sheets ignore position differences. Compatible cameras can still produce different pixel coordinates.
+
+`first_redline_tag(item.redlines, comment_id)` 按评论编号返回本列表首个标签下标，未找到时返回 `nwd::none`。局部查找可匹配零编号，跨块关联仍使用 `SavedAnnotationIndex` 查询非零编号的全部候选。`SavedComment::author_is_null`、`SavedComment::text_is_null` 及 `Redline::text_is_null` 仅标记文件中的显式空值。
+
+`first_redline_tag(item.redlines, comment_id)` returns the first tag index in this list or `nwd::none`. It accepts zero for local comparisons. Use `SavedAnnotationIndex` for all nonzero candidates across blocks. `SavedComment::author_is_null`, `SavedComment::text_is_null` and `Redline::text_is_null` indicate explicit null string markers.
+
 ## 支持范围与错误处理
 
 产品数据通过 `Document::read_products()` 单独读取，也可设置 `Options.products = true`，从 `Scene.products` 或 `ProjectSource.products` 获取。它默认关闭，便于只读取模型数据的调用方控制耗时与内存。
