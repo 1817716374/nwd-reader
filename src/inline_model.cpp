@@ -14,41 +14,117 @@ static const T &owned(const std::vector<T> &values, Id owner) {
 static Id mapped(const std::vector<InlineObjectBinding> &values, Id owner) {
   return owner == none ? none : owned(values, owner).value;
 }
-// The pre-5 reader serializes a fresh, uncompressed geometry object using
-// current array widths. Hash the original arrays, including unused vertices.
-// Projected strip_indices may be expanded even when the wire array is empty.
-static std::optional<uint32_t>
-primitive_checksum(const GeometryPrimitiveObject &p,
-                   const GeometryCoordinateObject *coords,
-                   const GeometryObjectArena &arena) {
-  if ((p.type != 94 && p.type != 95 && p.type != 96) ||
-      p.attributes[1] != none || p.attributes[2] != none)
-    return {};
+// Serialize into the checksum sink in bounded batches. Snapshots share the
+// coordinates and UV prefix even when both display choices are unknown.
+struct GeometryChecksum {
   uint32_t sum = 1;
   size_t bytes = 0;
-  auto append = [&](const void *data, size_t n) {
+
+  void append(const void *data, size_t n) {
     if (n) {
       sum = static_cast<uint32_t>(
           adler32_z(sum, static_cast<const Bytef *>(data), n));
       bytes += n;
     }
-  };
-  auto word = [&](uint32_t v) { append(&v, sizeof(v)); };
-  word(100);
-  word(p.type);
+  }
+  void align(unsigned width) {
+    const uint64_t zero = 0;
+    append(&zero, (width - bytes % width) % width);
+  }
+  void word(uint32_t v) {
+    align(4);
+    append(&v, sizeof(v));
+  }
+  template <typename T>
+  bool convert(const AttributeArray &a, unsigned components) {
+    std::array<T, 256> buffer;
+    size_t used = 0;
+    for (size_t i = 0; i < a.indices.size(); ++i) {
+      const auto value = attribute_value(a, i);
+      for (unsigned j = 0; j < components; ++j) {
+        if constexpr (std::is_same_v<T, float>)
+          buffer[used++] = value[j];
+        else {
+          // The reader multiplies in single precision then truncates.
+          const float scaled = value[j] * (components == 3 ? 32767.f : 255.f);
+          if (!(scaled >= -0x1p31f && scaled < 0x1p31f))
+            return false;
+          buffer[used++] = static_cast<T>(static_cast<int32_t>(scaled));
+        }
+        if (used == buffer.size()) {
+          append(buffer.data(), used * sizeof(T));
+          used = 0;
+        }
+      }
+    }
+    append(buffer.data(), used * sizeof(T));
+    return true;
+  }
+  bool attribute(const AttributeArray *a, Id object, bool normal, bool compact,
+                 bool legacy_color = false) {
+    if (!a) {
+      word(0);
+      return true;
+    }
+    // A three-component color uses a different reader and has no proven
+    // conversion to the four-component representation.
+    if (normal ? (a->type != 59 && a->type != 100)
+               : (a->type != 57 && a->type != 58))
+      return false;
+    const uint32_t type = normal ? (compact ? 100 : 59) : (compact ? 58 : 57);
+    const unsigned components = normal ? 3 : 4;
+    const unsigned width = a->type == 100 ? 2 : a->type == 58 ? 1 : 4;
+    if (!a->raw || a->bits != width * 8 ||
+        a->indices.size() != a->palette_count ||
+        a->packed_palette.size() != a->indices.size() * components * width)
+      return false;
+    for (size_t i = 0; i < a->indices.size(); ++i)
+      if (a->indices[i] != static_cast<int32_t>(i))
+        return false;
+    word(object);
+    word(type);
+    if (!normal)
+      // csColorSet4f reads only the array. Its constructor supplies the
+      // color mode, so keep the absent raw field untouched.
+      word(legacy_color ? 0x1602u : a->flag);
+    word(a->palette_count);
+    if (type == a->type) {
+      append(a->packed_palette.data(), a->packed_palette.size());
+      return true;
+    }
+    if (!compact)
+      return convert<float>(*a, components);
+    return normal ? convert<uint16_t>(*a, components)
+                  : convert<uint8_t>(*a, components);
+  }
+};
+
+// Keep full source arrays, including vertices outside the projected prefix.
+static std::optional<uint32_t>
+primitive_checksum(const GeometryPrimitiveObject &p,
+                   const GeometryCoordinateObject *coords,
+                   const GeometryObjectArena &arena, const ObjectGraph &graph,
+                   std::optional<InlineDisplayOptions> selected,
+                   InlineModelProjection::DisplayKeys *alternatives) {
+  if (p.type != 94 && p.type != 95 && p.type != 96)
+    return {};
+  GeometryChecksum prefix;
+  prefix.word(100);
+  prefix.word(p.type);
+  Id next = 101;
   if (coords) {
-    // Early streams store raw XYZ triples, with no coordinate palette.
-    if (coords->quantization || coords->values.size() != coords->indices.size() * 3)
+    if (coords->quantization ||
+        coords->values.size() != coords->indices.size() * 3)
       return {};
     for (size_t i = 0; i < coords->indices.size(); ++i)
       if (coords->indices[i] != i)
         return {};
-    word(101);
-    word(60);
-    word(static_cast<uint32_t>(coords->indices.size()));
-    append(coords->values.data(), coords->values.size() * sizeof(float));
+    prefix.word(next++);
+    prefix.word(60);
+    prefix.word(static_cast<uint32_t>(coords->indices.size()));
+    prefix.append(coords->values.data(), coords->values.size() * sizeof(float));
   } else {
-    word(0);
+    prefix.word(0);
   }
   if (p.attributes[0] != none) {
     const auto &uv = owned(arena.attributes, p.attributes[0]).data;
@@ -59,42 +135,80 @@ primitive_checksum(const GeometryPrimitiveObject &p,
     for (size_t i = 0; i < uv.indices.size(); ++i)
       if (uv.indices[i] != static_cast<int32_t>(i))
         return {};
-    word(coords ? 102 : 101);
-    word(61);
-    word(uv.palette_count);
-    append(uv.packed_palette.data(), uv.packed_palette.size());
+    prefix.word(next++);
+    prefix.word(61);
+    prefix.word(uv.palette_count);
+    prefix.append(uv.packed_palette.data(), uv.packed_palette.size());
   } else {
-    word(0);
+    prefix.word(0);
   }
-  word(0); // normals
-  word(0); // colors
-  if (p.type == 96) {
-    word(p.flags);
-  } else {
-    word(static_cast<uint32_t>(p.lengths.size()));
-    std::array<uint16_t, 256> lengths;
-    size_t used = 0;
-    for (auto length : p.lengths) {
-      if (length > UINT16_MAX)
-        return {};
-      lengths[used++] = static_cast<uint16_t>(length);
-      if (used == lengths.size()) {
-        append(lengths.data(), used * sizeof(uint16_t));
-        used = 0;
+  auto source = [&](Id id) -> const AttributeArray * {
+    return id == none ? nullptr : &owned(arena.attributes, id).data;
+  };
+  const auto *normals = source(p.attributes[1]);
+  const auto *colors = source(p.attributes[2]);
+  const bool legacy_color =
+      colors && graph.objects.at(p.attributes[2]).type == 9;
+  auto finish = [&](GeometryChecksum sink) -> std::optional<uint32_t> {
+    if (p.type == 96) {
+      sink.word(p.flags);
+    } else {
+      sink.word(static_cast<uint32_t>(p.lengths.size()));
+      std::array<uint16_t, 256> lengths;
+      size_t used = 0;
+      for (auto length : p.lengths) {
+        if (length > UINT16_MAX)
+          return {};
+        lengths[used++] = static_cast<uint16_t>(length);
+        if (used == lengths.size()) {
+          sink.append(lengths.data(), used * sizeof(uint16_t));
+          used = 0;
+        }
+      }
+      sink.append(lengths.data(), used * sizeof(uint16_t));
+      if (p.type == 94) {
+        if (!p.implicit_indices || !p.indices.empty())
+          return {};
+        sink.word(0); // no explicit array before stream 20
       }
     }
-    append(lengths.data(), used * sizeof(uint16_t));
-    if (p.type == 94) {
-      if (!p.implicit_indices || !p.indices.empty())
-        return {};
-      const uint32_t zero = 0;
-      append(&zero, (4 - bytes % 4) % 4);
-      word(0); // no explicit array before stream 20
+    sink.align(8);
+    return sink.sum;
+  };
+  if (selected || (!normals && !colors)) {
+    const auto mode = selected.value_or(InlineDisplayOptions{});
+    if (!prefix.attribute(normals, next, true, mode.short_normals) ||
+        !prefix.attribute(colors, next + bool(normals), false, mode.byte_colors,
+                          legacy_color))
+      return {};
+    return finish(prefix);
+  }
+  require(alternatives != nullptr, "missing inline display key table");
+  auto &keys = *alternatives;
+  for (unsigned n = 0; n <= unsigned(normals != nullptr); ++n) {
+    auto with_normals = prefix;
+    if (!with_normals.attribute(normals, next, true, n != 0))
+      continue;
+    for (unsigned c = 0; c <= unsigned(colors != nullptr); ++c) {
+      auto sink = with_normals;
+      if (!sink.attribute(colors, next + bool(normals), false, c != 0,
+                          legacy_color))
+        continue;
+      keys[n + 2 * c] = finish(sink);
     }
   }
-  const uint64_t zero = 0;
-  append(&zero, (8 - bytes % 8) % 8);
-  return sum;
+  if (!normals) {
+    keys[1] = keys[0];
+    keys[3] = keys[2];
+  }
+  if (!colors) {
+    keys[2] = keys[0];
+    keys[3] = keys[1];
+  }
+  if (std::all_of(keys.begin(), keys.end(),
+                  [&](auto k) { return k == keys[0]; }))
+    return keys[0];
+  return {};
 }
 void project_inline_model(Model &model, uint32_t version,
                           const Options &options) {
@@ -180,6 +294,7 @@ void project_inline_model(Model &model, uint32_t version,
   budget(projection->appearances.size(), sizeof(Appearance));
   budget(projection->assets.size(), sizeof(Asset));
   budget(model.inline_partition->shape_bindings.size(), sizeof(Instance));
+  bool display_dependent = false;
   for (const auto &binding : projection->geometries) {
     const auto type = graph.objects[binding.owner].type;
     if (special_geometry_type(type)) {
@@ -187,6 +302,7 @@ void project_inline_model(Model &model, uint32_t version,
       continue;
     }
     const auto &p = primitive(binding.owner);
+    display_dependent |= p.attributes[1] != none || p.attributes[2] != none;
     if (p.coordinates != none)
       budget(owned(arena.coordinates, p.coordinates).values.size(),
              sizeof(float));
@@ -210,8 +326,14 @@ void project_inline_model(Model &model, uint32_t version,
                   options.max_objects,
           "inline model geometry count limit");
   if (version < 5) {
-    budget(store_count + projection->geometries.size(), sizeof(std::optional<uint32_t>));
-    projection->runtime_checksums.resize(store_count + projection->geometries.size());
+    const size_t count = store_count + projection->geometries.size();
+    budget(count, sizeof(std::optional<uint32_t>));
+    projection->runtime_checksums.resize(count);
+    projection->selected_display = options.inline_display;
+    if (display_dependent && !options.inline_display) {
+      budget(count, sizeof(InlineModelProjection::DisplayKeys));
+      projection->display_checksums.resize(count);
+    }
   }
   model.geometries.resize(store_count + projection->geometries.size());
   parallel_for(projection->geometries.size(), options.threads, [&](size_t i) {
@@ -278,8 +400,12 @@ void project_inline_model(Model &model, uint32_t version,
                          source.indices.begin() + p.vertex_count);
         g.attributes.push_back(std::move(a));
       }
-    if (version < 5)
-      projection->runtime_checksums[binding.value] = primitive_checksum(p, coords, arena);
+    if (version < 5) {
+      auto &keys = projection->display_checksums;
+      projection->runtime_checksums[binding.value] = primitive_checksum(
+          p, coords, arena, graph, options.inline_display,
+          keys.empty() ? nullptr : &keys[binding.value]);
+    }
     model.geometries[binding.value] = std::move(g);
   });
   model.geometry_references.resize(projection->geometry_references.size());

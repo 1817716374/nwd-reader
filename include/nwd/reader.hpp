@@ -17,6 +17,15 @@ inline constexpr Id none = UINT32_MAX;
 struct Error : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
+// Display settings used when an early file is reserialized for NWF keys.
+// These do not change the original attribute data or file compression.
+struct InlineDisplayOptions {
+  bool short_normals = false;
+  bool byte_colors = false;
+  constexpr unsigned index() const {
+    return unsigned(short_normals) | (unsigned(byte_colors) << 1);
+  }
+};
 struct Options {
   unsigned threads = 0;
   unsigned normal_bits =
@@ -32,6 +41,8 @@ struct Options {
                                  // approximate spatial merging.
   uint64_t max_decoded_chunk = 2ull << 30;
   uint64_t max_objects = 20000000;
+  // Unknown by default. Test one consistent combination per NWF path.
+  std::optional<InlineDisplayOptions> inline_display;
 };
 struct Chunk {
   std::string name;
@@ -2816,12 +2827,27 @@ struct InlineModelProjection {
   std::vector<InlineFragmentSlot> fragment_slots;
   // Parallel to spatial_occurrences, none for a group or an unbound shape.
   std::vector<Id> spatial_instances;
-  // Before stream 5, indexed by Model::geometries. A missing entry means
-  // the runtime key could not be reconstructed. Zero is a valid key.
+  // Before stream 5, indexed by Model::geometries. Empty if unknown or
+  // dependent on unspecified display options. Zero is a valid key.
   std::vector<std::optional<uint32_t>> runtime_checksums;
   // Before stream 5, indexed by Model::paths. First runtime instance,
   // or none when the path is empty or its first fragment is uncertain.
   std::vector<Id> first_instances;
+  // Allocated only for display-dependent models with unspecified options.
+  // For each geometry, index by InlineDisplayOptions::index(). An invariant
+  // key in runtime_checksums takes precedence over these alternatives.
+  using DisplayKeys = std::array<std::optional<uint32_t>, 4>;
+  std::vector<DisplayKeys> display_checksums;
+  std::optional<InlineDisplayOptions> selected_display;
+  std::optional<uint32_t> checksum(Id geometry,
+                                   InlineDisplayOptions display) const {
+    if ((selected_display && display.index() != selected_display->index()) ||
+        geometry >= runtime_checksums.size())
+      return {};
+    if (runtime_checksums[geometry] || geometry >= display_checksums.size())
+      return runtime_checksums[geometry];
+    return display_checksums[geometry][display.index()];
+  }
 };
 // Separate fragment streams in versions 28..31 use ordinal IDs. Each
 // candidate is a Model.paths occurrence, never an object or wire ID.

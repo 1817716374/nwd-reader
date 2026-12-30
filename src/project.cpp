@@ -2273,11 +2273,11 @@ class Loader {
         const auto instances = index.instances(k);
         if (instances.empty())
           continue;
-        const auto word = fragment_key(m, first_fragment(m, instances));
-        if (!word)
-          continue;
-        if (auto pos = buckets.find({instances.size(), *word}); pos != buckets.end())
-          pos->second.push_back(k);
+        each_first_key(m, instances, [&](uint32_t word) {
+          if (auto pos = buckets.find({instances.size(), word});
+              pos != buckets.end())
+            pos->second.push_back(k);
+        });
       }
 
       // A source path can have only one saved owner. Equal scores keep the
