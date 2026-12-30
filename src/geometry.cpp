@@ -245,26 +245,35 @@ static AttributeArray attribute_payload(Cursor &r, uint32_t type, uint32_t n,
   require(n <= max_entries && n <= 100000000, "vertex attribute count limit");
   AttributeArray a;
   a.type = type;
-  if (a.type == 58) {
-    a.flag = r.u32();
-    a.bits = 8;
+  const bool color = type >= 56 && type <= 58;
+  if (color) {
+    a.flag = r.u32(); // LcOglColorSet enum, independent of the array format
+    a.bits = type == 58 ? 8u : 32u;
   } else if (a.type == 100 || a.type == 59)
     a.bits = normal_bits;
   else if (a.type == 61)
     a.bits = 32;
   else
     r.fail("unsupported vertex attribute " + std::to_string(a.type));
-  const unsigned mode = type == 58 ? 4 : type == 61 ? 8 : 2;
-  const bool compressed = !context || (context->compression.flags & mode);
+  const unsigned mode = color ? 4 : type == 61 ? 8 : 2;
+  // ColorSet3f always reads an Array3f. ColorSet4f needs the model
+  // compression context to distinguish a float table from a direct array.
+  const bool compressed = type != 56 &&
+                          (context ? (context->compression.flags & mode) != 0
+                                   : type != 57);
   if (context) {
     if (type == 100)
       a.bits = normal_bits >= 1 && normal_bits <= 15 ? normal_bits : 16;
+    if (type == 57 && compressed)
+      a.bits = context->compression.color_precision;
     if (type == 58) {
       auto bits = context->compression.color_precision;
       a.bits = bits >= 1 && bits <= 7 ? bits : 8;
     }
   }
   int32_t slots = r.read<int32_t>();
+  if (color && !compressed)
+    require(slots >= 0, "packed color in raw mode");
   if (context) {
     require(compressed || slots >= 0,
             "compressed attribute in raw stream mode");
@@ -273,6 +282,8 @@ static AttributeArray attribute_payload(Cursor &r, uint32_t type, uint32_t n,
               "compressed integer attribute requires packed payload");
     if (compressed && slots < 0 && type == 59 && a.bits > 32)
       throw UnsupportedLayout("float-normal packed precision above 32");
+    if (compressed && slots < 0 && type == 57 && a.bits > 32)
+      throw UnsupportedLayout("float-color packed precision above 32");
   }
   if (a.type == 61 && slots < 0) {
     require(slots == -static_cast<int64_t>(n), "UV slot count mismatch");
@@ -304,12 +315,11 @@ static AttributeArray attribute_payload(Cursor &r, uint32_t type, uint32_t n,
               "UV index outside palette");
     return a;
   }
-  if (((a.type == 61 && compressed) ||
-       (a.type == 59 && context && compressed)) &&
-      slots >= 0) {
+  if (compressed && slots >= 0 &&
+      (a.type == 61 || a.type == 57 || (a.type == 59 && context))) {
     require(static_cast<uint32_t>(slots) == n,
             "float attribute slot count mismatch");
-    const auto components = a.type == 61 ? 2u : 3u;
+    const auto components = a.type == 61 ? 2u : a.type == 57 ? 4u : 3u;
     auto floats = r.u32();
     require(floats % components == 0, "float attribute palette size");
     a.palette_count = floats / components;
@@ -342,7 +352,7 @@ static AttributeArray attribute_payload(Cursor &r, uint32_t type, uint32_t n,
     a.palette_count = slots;
     a.raw = true;
     a.bits = a.type == 100 ? 16 : a.type == 58 ? 8 : 32;
-    unsigned components = a.type == 61 ? 2 : a.type == 58 ? 4 : 3;
+    unsigned components = a.type == 61 ? 2 : type == 57 || type == 58 ? 4 : 3;
     auto raw = r.raw(uint64_t(n) * components * a.bits / 8);
     a.packed_palette.assign(raw.begin(), raw.end());
     if (a.bits == 32)
@@ -360,7 +370,7 @@ static AttributeArray attribute_payload(Cursor &r, uint32_t type, uint32_t n,
   require(slots == -static_cast<int64_t>(n), "attribute slot count mismatch");
   require(a.palette_count <= max_entries && a.palette_count <= 100000000,
           "attribute palette count limit");
-  unsigned components = a.type == 58 ? 4 : 3;
+  unsigned components = color ? 4 : 3;
   size_t bytes =
       4 * ((uint64_t(a.palette_count) * components * a.bits + 31) / 32);
   auto raw = r.raw(bytes);
@@ -371,6 +381,8 @@ static AttributeArray attribute_payload(Cursor &r, uint32_t type, uint32_t n,
       a.indices[j] = static_cast<int32_t>(j);
   } else
     a.indices = indices(r, n);
+  if (type == 57 && a.bits == 0 && n)
+    a.finite = false; // zero code divided by a zero scale
   for (auto j : a.indices) {
     require(j >= (a.type == 100 || a.type == 59 ? -6 : 0) &&
                 (j < 0 || static_cast<uint32_t>(j) < a.palette_count),
@@ -462,8 +474,14 @@ static Geometry geometry_record(std::span<const uint8_t> data,
     if (!oid)
       continue;
     require(oid >= 102, "unexpected attribute object reference");
+    const auto type = r.u32();
+    if (context)
+      require(slot == 0   ? type == 61
+              : slot == 1 ? type == 59 || type == 100
+                          : type >= 56 && type <= 58,
+              "primitive attribute object type");
     g.attributes.push_back(
-        attribute_payload(r, r.u32(), n, normal_bits, context, max_entries));
+        attribute_payload(r, type, n, normal_bits, context, max_entries));
   }
   if (g.type == 96) {
     if (!context || context->version >= 14)
@@ -505,6 +523,19 @@ Geometry detail::decode_geometry_record(std::span<const uint8_t> data,
   return geometry_record(data, selected.compression.normal_precision,
                          !(selected.compression.flags & 1), false, &selected,
                          max_entries);
+}
+Geometry decode_primitive_record(std::span<const uint8_t> data,
+                                 uint32_t version,
+                                 const GeometryCompression &compression,
+                                 uint64_t max_entries) {
+  detail::Cursor header(data, "primitive record");
+  detail::require(header.u32() == 100, "primitive root ID");
+  const auto type = header.u32();
+  detail::require(type >= 94 && type <= 96, "expected a primitive record");
+  detail::GeometryStreamContext context;
+  context.version = version;
+  context.compression = compression;
+  return detail::decode_geometry_record(data, context, 0, max_entries);
 }
 std::vector<uint32_t> triangle_indices(const Geometry &g) {
   std::vector<uint32_t> out;

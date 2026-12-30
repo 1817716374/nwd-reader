@@ -81,7 +81,7 @@ inline GeometryCompression read_geometry_compression(Cursor &r,
     out.normal_precision = r.byte();
     out.color_precision = r.byte();
     out.texture_coordinate_precision = r.byte();
-    (void)r.byte(); // native reserved byte, not a precision field
+    out.reserved_byte = r.byte(); // native reserved byte, retained raw
     out.coordinate_precision = r.read<float>();
   }
   return out;

@@ -432,6 +432,22 @@ NWF 匹配诊断优先用位 16 的路径盒评分。仅有位 32 时使用节�
 
 NWF diagnostics score the bit 16 path box first and use the node box for bit 32 alone. Spatial filtering checks placed fragments separately. Bit 32 still needs wider validation on original files. The default strict bindings remain independent.
 
+**顶点颜色和几何记录 / Vertex colors and geometry records**
+
+`Model::geometry_compression` 保存本模型的原始配置，缺块时为空。版本 26 起 `reserved_byte` 保存第 8 字节。使用 `attribute_value(array, slot)` 按顶点槽读取颜色。类型 56 保存 RGB 三个浮点数，返回值的第四项是空位，不能当作透明度。类型 57 保存 RGBA 浮点数组、共享浮点值表或打包值表。常规打包分量除以 `2^bits - 1`，与类型 58 的字节扩展规则不同。三种颜色的原始枚举均保存在 `flag`。检查 `finite` 可发现非有限分量。
+
+`Model::geometry_compression` retains the source settings for that model. An absent block leaves the optional empty. From version 26, `reserved_byte` retains byte 8. Call `attribute_value(array, slot)` with a vertex slot. Type 56 has three float components. Ignore the unused fourth lane. Type 57 stores RGBA as direct floats, a shared float table or packed codes. Ordinary packed float colors divide by `2^bits - 1`. Type 58 expands codes to bytes. For all three types, `flag` preserves the saved enum. Check `finite` before using the result.
+
+已有解压后的单条几何记录时，可使用下列接口。它接受类型 94、95、96 的完整记录，包含根对象编号 100。浮点颜色的打包位宽支持 0 至 32，0 位产生非有限值，32 位按有符号 32 位向量运算还原。旧接口 `decode_geometry()` 未接收颜色精度，浮点颜色按直接数组处理。
+
+For one decompressed triangle-strip, line-strip or point record (94, 95, 96), include the root object ID 100. Packed float colors support widths 0 through 32. Zero width yields nonfinite values. Width 32 uses signed 32-bit vector arithmetic. The older `decode_geometry()` interface has no color precision argument and reads float colors as direct arrays.
+
+```cpp
+auto geometry = nwd::decode_primitive_record(
+    record_bytes, scene.version,
+    model.geometry_compression.value_or(nwd::GeometryCompression{}));
+```
+
 **按公共字段定义读取属性 / Schema-backed attributes**
 
 对于文件版本号 410 及以上的类型 184，先用节点属性引用的 `graph` 和 `object` 定位属性。调用 `schema_attribute(model.graphs.at(ref.graph), ref.object)` 可借用实例。没有该类属性时返回空指针。已保存的空实例仍有对象，其 `schema == nwd::none`。共享节点用 `model.shared_nodes` 查询。字段定义取自所属文件的 `scene.schemas`，分区的 `schema_references` 不会重排表中的编号。
@@ -1329,9 +1345,9 @@ for (const auto& path : locator.paths) {
 
 通过 `read_scene()` 读取并且 `PresenterData.associations_verified` 为true时，`model` 指向所属模型，NWD分配记录中的 `paths` 对应该模型的路径索引。`node_scope=true` 表示覆盖共享节点：用 `path_reference()` 取得节点身份，处理它的各次出现；路径范围则保持特定出现位置。NWF 通过 `load_project()` 并设置 `ProjectOptions.reader.products = true` 时，用 `Project.product_bindings` 返回 Presenter、TextureSpace、Hyperlink 和 NodeOverride 的候选关联。`owner` 是 NWF 的引用出现节点，`block/record` 指向该 source 的产品块和记录；`kind` 区分列表，`node_scope` 区分路径或节点范围。仅 `status == ProductBindingStatus::resolved` 时使用 `node/path` 访问联合模型目标。`empty` 表示空选择器，`unresolved` 表示缺少路径上下文或匹配不唯一，并使项目报告不完整。不同引用位置保持独立，源记录和共享几何不复制。单独 `read_products()` 不绑定模型。
 
-`Document::read_scene()` 按模型范围读取几何压缩配置，分别选择坐标、法线、颜色、UV、带长度和带索引的编码；存在配置时按该配置单次解码。不同模型使用各自的配置，重复或损坏的配置会报错。`Options::normal_bits` 非零时显式覆盖法线精度；没有配置块时保留候选模式检查。
+`Document::read_scene()` 按模型范围读取几何压缩配置，分别选择坐标、法线、颜色、UV、带长度和带索引的编码；存在配置时按该配置单次解码。不同模型使用各自的配置，重复或损坏的配置会报错。`Options::normal_bits` 非零时显式覆盖法线精度；模型没有配置块时按零配置读取。
 
-顶点属性保留各自的 `bits`、原始/打包数据和索引。短整型法线支持 1–16 位有效精度，字节颜色支持 1–8 位，浮点法线的打包载荷支持 0–32 位；`attribute_value()` 按属性类型还原数值。颜色先扩展到字节，低精度最大值不会强制变成 1。未压缩 UV 及压缩流内的浮点法线/UV 浮点值表均可读取。单独的 `decode_geometry()` 仍保留原有参数及记录封装约定。浮点法线超过 32 位的编码不支持。旧版共享对象的支持范围见下文。
+顶点属性保留各自的 `bits`、原始/打包数据和索引。短整型法线支持 1–16 位有效精度，字节颜色支持 1–8 位，浮点法线的打包载荷支持 0–32 位；`attribute_value()` 按属性类型还原数值。类型 58 的颜色先扩展到字节，低精度最大值不会强制变成 1。未压缩 UV 及压缩流内的浮点法线/UV 浮点值表均可读取。单独的 `decode_geometry()` 仍保留原有参数及记录封装约定。浮点法线超过 32 位的编码不支持。旧版共享对象的支持范围见下文。
 
 浮点法线的 0 位值表分量返回零；1 位值表分量按保存编码解码，可能产生 NaN 或无穷值，`AttributeArray::finite` 为 false，文件读取路径给出顶点属性诊断。六个标准轴引用直接返回单位轴，不受值表精度影响；只含这些轴引用的数组保持有效。24–32 位分量按带符号整数转单精度浮点，保留该转换的舍入结果。原始浮点数组和压缩流内的浮点值表不套用打包精度。
 

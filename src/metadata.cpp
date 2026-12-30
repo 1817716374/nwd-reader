@@ -696,13 +696,15 @@ public:
                                    std::move(value.quantization)});
       break;
     }
+    case 56:
+    case 57:
     case 58:
     case 59:
     case 61:
     case 100: {
       auto &arena = geometry_arena();
       const auto start = r.pos;
-      if (o.type == 58)
+      if (o.type >= 56 && o.type <= 58)
         (void)r.u32();
       const int64_t slots = r.read<int32_t>();
       r.pos = start;
@@ -1349,6 +1351,13 @@ public:
               "Protein schema parent type");
       break;
     }
+    case 186:
+    case 187:
+      // Registered cache nodes inherit empty ReadContents/WriteContents.
+      // Keep the ordinary graph identity, never synthesize a primitive.
+      if (version < 443 || !geometry_context)
+        throw UnsupportedLayout("unverified cache-node stream context");
+      break;
     case 185: {
       o.strings.push_back(str());
       if (version >= 447)

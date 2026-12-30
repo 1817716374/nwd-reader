@@ -2519,6 +2519,15 @@ struct LegacyFragmentTable {
   bool hierarchy_loaded = false;
   bool run_paths_present = false;
 };
+struct GeometryCompression {
+  uint32_t flags = 0;
+  uint8_t normal_precision = 0, color_precision = 0,
+          texture_coordinate_precision = 0;
+  float coordinate_precision = 0;
+  // Raw byte at offset 7 in version-26+ compression records. Native code
+  // consumes it as reserved; its value is retained without interpretation.
+  std::optional<uint8_t> reserved_byte;
+};
 struct Model {
   std::string name;
   std::vector<Id> schema_references; // Scene.schemas indices; none for null
@@ -2545,6 +2554,10 @@ struct Model {
   double meters_per_unit = 0;
   bool raw_coordinates = false;
   unsigned normal_bits = 0;
+  // Saved source configuration; absent when this model has no config block.
+  // The standalone raw_coordinates/normal_bits fields retain their existing
+  // decoded/override behavior.
+  std::optional<GeometryCompression> geometry_compression;
   std::shared_ptr<const LegacyFragmentTable> legacy_fragments;
   // Separate streams (28+). Sorted zero-based positions in the serialized
   // arrays, concatenated before nulls are skipped for the native slot table.
@@ -3648,12 +3661,6 @@ struct SceneProperties {
   std::string saved_filename;
   std::optional<std::array<uint8_t, 16>> guid;
   uint64_t legacy_value = 0; // retained field; native reader discards it
-};
-struct GeometryCompression {
-  uint32_t flags = 0;
-  uint8_t normal_precision = 0, color_precision = 0,
-          texture_coordinate_precision = 0;
-  float coordinate_precision = 0;
 };
 struct FileSerial {
   std::string value;
@@ -5017,6 +5024,12 @@ std::array<double, 16> project_world_matrix(const Project &, Id node,
 Geometry decode_geometry(std::span<const uint8_t> data,
                          unsigned normal_bits = 8, bool raw_coordinates = false,
                          bool raw_strips = false);
+// One complete triangle-strip, line-strip or point record (94/95/96).
+// Use the source model's compression settings, or {} for a missing block.
+Geometry decode_primitive_record(std::span<const uint8_t> data,
+                                 uint32_t version,
+                                 const GeometryCompression &compression,
+                                 uint64_t max_entries = 100000000);
 enum class TextStyleStatus {
   not_text,
   null_style,
@@ -5035,7 +5048,8 @@ TextStyleResolution resolve_text_style(const Model &, const Geometry &);
 CurrentView decode_current_view(std::span<const uint8_t> data,
                                 uint32_t version);
 std::vector<uint32_t> triangle_indices(const Geometry &geometry);
-// On-demand slot decoding: XYZ normals, RGBA colors, or UV in the first lanes.
+// On-demand slot decoding: XYZ normals, RGB/RGBA colors or UV.
+// Unused lanes are zero. Type 56 has three components and no saved alpha.
 // Short normals divide by 32767; values are not clamped or renormalized.
 // Nonfinite source values and decoded results (including one-bit float normal
 // palettes) are retained. No expanded vertex arrays are cached.

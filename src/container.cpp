@@ -551,6 +551,7 @@ Scene Document::read_scene() const {
             version(), read_geometry_compression(fields, version()),
             true,      {},
             false,     {}};
+        m.geometry_compression = geometry_context->compression;
         fields.exact();
         out.parsed_chunks[found->second] = true;
       }

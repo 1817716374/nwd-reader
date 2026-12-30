@@ -7,8 +7,7 @@ std::array<float, 4> attribute_value(const AttributeArray &a, size_t slot) {
   bool float_color = a.type == 56 || a.type == 57;
   require(normal || float_color || a.type == 58 || a.type == 61,
           "unsupported attribute type");
-  require(!float_color || a.raw,
-          "packed float color is not a legacy raw array");
+  require(a.type != 56 || a.raw, "packed RGB is not a ColorSet3f");
   auto index = a.indices[slot];
   std::array<float, 4> out{};
   if (index < 0) {
@@ -54,7 +53,7 @@ std::array<float, 4> attribute_value(const AttributeArray &a, size_t slot) {
     }
   } else {
     require(a.type == 100  ? a.bits >= 1 && a.bits <= 16
-            : a.type == 59 ? a.bits <= 32
+            : a.type == 59 || a.type == 57 ? a.bits <= 32
                            : a.bits >= 1 && a.bits <= 8,
             "unsupported attribute precision");
     for (unsigned j = 0; j < components; ++j) {
@@ -74,6 +73,12 @@ std::array<float, 4> attribute_value(const AttributeArray &a, size_t slot) {
                 // yields division by zero. Retain the resulting IEEE values.
                 : static_cast<float>(signed_value) /
                       static_cast<float>((1u << ((a.bits - 1) & 31)) - 1);
+      } else if (a.type == 57) {
+        // The vectorized reader converts both lanes as signed int32 after
+        // shifting a 32-bit one and subtracting one. Width 32 yields -1.
+        const auto scale = a.bits == 32 ? -1 : int32_t((1u << a.bits) - 1);
+        out[j] = static_cast<float>(std::bit_cast<int32_t>(value)) /
+                 static_cast<float>(scale);
       } else
         out[j] = static_cast<float>(value << (8 - a.bits)) / 255.f;
     }
