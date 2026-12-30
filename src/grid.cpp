@@ -1,6 +1,7 @@
 #include <nwd/grid.hpp>
 #include "internal.hpp"
 #include "surface_frame.hpp"
+#include "affine_factor.hpp"
 #include <algorithm>
 #include <cmath>
 #include <numbers>
@@ -87,10 +88,73 @@ GridSystemView::GridSystemView(const GridSystem &system)
   detail::require(levels.size() < none, "grid level count limit");
   for (size_t i = 0; i < levels.size(); ++i) {
     detail::require(std::isfinite(levels[i].elevation), "nonfinite grid level");
+    max_height_ = std::max(max_height_, std::abs(levels[i].elevation));
     if (i && levels[i - 1].elevation > levels[i].elevation)
       sorted_ = false;
   }
 }
+
+GridSystemView GridSystemView::apply(const std::array<double, 16> &m,
+                                     double scale) const {
+  GridSystemView out = *this;
+  out.frame_ = detail::transformed_surface_frame(frame_, m);
+  detail::require(out.frame_.x != std::array<double, 3>{} &&
+                      out.frame_.y != std::array<double, 3>{} &&
+                      out.frame_.z != std::array<double, 3>{},
+                  "degenerate placed grid frame");
+  out.scale_ *= scale;
+  detail::require(std::isfinite(out.scale_) && out.scale_ > 0,
+                  "invalid grid placement scale");
+  if (!system_->levels.empty()) {
+    // The source extrema bound every level, regardless of saved order.
+    detail::require(std::isfinite(max_height_ * out.scale_),
+                    "placed grid elevation overflow");
+  }
+  return out;
+}
+
+GridSystemView
+GridSystemView::transformed(const std::array<double, 16> &affine) const {
+  const auto factors = detail::factor_affine(affine);
+  detail::require(factors.value.has_value(), "invalid grid affine transform");
+  const auto &s = factors.value->scales;
+  return apply(affine, std::abs(((s[0] + s[1]) + s[2]) / 3));
+}
+double GridSystemView::level_elevation(Id level) const {
+  detail::require(level < system_->levels.size(), "grid level out of range");
+  return system_->levels[level].elevation * scale_;
+}
+GridVerticalExtents
+GridSystemView::vertical_extents(const GridLine &line) const {
+  auto ext = grid_vertical_extents(line);
+  if (ext.lower == GridLimit::open || ext.lower == GridLimit::closed)
+    ext.minimum *= scale_;
+  if (ext.upper == GridLimit::open || ext.upper == GridLimit::closed)
+    ext.maximum *= scale_;
+  return ext;
+}
+std::optional<GridCurve>
+GridSystemView::curve(const GridSegment &segment) const {
+  auto out = grid_curve(segment);
+  if (!out || scale_ == 1)
+    return out;
+  for (auto &v : out->origin)
+    v *= scale_;
+  if (out->kind == GridCurve::Kind::line) {
+    out->first *= scale_;
+    out->last *= scale_;
+    if (!(out->last > 0) || !std::isfinite(out->last))
+      return {};
+  } else {
+    out->radius *= scale_;
+    if (!(out->radius > 0) || !std::isfinite(out->radius))
+      return {};
+  }
+  if (!finite_point(out->origin))
+    return {};
+  return out;
+}
+
 double GridSystemView::elevation(const std::array<double, 3> &point) const {
   double h = 0;
   for (size_t i = 0; i < 3; ++i)
@@ -101,19 +165,20 @@ double GridSystemView::elevation(const std::array<double, 3> &point) const {
 GridLevelRange GridSystemView::levels_at(double h) const {
   detail::require(std::isfinite(h), "invalid grid elevation");
   const auto &levels = system_->levels;
-  const auto it =
-      sorted_
-          ? std::upper_bound(
-                levels.begin(), levels.end(), h,
-                [](double v, const GridLevel &l) { return v < l.elevation; })
-          : std::find_if(levels.begin(), levels.end(),
-                         [h](const GridLevel &l) { return h < l.elevation; });
+  const auto it = sorted_
+                      ? std::upper_bound(levels.begin(), levels.end(), h,
+                                         [this](double v, const GridLevel &l) {
+                                           return v < l.elevation * scale_;
+                                         })
+                      : std::find_if(levels.begin(), levels.end(),
+                                     [this, h](const GridLevel &l) {
+                                       return h < l.elevation * scale_;
+                                     });
   const Id i = static_cast<Id>(it - levels.begin());
   return {i ? i - 1 : none, it == levels.end() ? none : i};
 }
 std::array<double, 3> GridSystemView::point_at(Id level, const XY &xy) const {
-  detail::require(level < system_->levels.size(), "grid level out of range");
-  const double height = system_->levels[level].elevation;
+  const double height = level_elevation(level);
   auto point = frame_.location;
   for (size_t i = 0; i < 3; ++i) {
     point[i] += height * frame_.z[i];
@@ -338,7 +403,11 @@ bool label_before(std::string_view a, std::string_view b) {
 
 GridIntersectionIndex::GridIntersectionIndex(const GridSystem &system,
                                              GridIntersectionOptions opt)
-    : view_(system) {
+    : GridIntersectionIndex(GridSystemView(system), opt) {}
+GridIntersectionIndex::GridIntersectionIndex(GridSystemView view,
+                                             GridIntersectionOptions opt)
+    : view_(view) {
+  const auto &system = view_.system();
   require(std::isfinite(opt.resolution) && opt.resolution > 0,
           "invalid grid resolution");
   const auto &lines = system.lines;
@@ -366,7 +435,7 @@ GridIntersectionIndex::GridIntersectionIndex(const GridSystem &system,
     Id lo = 0, hi = static_cast<Id>(levels.size());
     while (lo < hi) {
       Id mid = lo + (hi - lo) / 2;
-      double x = levels[order.empty() ? mid : order[mid]].elevation;
+      double x = view_.level_elevation(order.empty() ? mid : order[mid]);
       if (x < h || (upper && x == h))
         lo = mid + 1;
       else
@@ -390,7 +459,7 @@ GridIntersectionIndex::GridIntersectionIndex(const GridSystem &system,
     segments += line.segments.size();
     if (line.segments.empty())
       continue;
-    const auto ext = grid_vertical_extents(line);
+    const auto ext = view_.vertical_extents(line);
     require(ext.contains(0).has_value(),
             "unknown or invalid grid vertical extent");
     Range range{ext.lower == GridLimit::unbounded
@@ -403,7 +472,7 @@ GridIntersectionIndex::GridIntersectionIndex(const GridSystem &system,
       continue;
     active.push_back({i, range, curves.size(), line.segments.size()});
     for (const auto &segment : line.segments) {
-      auto curve = grid_curve(segment);
+      auto curve = view_.curve(segment);
       require(curve.has_value(), "invalid grid segment in intersection index");
       curves.push_back(*curve);
     }
@@ -454,7 +523,7 @@ XYZ GridIntersectionIndex::legacy_plane_direction(Id index, Id level,
   require(on_level(index, level), "grid intersection absent on level");
   const auto &ref = intersections_[index].arms[arm];
   const auto &source = view_.system().lines[ref.line].segments[ref.segment];
-  const auto curve = grid_curve(source);
+  const auto curve = view_.curve(source);
   require(curve.has_value(), "invalid grid intersection curve");
   const auto xy = curve->tangent(ref.parameter);
   // The legacy plane evaluates (origin + x * X) + y * Y in this order.

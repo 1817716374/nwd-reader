@@ -1683,6 +1683,48 @@ Use `arms[i].direction` for geometric tangents. For compatibility with older rea
 
 For arcs crossing 2π the default test compares normalized angles directly with the parameter interval. Set `GridIntersectionOptions::unwrap_arc_parameters = true` to lift angles below the start by one turn before testing. Returned parameters reflect that lift. The source arc and tolerance stay unchanged.
 
+### 项目轴网与引用坐标 / Grid placement in a project
+
+设置 `options.reader.products = true` 后 加载项目。`project_grid_blocks(project)` 按块的命名空间精确匹配模型或当前 NWF 场景。用 `source`、`block` 和 `node` 区分同一数据的多次引用。NWF 保存的汇总轴网可能与子文件的轴网重合，接口分别返回两者。下面取每套轴网在首个保存楼层上的有效段中点，输出米制坐标。
+
+Set `options.reader.products = true` before loading. Blocks match a model or the selected NWF context by exact namespace. Keep the source, block and occurrence node together. An NWF can store grids also present in its children. Both records remain available. This example emits segment midpoints in meters on the first saved level of each system.
+
+```cpp
+#include <nwd/grid.hpp>
+
+template<class Emit>
+void grid_midpoints(const nwd::Project& project, Emit emit) {
+    for (auto item : nwd::project_grid_blocks(project)) {
+        if (item.status != nwd::GridBindingStatus::bound) continue;
+        nwd::ProjectGridPlacement placement(project, item.node, item.block);
+        for (nwd::Id i = 0; i < placement.grids().systems.size(); ++i) {
+            auto view = placement.view(i);
+            const auto& grid = view.system();
+            if (grid.levels.empty()) continue;
+            for (const auto& line : grid.lines) {
+                auto in_range = view.vertical_extents(line).contains(view.level_elevation(0));
+                if (!in_range.value_or(false)) continue;
+                for (const auto& segment : line.segments) {
+                    auto curve = view.curve(segment);
+                    if (!curve) continue;
+                    auto point = view.point_at(0, curve->midpoint());
+                    for (double& x : point) x *= placement.meters_per_unit();
+                    emit(item, i, line.label, point);
+                }
+            }
+        }
+    }
+}
+```
+
+生产代码可记录非 `bound` 状态，区分命名空间缺失或重名、超出当前选择、解码不完整和无法定位。项目在使用期间须保持有效且不变。`steps()` 从内到外列出引用和生效的单位。每步先变换坐标系，再按带符号主缩放值的平均数取绝对值，更新长度、半径、标高和有限边界。圆弧参数仍为弧度。非等比缩放时，直接对曲线采样点乘矩阵会得到不同的结果。
+
+Inspect non-`bound` entries for missing or ambiguous namespaces, unselected contexts, incomplete blocks and unavailable placements. Keep the project alive and unchanged. Each entry in `steps()` describes a reference and effective units, from inner to outer. Each step transforms the frame and scales dimensions by the absolute mean of its signed principal scales. Arc angles stay in radians. Under nonuniform scaling this differs from applying the matrix to sampled points.
+
+`view.point_at` 接收变换后的平面坐标。`GridIntersectionIndex index(view)` 的查询点和结果均使用根文件单位。仅在换算到米时乘一次 `meters_per_unit()`，无需再应用 `to_parent`。独立的列主序仿射矩阵可以通过 `view.transformed(matrix)` 应用。
+
+Pass placed XY coordinates to `view.point_at`. Queries and results for `GridIntersectionIndex index(view)` use root units. Multiply positions once by `meters_per_unit()` to convert to meters. The view already accounts for reference placement. Use `view.transformed(matrix)` for an additional column-major affine transform.
+
 ## 支持范围与错误处理
 
 产品数据通过 `Document::read_products()` 单独读取，也可设置 `Options.products = true`，从 `Scene.products` 或 `ProjectSource.products` 获取。它默认关闭，便于只读取模型数据的调用方控制耗时与内存。

@@ -8,6 +8,7 @@
 #include "guid_store.hpp"
 #include "nwc_companion.hpp"
 #include "model_base_action.hpp"
+#include "grid_project.hpp"
 #include "xref_string.hpp"
 #include <cctype>
 #include <fstream>
@@ -4305,6 +4306,7 @@ Matrix nwf_transform_matrix(const NwfTransformOverride &t) {
       matrix[12 + i] = t.values[i];
   return matrix;
 }
+double detail::grid_unit_meters(uint32_t units) { return unit(units); }
 Matrix model_base_matrix(const Model &m) {
   return attribute_matrix(base_attribute(m));
 }

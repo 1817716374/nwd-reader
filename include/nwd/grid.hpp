@@ -33,30 +33,6 @@ struct GridLevelRange {
   Id preferred() const noexcept { return below == none ? above : below; }
 };
 
-// Borrows one immutable system. Build once per system. The frame and points
-// use the source document's coordinates and units, before project placement.
-class GridSystemView {
-  const GridSystem *system_;
-  SurfaceFrame frame_;
-  bool sorted_ = true;
-
-public:
-  // Throws for nonfinite frame/levels and degenerate fitted axes.
-  explicit GridSystemView(const GridSystem &);
-  GridSystemView(GridSystem &&) = delete;
-  GridSystemView(const GridSystem &&) = delete;
-  const GridSystem &system() const noexcept { return *system_; }
-  const SurfaceFrame &frame() const noexcept { return frame_; }
-  bool sorted_levels() const noexcept { return sorted_; }
-  double elevation(const std::array<double, 3> &point) const;
-  GridLevelRange levels_at(double elevation) const;
-  GridLevelRange levels_at(const std::array<double, 3> &point) const {
-    return levels_at(elevation(point));
-  }
-  std::array<double, 3> point_at(Id level,
-                                 const std::array<double, 2> &xy) const;
-};
-
 // Straight segment parameters are distances from the start. Circular
 // parameters are radians measured counterclockwise from the first radius.
 // An arc uses the end point for direction only. Original points stay intact.
@@ -84,6 +60,85 @@ struct GridCurve {
 // returns nullopt. A coincident pair of arc endpoints does not imply a turn.
 std::optional<GridCurve> grid_curve(const GridSegment &) noexcept;
 
+// Borrows one immutable source system. The default view uses source units.
+// A transformed view keeps the same raw system and uses placed coordinates.
+class GridSystemView {
+  const GridSystem *system_;
+  SurfaceFrame frame_;
+  bool sorted_ = true;
+  double scale_ = 1, max_height_ = 0;
+  friend class ProjectGridPlacement;
+  GridSystemView apply(const std::array<double, 16> &, double scale) const;
+
+public:
+  // Throws for nonfinite frame/levels and degenerate fitted axes.
+  explicit GridSystemView(const GridSystem &);
+  GridSystemView(GridSystem &&) = delete;
+  GridSystemView(const GridSystem &&) = delete;
+  const GridSystem &system() const noexcept { return *system_; }
+  const SurfaceFrame &frame() const noexcept { return frame_; }
+  // Column-major affine. Refit the frame and apply a uniform local
+  // dimension scale, including for anisotropic model changes.
+  GridSystemView transformed(const std::array<double, 16> &affine) const;
+  double dimension_scale() const noexcept { return scale_; }
+  double level_elevation(Id level) const;
+  GridVerticalExtents vertical_extents(const GridLine &) const;
+  std::optional<GridCurve> curve(const GridSegment &) const;
+  bool sorted_levels() const noexcept { return sorted_; }
+  double elevation(const std::array<double, 3> &point) const;
+  GridLevelRange levels_at(double elevation) const;
+  GridLevelRange levels_at(const std::array<double, 3> &point) const {
+    return levels_at(elevation(point));
+  }
+  std::array<double, 3> point_at(Id level,
+                                 const std::array<double, 2> &xy) const;
+};
+
+// One entry per matching project node and product block. A SceneSet may
+// already contain systems also present in referenced files. Keep both.
+enum class GridBindingStatus {
+  bound,
+  unmatched_namespace,
+  ambiguous_namespace,
+  outside_selection,
+  incomplete_block,
+  unplaced
+};
+struct ProjectGridBlock {
+  Id source = none, block = none,
+     node = none; // NWF node or individual model node
+  GridBindingStatus status = GridBindingStatus::unmatched_namespace;
+};
+std::vector<ProjectGridBlock>
+project_grid_blocks(const Project &, uint64_t max_entries = 1'000'000);
+
+struct GridPlacementStep {
+  Id reference_node = none; // occurrence carrying the NWF reference
+  uint32_t flags = 0;       // evaluated model base change, zero for no update
+  uint32_t input_units = 0, output_units = 0;
+  std::array<double, 16> affine{};
+  double scale = 1; // absolute mean of signed principal scales
+};
+
+// Borrows a decoded block in an immutable Project. Steps are applied from
+// the inner reference outward. Root coordinates use root units, not meters.
+class ProjectGridPlacement {
+  const Grids *grids_ = nullptr;
+  std::vector<GridPlacementStep> steps_;
+  uint32_t root_units_ = 0;
+  double meters_per_unit_ = 1;
+
+public:
+  ProjectGridPlacement(const Project &, Id node, Id block);
+  ProjectGridPlacement(Project &&, Id, Id) = delete;
+  ProjectGridPlacement(const Project &&, Id, Id) = delete;
+  const Grids &grids() const noexcept { return *grids_; }
+  std::span<const GridPlacementStep> steps() const noexcept { return steps_; }
+  uint32_t root_units() const noexcept { return root_units_; }
+  double meters_per_unit() const noexcept { return meters_per_unit_; }
+  GridSystemView view(Id system) const;
+};
+
 // Limits apply to the complete system. A budget or arithmetic failure
 // throws Error before an index can be returned.
 struct GridIntersectionOptions {
@@ -99,7 +154,7 @@ struct GridIntersectionOptions {
 struct GridIntersectionArm {
   Id line = none, segment = none; // segment index within this line
   double parameter = 0;
-  std::array<double, 3> direction{}; // source coordinates, increasing parameter
+  std::array<double, 3> direction{}; // view coordinates, increasing parameter
 };
 struct GridIntersection {
   std::array<double, 2> xy{};
@@ -107,7 +162,7 @@ struct GridIntersection {
 };
 struct GridIntersectionMatch {
   Id level = none, intersection = none;
-  std::array<double, 3> point{}; // source coordinates
+  std::array<double, 3> point{}; // view coordinates
   double distance = 0;           // in the selected level's local XY plane
 };
 
@@ -123,6 +178,7 @@ class GridIntersectionIndex {
   std::vector<Range> ranges_;
 
 public:
+  explicit GridIntersectionIndex(GridSystemView, GridIntersectionOptions = {});
   explicit GridIntersectionIndex(const GridSystem &,
                                  GridIntersectionOptions = {});
   GridIntersectionIndex(GridSystem &&, GridIntersectionOptions = {}) = delete;
