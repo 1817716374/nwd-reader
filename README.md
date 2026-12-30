@@ -281,6 +281,7 @@ cmake --build build-examples --config Release --parallel
 | `LightWorksArchive` | 引擎版本、类型定义、字段语义及保留身份的实体记录 |
 | `PublishInformation` / `CacheMetadata` | 发布属性与源文件缓存配置 |
 | `HyperlinkOverrides` / `NodeOverrides` | 保存的超链接、位置及路径/节点级覆盖记录 |
+| `PropertyOverrides` | 用户属性类别、属性值、局部对象表及路径或节点选择器 |
 | `load_project()` | 加载文件及其引用，返回项目节点、共享源和纹理 |
 | `Project.sources` / `Project.nodes` | 共享源文件与独立引用出现构成的文件树 |
 | `Model` / `ModelIndex` | 模型几何、实例、属性、结构路径及查询索引 |
@@ -430,6 +431,20 @@ Call `logical_bounds(model, index)` with the native NWD/NWC model and its own `M
 NWF 匹配诊断优先用位 16 的路径盒评分。仅有位 32 时使用节点盒。空间筛选单独检查放置后的片段是否相交。位 32 的结果仍需更多原始文件验证，默认严格绑定不采用推算结果。
 
 NWF diagnostics score the bit 16 path box first and use the node box for bit 32 alone. Spatial filtering checks placed fragments separately. Bit 32 still needs wider validation on original files. The default strict bindings remain independent.
+
+**属性覆盖与路径字典 / Property overrides and path dictionaries**
+
+用 `Document::read_products()` 读取 `LcOpPropertyOverrideElement`。每条 `PropertyOverrides::records` 保存选择器和类别。类别含显示名称和有序属性。属性名、字符串和对象引用由该块的 `objects` 解析。覆盖与模型原始属性分开返回，调用方可保留两者的来源。
+
+Read `LcOpPropertyOverrideElement` with `Document::read_products()`. Each record in `PropertyOverrides::records` holds selectors and categories with display names and ordered properties. Resolve names, strings and object references against the block’s `objects`. Overrides remain separate from the model’s original properties.
+
+文件版本号小于 34 时，属性、超链接和纹理空间覆盖各有私有路径表。`embedded_map->entries` 保留文件顺序。通过 `record` 访问 `records`，超链接则按 `node_scope` 选择 `nodes` 或 `paths`。开启 `Options::products` 读取场景后，先检查 `associations_verified`，再用同序的 `embedded_targets` 访问 `Scene::models[model].paths`，跳过 `nwd::none`。原始选择器始终保留局部编号。
+
+Before file version 34, property, hyperlink and texture space overrides each have a private path map. Iterate `embedded_map->entries` in file order. Use `record` to index `records`, or for hyperlinks, `nodes` or `paths` according to `node_scope`. With `Options::products` enabled, check `associations_verified` after `read_scene()`. Use the parallel `embedded_targets` to index `Scene::models[model].paths`, skipping `nwd::none`. Raw selectors retain their local IDs.
+
+NWF 工程开启 `ProjectOptions::reader.products` 后，按 `Project::product_bindings` 中的 `owner`、`block` 和 `record` 查来源。属性覆盖的类型是 `ProductBindingKind::property_override`。使用已解析的 `node` 和 `path` 区分重复引用。诊断私有编号时用 `nwf_path_table(project, owner, NwfPathDomain::product, block)`。
+
+For NWF, set `options.reader.products = true` on your `ProjectOptions`. Locate the source via `owner`, `block` and `record` in `Project::product_bindings`. For `ProductBindingKind::property_override`, use the resolved `node` and `path` to distinguish repeated references. With path diagnostics enabled, query private IDs via `nwf_path_table(project, owner, NwfPathDomain::product, block)`.
 
 **NWF 路径匹配诊断 / NWF path diagnostics**
 
@@ -1194,7 +1209,7 @@ The optional fields on `Culling` retain the stored modes. Use `loaded_near_mode(
 
 `SpatialHierarchy.nodes` 使用 `parent/first_child/next_sibling` 表达邻接关系。类型1/4的 `fragment` 和 `partition_fragment_slot()` 保留根 Partition 片段表槽号。`associations_verified` 只表示空间树块已按块名前缀绑定到来源模型；它不表示片段槽号可直接用于 `Model.instances`。读取场景并开启 `Options::products` 后，可用 `instance_for_fragment_slot(slot)` 查询实例索引。只有 `fragment_slots_verified` 为真且槽号有效时才返回值。独立片段表的映射要求内部版本在 28 至 448 之间，所有片段通过边界检查，且保存的槽号均在表内。若校验失败，原始槽号仍保留，可检查 `fragment_mapping_diagnostic`。单独 `read_products()` 保留未绑定状态。实例仍引用共享几何。
 
-`HyperlinkOverrides.paths/nodes` 和 `NodeOverrides.paths/nodes` 分别保存路径级、节点级覆盖；节点记录的 `paths` 保留显式选择器或隐式候选列表。`TextureSpaceOverrides` 复用纹理空间记录。三种类型通过 `read_scene()` 读取时，共用与 Presenter 相同的模型命名空间和路径校验：只有 `associations_verified` 为true时，才能用 `model` 访问所属模型、将选择器视为该模型的路径索引。节点范围通过 `path_reference()` 取得共享节点身份；单独 `read_products()` 不绑定模型。
+`HyperlinkOverrides.paths/nodes` 和 `NodeOverrides.paths/nodes` 分别保存路径级、节点级覆盖。超链接类别从版本 5 起保存，位置从版本 7 起保存。`TextureSpaceOverrides` 复用纹理空间记录。通过 `read_scene()` 读取时，先校验 `associations_verified`。属性、超链接和纹理空间覆盖有 `embedded_map` 时请按上文的路径字典使用 `embedded_targets`，没有私有表时才直接使用模型的显式路径索引。节点范围通过 `path_reference()` 取得共享节点身份。单独 `read_products()` 不绑定模型。
 
 `NodeOverrides.mask_value_encoding` 为true时，`flags` 的低字节是覆盖掩码，高字节是覆盖值。以 `mask = flags & 0xff`、`values = (flags >> 8) & 0xff` 计算，基础状态的覆盖结果为 `(base & ~mask) | (values & mask)`。旧版位字保持原值。
 

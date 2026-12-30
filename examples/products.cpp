@@ -129,6 +129,14 @@ static int run(const std::filesystem::path &path) {
               std::get_if<nwd::PublishInformation>(&block.value))
         std::cout << "  title=" << publish->title
                   << " author=" << publish->author << '\n';
+      if (const auto *overrides =
+              std::get_if<nwd::PropertyOverrides>(&block.value)) {
+        for (const auto &record : overrides->records)
+          for (const auto &category : record.categories)
+            std::cout << (record.node_scope ? "  node" : "  path")
+                      << " category=" << category.name
+                      << " properties=" << category.properties.size() << '\n';
+      }
       if (const auto *links =
               std::get_if<nwd::HyperlinkOverrides>(&block.value))
         std::cout << "  hyperlink paths=" << links->paths.size() << '\n';

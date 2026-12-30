@@ -51,8 +51,8 @@ std::vector<Id> first_source_paths(const Model &model) {
   return std::move(sequences.canonical);
 }
 
-static std::vector<Id> embedded_targets(const Model &model, uint32_t kind,
-                                         std::span<const NwfPath> paths) {
+std::vector<Id> embedded_targets(const Model &model, uint32_t kind,
+                                 std::span<const NwfPath> paths) {
   std::vector<Id> targets(paths.size(), none);
   if (kind != 0)
     targets[0] = 0;

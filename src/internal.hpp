@@ -330,8 +330,55 @@ void read_source_references(Cursor &, std::vector<NwfReference> &,
                             const Options &options = {});
 CurrentView read_current_view(Cursor &, uint32_t version);
 ExternalReferenceTable read_xref_table(Cursor &, const Options &);
-void read_texture_spaces(Cursor &, std::vector<NwfTextureSpace> &, uint32_t,
-                         bool implicit_node_map, const Options &);
+std::shared_ptr<const LegacyPathDictionary>
+read_texture_spaces(Cursor &, std::vector<NwfTextureSpace> &, uint32_t,
+                    bool implicit_node_map, const Options &);
+void read_dictionary_map(Cursor &, LegacyPathDictionary &, uint64_t &budget);
+std::vector<Id> embedded_targets(const Model &, uint32_t kind,
+                                 std::span<const NwfPath> paths);
+// Protocol values follow each selector, including null or missing ones.
+template <class Read>
+std::shared_ptr<const LegacyPathDictionary>
+read_path_dictionary(Cursor &r, uint32_t version, bool implicit, uint64_t &budget,
+                     Read read) {
+  auto count = [&]() {
+    const auto n = r.u32();
+    require(n <= budget && n <= (r.data.size() - r.pos) / 4,
+            "path dictionary count outside stream/resource limit");
+    budget -= n;
+    return n;
+  };
+  if (version >= 34) {
+    for (bool node : {false, true})
+      for (auto n = count(); n; --n)
+        read(node, read_path_selector(r, implicit, node, budget));
+    return {};
+  }
+  auto map = std::make_shared<LegacyPathDictionary>();
+  read_dictionary_map(r, *map, budget);
+  for (auto n = count(); n; --n) {
+    auto scope = r.u32();
+    require(scope <= 1, "invalid legacy dictionary scope");
+    auto &key = map->entries.emplace_back();
+    key.node_scope = scope != 0;
+    std::vector<Id> ids;
+    if (key.node_scope) {
+      for (;;) {
+        const auto id = r.u32();
+        if (id > uint32_t(INT32_MAX)) {
+          key.terminator = id;
+          break;
+        }
+        require(budget > 0, "legacy dictionary selector limit");
+        --budget;
+        ids.push_back(id);
+      }
+    } else
+      ids.push_back(r.u32());
+    key.record = read(key.node_scope, std::move(ids));
+  }
+  return map;
+}
 void read_nw5_cache_tail(Cursor &, std::vector<CachedReference> &, int32_t &,
                          std::vector<Value> &, ObjectReader &, uint32_t version,
                          const Options &, uint64_t &budget);

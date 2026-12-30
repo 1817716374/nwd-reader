@@ -3544,6 +3544,18 @@ struct TextureSpace {
   double cylinder_cap_threshold = 0;
   std::vector<uint32_t> directions; // box: 6 pairs; cylinder: 4 enums
 };
+// Before version 34 one local map precedes an interleaved dictionary.
+// The selector IDs in the value records always keep their wire namespace.
+struct PathDictionaryEntry {
+  bool node_scope = false;
+  Id record = none; // index into paths/nodes, or the unified texture records
+  Id terminator = none; // signed negative end marker for a node list
+};
+struct LegacyPathDictionary {
+  uint32_t kind = 0, flags = 0;
+  std::vector<NwfPath> paths;
+  std::vector<PathDictionaryEntry> entries; // wire order
+};
 struct NwfTextureSpace {
   bool node_scope =
       false; // shared node identity, otherwise exact path identity
@@ -3556,6 +3568,8 @@ struct TextureSpaceOverrides {
   std::vector<NwfTextureSpace> records;
   Id model = none; // read_scene(): exact source model namespace
   bool associations_verified = false;
+  std::shared_ptr<const LegacyPathDictionary> embedded_map;
+  std::vector<Id> embedded_targets; // parallel to entries after read_scene()
 };
 enum class ProductStatus { not_handled, decoded, partial, failed };
 struct DatabaseFieldMapping {
@@ -3800,6 +3814,26 @@ struct HyperlinkOverrides {
   bool implicit_node_map = false;
   Id model = none;
   bool associations_verified = false;
+  std::shared_ptr<const LegacyPathDictionary> embedded_map;
+  std::vector<Id> embedded_targets; // parallel to entries after read_scene()
+};
+struct PropertyOverrideCategory {
+  std::string name; // user-visible category name
+  std::vector<Property> properties; // names and values use the block graph
+};
+struct PropertyOverride {
+  bool node_scope = false;
+  std::vector<Id> paths;
+  std::vector<PropertyOverrideCategory> categories;
+};
+struct PropertyOverrides {
+  std::vector<PropertyOverride> records;
+  ObjectGraph objects;
+  bool implicit_node_map = false;
+  Id model = none;
+  bool associations_verified = false;
+  std::shared_ptr<const LegacyPathDictionary> embedded_map;
+  std::vector<Id> embedded_targets; // parallel to entries after read_scene()
 };
 struct NodeOverride {
   uint32_t path_link = none, flags = 0;
@@ -4034,7 +4068,8 @@ using ProductValue = std::variant<
     ExternalReferenceTable, FileDatabase, HyperlinkOverrides,
     GeometryCompression, FileSerial, NodeOverrides, PublishInformation,
     CacheMetadata, CacheDocumentName, TextureSpaceOverrides, SpatialHierarchy,
-    PresenterData, PresenterLights, RenderStyleData, ProductThumbnail>;
+    PresenterData, PresenterLights, RenderStyleData, ProductThumbnail,
+    PropertyOverrides>;
 struct ProductBlock {
   ProductStatus status = ProductStatus::not_handled;
   uint64_t decoded_bytes = 0, consumed_bytes = 0;
@@ -4203,6 +4238,7 @@ struct NwfContext {
   Id global_asset = none; // compatibility: direct asset tail of last block
   std::vector<NwfAppearanceSnapshot> appearance_snapshots;
   std::vector<std::string> unparsed_core;
+  std::shared_ptr<const LegacyPathDictionary> texture_space_map;
 };
 struct NwfData {
   std::string path_map_namespace;  // directory prefix owning the implicit map
@@ -4229,6 +4265,7 @@ struct NwfData {
   // Other sheet namespaces in directory order. The legacy fields above hold
   // the default context ("cache" when present, otherwise the first context).
   std::vector<NwfContext> additional_contexts;
+  std::shared_ptr<const LegacyPathDictionary> texture_space_map;
 };
 NwfData decode_nwf_scene_set(std::span<const uint8_t>, uint32_t version,
                              Options options = {});
@@ -4426,7 +4463,8 @@ enum class ProductBindingKind {
   presenter_texture,
   hyperlink,
   node_override,
-  texture_space
+  texture_space,
+  property_override
 };
 enum class ProductBindingStatus { resolved, empty, unresolved };
 struct ProductBinding {

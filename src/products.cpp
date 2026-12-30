@@ -1038,6 +1038,7 @@ bool supported(std::string_view kind) {
          kind == "LcOpNwdSerial" || kind == "LcOpNwdGeometryCompress" ||
          kind == "LcReMaterialElement" ||
          kind == "LcOpHyperlinksOverrideElement" ||
+         kind == "LcOpPropertyOverrideElement" ||
          kind == "LcOpFileDatabaseElement" ||
          kind == "LcOpFileDatabaseElementNWD" ||
          kind == "LcOpOdyScenePropsChunk" || kind == "LcOpOdyFileInfoChunk" ||
@@ -1088,6 +1089,9 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
   if (version < 82 && version != 72 && !early_view &&
       !(kind == "LcOpDBCache" && version >= 72) &&
       kind != "LcOpShadOverridesElement" &&
+      kind != "LcOpPropertyOverrideElement" &&
+      kind != "LcOpHyperlinksOverrideElement" &&
+      kind != "LcOpTextureSpaceElement" &&
       kind != "LcOpClashElement" && kind != "LcOpNextCommentIdElement" &&
       !(kind == "LcOpNwdSpatialHierarchy" && version >= 28))
     throw Unsupported("product version not validated below 82");
@@ -1184,7 +1188,8 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
   } else if (kind == "LcOpTextureSpaceElement") {
     auto &v = b.value.emplace<TextureSpaceOverrides>();
     v.implicit_node_map = implicit_node_map;
-    read_texture_spaces(r, v.records, version, implicit_node_map, options);
+    v.embedded_map = read_texture_spaces(r, v.records, version,
+                                         implicit_node_map, options);
   } else if (kind == "LcOpDBCache") {
     auto &v = b.value.emplace<CacheMetadata>();
     read_cache_metadata(v, r, version, options);
@@ -1258,6 +1263,37 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
         message += " " + name;
       throw Unsupported(std::move(message));
     }
+  } else if (kind == "LcOpPropertyOverrideElement") {
+    auto &v = b.value.emplace<PropertyOverrides>();
+    v.implicit_node_map = implicit_node_map;
+    ObjectReader objects(r.data, v.objects, version, options);
+    uint64_t budget = options.max_objects;
+    auto bounded_count = [&] {
+      const auto n = count(r, budget);
+      budget -= n;
+      return n;
+    };
+    v.embedded_map = read_path_dictionary(r, version, implicit_node_map, budget,
+        [&](bool node, std::vector<Id> ids) {
+          const auto record = static_cast<Id>(v.records.size());
+          auto &entry = v.records.emplace_back();
+          entry.node_scope = node;
+          entry.paths = std::move(ids);
+          for (auto n = bounded_count(); n; --n) {
+            auto &cat = entry.categories.emplace_back();
+            cat.name = r.string();
+            for (auto j = bounded_count(); j; --j) {
+              auto &p = cat.properties.emplace_back();
+              p.name = objects.object(r);
+              require(p.name == none || v.objects.objects.at(p.name).type == 52,
+                      "property override name type");
+              p.value = read_data_value(
+                  r, [&] { return objects.string(r); },
+                  [&] { return Reference{0, objects.object(r)}; });
+            }
+          }
+          return record;
+        });
   } else if (kind == "LcOpHyperlinksOverrideElement") {
     auto &v = b.value.emplace<HyperlinkOverrides>();
     v.implicit_node_map = implicit_node_map;
@@ -1273,10 +1309,14 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
         auto &link = entry.links.emplace_back();
         link.url = r.string();
         link.label = r.string();
-        link.category = objects.object(r);
-        require(link.category == none ||
-                    v.objects.objects.at(link.category).type == 52,
-                "hyperlink category type");
+        if (version >= 5) {
+          link.category = objects.object(r);
+          require(link.category == none ||
+                      v.objects.objects.at(link.category).type == 52,
+                  "hyperlink category type");
+        }
+        if (version < 7)
+          continue;
         for (auto p = bounded_count(); p; --p) {
           auto &xyz = link.positions.emplace_back();
           for (auto &x : xyz)
@@ -1284,16 +1324,19 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
         }
       }
     };
-    for (auto n = bounded_count(); n; --n) {
-      auto &entry = v.paths.emplace_back();
-      entry.path_link = r.u32();
-      links(entry);
-    }
-    for (auto n = bounded_count(); n; --n) {
-      auto &entry = v.nodes.emplace_back();
-      entry.paths = read_path_selector(r, implicit_node_map, true, budget);
-      links(entry);
-    }
+    v.embedded_map = read_path_dictionary(r, version, implicit_node_map, budget,
+        [&](bool node, std::vector<Id> ids) {
+          if (node) {
+            auto &entry = v.nodes.emplace_back();
+            entry.paths = std::move(ids);
+            links(entry);
+            return static_cast<Id>(v.nodes.size() - 1);
+          }
+          auto &entry = v.paths.emplace_back();
+          entry.path_link = ids.front();
+          links(entry);
+          return static_cast<Id>(v.paths.size() - 1);
+        });
   } else if (kind == "LcOpOdyScenePropsChunk") {
     auto &v = b.value.emplace<SceneProperties>();
     v.saved_filename = r.string();
@@ -1690,6 +1733,55 @@ void detail::read_guid_store(GuidStore &v, Cursor &r, const Options &options) {
       std::memcpy(v.guids.data(), bytes.data(), bytes.size());
   }
 }
+namespace {
+template <class T> bool bind_dictionary(T &v, const Model &m) {
+  using namespace detail;
+  const auto &map = *v.embedded_map;
+  if (m.paths.empty() || map.paths.empty())
+    return false;
+  const auto targets = embedded_targets(m, map.kind, map.paths);
+  bool complete = true;
+  v.embedded_targets.reserve(map.entries.size());
+  for (const auto &key : map.entries) {
+    std::span<const Id> ids;
+    if constexpr (std::is_same_v<T, HyperlinkOverrides>) {
+      if (key.node_scope)
+        ids = v.nodes.at(key.record).paths;
+      else
+        ids = {&v.paths.at(key.record).path_link, 1};
+    } else {
+      ids = v.records.at(key.record).paths;
+    }
+    // ReadPathsBetween votes on object identity, not on path numbers.
+    std::map<std::pair<Id, Id>, std::pair<Id, size_t>> votes;
+    Id selected = none;
+    size_t best = 0, first = ids.size();
+    for (size_t i = 0; i < ids.size(); ++i) {
+      const auto id = ids[i];
+      if (id == none || (!id && !map.kind))
+        continue;
+      if (id >= targets.size() || targets[id] == none) {
+        complete = false;
+        continue;
+      }
+      const auto path = targets[id];
+      if (!key.node_scope) {
+        selected = path;
+        break;
+      }
+      const auto ref = path_reference(m, path);
+      auto &vote = votes.try_emplace({ref.graph, ref.object}, Id(i), 0).first->second;
+      if (++vote.second > best || (vote.second == best && vote.first < first)) {
+        first = vote.first;
+        best = vote.second;
+        selected = targets[ids[first]];
+      }
+    }
+    v.embedded_targets.push_back(selected);
+  }
+  return complete;
+}
+} // namespace
 void detail::bind_product_paths(ProductBlock &block, std::string_view chunk,
                                 const std::vector<Model> &models) {
   if (block.status != ProductStatus::decoded)
@@ -1701,6 +1793,7 @@ void detail::bind_product_paths(ProductBlock &block, std::string_view chunk,
                       std::is_same_v<T, TextureSpaceOverrides> ||
                       std::is_same_v<T, NodeOverrides> ||
                       std::is_same_v<T, HyperlinkOverrides> ||
+                      std::is_same_v<T, PropertyOverrides> ||
                       std::is_same_v<T, SavedItems>) {
           v.model = none;
           v.associations_verified = false;
@@ -1744,6 +1837,20 @@ void detail::bind_product_paths(ProductBlock &block, std::string_view chunk,
               return;
             }
           }
+          if constexpr (std::is_same_v<T, HyperlinkOverrides> ||
+                        std::is_same_v<T, PropertyOverrides> ||
+                        std::is_same_v<T, TextureSpaceOverrides>) {
+            v.embedded_targets.clear();
+            if (v.embedded_map) {
+              if (v.model != none && !v.implicit_node_map)
+                v.associations_verified = bind_dictionary(v, models[v.model]);
+              if (!v.associations_verified) {
+                block.status = ProductStatus::partial;
+                block.diagnostic = "unresolved local dictionary selector";
+              }
+              return;
+            }
+          }
           if constexpr (std::is_same_v<T, NodeOverrides>) {
             if (v.embedded_map) {
               if (v.model != none && !v.implicit_node_map)
@@ -1771,7 +1878,8 @@ void detail::bind_product_paths(ProductBlock &block, std::string_view chunk,
             else if constexpr (std::is_same_v<T, PresenterData>)
               v.associations_verified = valid_selectors(v.material_bindings) &&
                                         valid_selectors(v.texture_bindings);
-            else if constexpr (std::is_same_v<T, TextureSpaceOverrides>)
+            else if constexpr (std::is_same_v<T, TextureSpaceOverrides> ||
+                               std::is_same_v<T, PropertyOverrides>)
               v.associations_verified = valid_selectors(v.records);
             else
               v.associations_verified =

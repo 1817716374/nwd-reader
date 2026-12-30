@@ -269,6 +269,8 @@ void product_selectors(const ProductData &products,
             lists(v.texture_bindings, ProductBindingKind::presenter_texture);
           } else if constexpr (std::is_same_v<T, TextureSpaceOverrides>)
             lists(v.records, ProductBindingKind::texture_space);
+          else if constexpr (std::is_same_v<T, PropertyOverrides>)
+            lists(v.records, ProductBindingKind::property_override);
           else if constexpr (std::is_same_v<T, HyperlinkOverrides> ||
                              std::is_same_v<T, NodeOverrides>) {
             constexpr auto kind = std::is_same_v<T, HyperlinkOverrides>
@@ -2616,7 +2618,28 @@ class Loader {
       const auto *v = std::get_if<NodeOverrides>(&value);
       return v ? v->embedded_map.get() : nullptr;
     };
+    const auto texture_block = data->texture_space_chunks.empty()
+                                   ? none : data->texture_space_chunks.back();
+    auto dictionary = [&](Id block) -> const LegacyPathDictionary * {
+      if (block == texture_block && data->texture_space_map)
+        return data->texture_space_map.get();
+      const auto &value = products->blocks[block].value;
+      if (auto *v = std::get_if<PropertyOverrides>(&value))
+        return v->embedded_map.get();
+      if (auto *v = std::get_if<HyperlinkOverrides>(&value))
+        return v->embedded_map.get();
+      if (auto *v = std::get_if<TextureSpaceOverrides>(&value))
+        return v->embedded_map.get();
+      return nullptr;
+    };
+    auto empty_dict = [](const LegacyPathDictionary &map, std::span<const Id> paths) {
+      return std::all_of(paths.begin(), paths.end(), [&](Id id) {
+        return id == none || (!id && !map.kind);
+      });
+    };
     auto empty_product = [&](Id block, std::span<const Id> paths) {
+      if (const auto *map = dictionary(block))
+        return empty_dict(*map, paths);
       if (auto map = embedded(block))
         return paths.front() == none || (!paths.front() && !map->kind);
       if (null_root && product_namespace(products->chunks[block].name) !=
@@ -2628,7 +2651,7 @@ class Loader {
     bool have_product_selectors = false, have_embedded = false;
     if (products)
       product_selectors(*products, inactive, [&](Id block, Id, auto, bool, auto paths) {
-        if (embedded(block))
+        if (embedded(block) || dictionary(block))
           have_embedded |= !empty_product(block, paths);
         else
           have_product_selectors |= !empty_product(block, paths);
@@ -2737,15 +2760,18 @@ class Loader {
           global_appearances = true;
       }
     }
+    const auto *texture_map = data->texture_space_map.get();
     const bool have_texture_targets = std::any_of(
-        data->texture_spaces.begin(), data->texture_spaces.end(),
-        [&](const auto &r) { return !empty_selector(r.paths); });
+        data->texture_spaces.begin(), data->texture_spaces.end(), [&](const auto &r) {
+          return texture_map ? !empty_dict(*texture_map, r.paths) : !empty_selector(r.paths);
+        });
+    have_embedded |= texture_map && have_texture_targets;
     const bool have_transforms = std::any_of(
         data->transform_overrides.begin(), data->transform_overrides.end(),
         [&](const auto &t) { return !empty_link(t.path); });
     const bool need_global = have_transforms || have_product_selectors ||
                              have_saved_paths || global_appearances ||
-                             have_texture_targets;
+                             (!texture_map && have_texture_targets);
     const bool review = options.index_nwf_paths;
     if (!need_global && !have_embedded && !review) {
       unresolved_products();
@@ -2923,7 +2949,11 @@ class Loader {
               b.status != ProductStatus::decoded ||
               product_namespace(products->chunks[block].name) != data->path_map_namespace)
             continue;
-          if (const auto *map = embedded(block))
+          if (texture_map && block == texture_block)
+            continue;
+          if (const auto *map = dictionary(block))
+            queue(Domain::product, block, map->kind, map->flags, map->paths, false);
+          else if (const auto *map = embedded(block))
             queue(Domain::product, block, map->kind, map->flags, map->paths, true);
           else if (const auto *items = std::get_if<SavedItems>(&b.value))
             if (const auto *map = items->embedded_path_map())
@@ -2932,6 +2962,9 @@ class Loader {
       for (Id i = 0; i < data->appearance_overrides.size(); ++i)
         if (const auto &set = data->appearance_overrides[i].implicit_set)
           queue(Domain::appearance, i, set->kind, set->flags, set->paths, true);
+      if (texture_map && texture_block != none)
+        queue(Domain::product, texture_block, texture_map->kind,
+              texture_map->flags, texture_map->paths, false);
       for (const auto &request : pending) {
         auto &tables = request.domain == Domain::global ? out.nwf_path_tables
                                                        : out.nwf_local_path_tables;
@@ -2939,7 +2972,7 @@ class Loader {
         table.owner = owner;
         table.domain = request.domain;
         table.record = request.record;
-        table.signed_nulls = request.domain == Domain::product &&
+        table.signed_nulls = request.domain == Domain::product && products &&
             std::holds_alternative<SavedItems>(products->blocks[request.record].value);
         project_paths(table, request.paths, request.kind, request.flags,
                       request.scope, path_unit_scale, lookups, request.suppress_competing,
@@ -3186,14 +3219,20 @@ class Loader {
         }
       }
     }
-    auto select_node =
-        [&](std::span<const Id> paths) -> std::optional<Location> {
+    // The active texture dictionary can be consumed both by core loading
+    // and by the product pass. Resolve its private IDs only once.
+    const auto texture_targets = texture_map && have_texture_targets
+        ? resolve_table(texture_map->paths, texture_map->flags, !texture_map->kind, true)
+        : Mapping{};
+    auto select_node = [&](std::span<const Id> paths, const Mapping &targets,
+                           const LegacyPathDictionary *local = nullptr,
+                           bool vote = false) -> std::optional<Location> {
       std::vector<std::pair<Location, size_t>> candidates;
       std::map<std::tuple<Id, Id, Id>, size_t> candidate_indices;
       for (auto id : paths) {
-        if (empty_link(id))
+        if (local ? id == none || (!id && !local->kind) : empty_link(id))
           continue;
-        if (id == 0 && data->path_map_kind != 0) {
+        if (id == 0 && (local || data->path_map_kind != 0)) {
           auto [same, inserted] = candidate_indices.emplace(
               std::tuple{owner, none, none}, candidates.size());
           if (inserted)
@@ -3202,10 +3241,12 @@ class Loader {
             ++candidates[same->second].second;
           continue;
         }
-        if (id >= mapping.size() || mapping[id].size() != 1) {
+        if (id >= targets.size() || targets[id].size() != 1) {
+          if (local && vote)
+            continue;
           return {};
         }
-        auto location = mapping[id].front();
+        auto location = targets[id].front();
         auto ref = path_reference(model(location.first), location.second);
         auto [same, inserted] = candidate_indices.emplace(
             std::tuple{location.first, ref.graph, ref.object},
@@ -3226,9 +3267,10 @@ class Loader {
     };
     for (Id record = 0; record < data->texture_spaces.size(); ++record) {
       const auto &t = data->texture_spaces[record];
-      if (empty_selector(t.paths))
+      if (texture_map ? empty_dict(*texture_map, t.paths) : empty_selector(t.paths))
         continue;
-      auto selected = select_node(t.paths);
+      auto selected = select_node(t.paths, texture_map ? texture_targets : mapping,
+                                  texture_map, t.node_scope);
       if (!selected) {
         missing("unresolved NWF texture space assignment " +
                 std::to_string(record));
@@ -3255,7 +3297,17 @@ class Loader {
         auto prefix = product_namespace(name);
         std::optional<Location> selected;
         if (prefix == data->path_map_namespace) {
-          if (const auto *map = embedded(block)) {
+          if (const auto *map = dictionary(block)) {
+            if (map == texture_map)
+              selected = select_node(paths, texture_targets, map, node_scope);
+            else {
+              if (local_block != block) {
+                local_mapping = resolve_table(map->paths, map->flags, !map->kind, true);
+                local_block = block;
+              }
+              selected = select_node(paths, local_mapping, map, node_scope);
+            }
+          } else if (const auto *map = embedded(block)) {
             const auto link = paths.front();
             if (!link)
               selected = Location{owner, none};
@@ -3269,7 +3321,7 @@ class Loader {
                 selected = local_mapping[link].front();
             }
           } else if (!mapping.empty())
-            selected = select_node(paths);
+            selected = select_node(paths, mapping);
         }
         if (selected) {
           binding.status = ProductBindingStatus::resolved;

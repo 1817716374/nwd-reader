@@ -486,17 +486,17 @@ void decode_nwf_transforms(NwfData &out, std::span<const uint8_t> bytes) {
   r.exact();
   out.transform_overrides = std::move(records);
 }
-void detail::read_texture_spaces(Cursor &r,
-                                 std::vector<NwfTextureSpace> &records,
-                                 uint32_t version, bool implicit_node_map,
-                                 const Options &options) {
+void detail::read_dictionary_map(Cursor &r, LegacyPathDictionary &map,
+                                 uint64_t &budget) {
+  require(budget > 0, "legacy dictionary root limit");
+  --budget;
+  read_path_tree(r, map.kind, map.flags, map.paths, budget, nullptr);
+}
+std::shared_ptr<const LegacyPathDictionary>
+detail::read_texture_spaces(Cursor &r, std::vector<NwfTextureSpace> &records,
+                            uint32_t version, bool implicit_node_map,
+                            const Options &options) {
   uint64_t budget = std::min<uint64_t>(1000000, options.max_objects);
-  auto count = [&]() {
-    auto n = r.u32();
-    require(n <= budget, "NWF texture space resource limit");
-    budget -= n;
-    return n;
-  };
   auto space = [&]() {
     TextureSpace s;
     auto type = r.u32();
@@ -524,27 +524,25 @@ void detail::read_texture_spaces(Cursor &r,
       s.directions.push_back(r.u32());
     return s;
   };
-  for (unsigned scope = 0; scope < 2; ++scope) {
-    auto n = count();
-    for (uint32_t i = 0; i < n; ++i) {
-      NwfTextureSpace t;
-      t.node_scope = scope != 0;
-      // NWF ReadContentsImplicit leaves the native map's explicit-mode flag
-      // clear for all three map kinds. ReadNode therefore reads a sentinel-
-      // terminated candidate list, even when the path map kind is 2.
-      t.paths = read_path_selector(r, implicit_node_map, scope != 0, budget);
-      t.value = space();
-      records.push_back(std::move(t));
-    }
-  }
+  return read_path_dictionary(r, version, implicit_node_map, budget,
+      [&](bool node, std::vector<Id> ids) {
+        const auto record = static_cast<Id>(records.size());
+        records.push_back({node, std::move(ids), space()});
+        return record;
+      });
+}
+static void decode_spaces(NwfData &out, std::span<const uint8_t> bytes,
+                          uint32_t version, const Options &options) {
+  Cursor r(bytes, "NWF texture spaces");
+  std::vector<NwfTextureSpace> records;
+  auto map = read_texture_spaces(r, records, version, true, options);
+  r.exact();
+  out.texture_spaces = std::move(records);
+  out.texture_space_map = std::move(map);
 }
 void decode_nwf_texture_spaces(NwfData &out, std::span<const uint8_t> bytes,
                                uint32_t version) {
-  Cursor r(bytes, "NWF texture spaces");
-  std::vector<NwfTextureSpace> records;
-  read_texture_spaces(r, records, version, true, Options{});
-  r.exact();
-  out.texture_spaces = std::move(records);
+  decode_spaces(out, bytes, version, Options{});
 }
 namespace {
 struct NwfSceneContextIndex {
@@ -589,6 +587,7 @@ NwfContext move_nwf_context(NwfData &&source) {
   out.appearance_overrides = std::move(source.appearance_overrides);
   out.transform_overrides = std::move(source.transform_overrides);
   out.texture_spaces = std::move(source.texture_spaces);
+  out.texture_space_map = std::move(source.texture_space_map);
   out.global_asset = source.global_asset;
   out.appearance_snapshots = std::move(source.appearance_snapshots);
   out.unparsed_core = std::move(source.unparsed_core);
@@ -718,7 +717,7 @@ NwfData Document::read_nwf_context(std::string_view requested_namespace) const {
       data.transform_chunks.push_back(static_cast<Id>(i));
     }
     for (const auto i : scoped.texture_spaces) {
-      decode_nwf_texture_spaces(data, read_chunk(i), version());
+      decode_spaces(data, read_chunk(i), version(), options());
       data.texture_space_chunks.push_back(static_cast<Id>(i));
     }
     validate_nwf_context(data);
