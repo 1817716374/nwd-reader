@@ -248,6 +248,7 @@ struct LegacyPartitionRecord {
   std::optional<std::array<Id, 2>> legacy_names;
 };
 struct GeometryObjectArena;
+struct SchemaPropertyAttribute;
 struct ObjectGraph {
   std::vector<std::string> strings;
   std::vector<Object> objects;
@@ -261,6 +262,7 @@ struct ObjectGraph {
   std::vector<LegacyPartitionRecord> legacy_partitions; // associate by owner ID
   std::shared_ptr<GeometryObjectArena>
       geometry_arena;                         // absent in ordinary graphs
+  std::vector<SchemaPropertyAttribute> schema_attributes; // in owner ID order
   std::vector<LegacyNodeRecord> legacy_nodes; // version0, associate by owner ID
 };
 struct Path {
@@ -284,6 +286,7 @@ struct SchemaValue {
   std::string text;
   std::array<uint8_t, 16> guid{};
   std::vector<SchemaValue> children; // ordered fields or vector elements
+  bool text_is_null = false; // type 4, distinct from an empty string
 };
 struct SchemaField {
   uint32_t type = 20, qualifier = 0;
@@ -296,6 +299,28 @@ struct SchemaDefinition {
   std::vector<std::string> names;
   SchemaField root;
 };
+struct SchemaInstance {
+  Id schema = none;
+  SchemaValue value;
+};
+struct SchemaPropertyAttribute {
+  Id owner = none;
+  SchemaInstance instance;
+};
+// Borrowed from the graph. A stored null instance has schema == none.
+const SchemaInstance *schema_attribute(const ObjectGraph &, Id owner);
+struct SchemaValueStep {
+  const SchemaField *field;
+  const SchemaValue *value;
+  Id index; // zero-based field or element within the parent, none at the root
+};
+using SchemaValueVisitor = std::function<bool(std::span<const SchemaValueStep>)>;
+// Preorder including containers. The path is valid during the callback only.
+// False stops traversal. A null instance produces no callbacks.
+bool visit_schema_values(const SchemaInstance &, std::span<const SchemaDefinition>,
+                         const SchemaValueVisitor &);
+bool visit_schema_values(const SchemaField &, const SchemaValue &,
+                         const SchemaValueVisitor &);
 std::vector<SchemaDefinition> decode_schemas(std::span<const uint8_t>,
                                              uint32_t version);
 struct ExternalGeometry {
@@ -2817,10 +2842,6 @@ struct SavedComment {
       return std::nullopt;
     return static_cast<SavedCommentStatus>(status);
   }
-};
-struct SchemaInstance {
-  Id schema = none;
-  SchemaValue value;
 };
 enum class SearchOperator : uint32_t {
   never = 0,

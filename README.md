@@ -432,6 +432,16 @@ NWF 匹配诊断优先用位 16 的路径盒评分。仅有位 32 时使用节�
 
 NWF diagnostics score the bit 16 path box first and use the node box for bit 32 alone. Spatial filtering checks placed fragments separately. Bit 32 still needs wider validation on original files. The default strict bindings remain independent.
 
+**按公共字段定义读取属性 / Schema-backed attributes**
+
+对于文件版本号 410 及以上的类型 184，先用节点属性引用的 `graph` 和 `object` 定位属性。调用 `schema_attribute(model.graphs.at(ref.graph), ref.object)` 可借用实例。没有该类属性时返回空指针。已保存的空实例仍有对象，其 `schema == nwd::none`。共享节点用 `model.shared_nodes` 查询。字段定义取自所属文件的 `scene.schemas`，分区的 `schema_references` 不会重排表中的编号。
+
+`visit_schema_values(instance, scene.schemas, visitor)` 按保存顺序先访问容器再访问子项。回调内可读取从根到当前值的字段名、显示名、值和下标。结构字段序号与数组下标从零开始，根的下标为 `nwd::none`。字符串值用 `text_is_null` 区分空指针和空串。回调返回 `false` 可提前停止。路径仅在本次回调内有效。
+
+For type 184 in file versions 410 and later, use the node attribute reference to call `schema_attribute(model.graphs.at(ref.graph), ref.object)`. A missing attribute returns a null pointer. A stored null instance returns a pointer with `schema == nwd::none`. For shared objects, query `model.shared_nodes`. Resolve the instance against its source file’s `scene.schemas`. The partition’s `schema_references` do not renumber that table.
+
+`visit_schema_values(instance, scene.schemas, visitor)` visits containers before children in saved order. Each callback receives a temporary root-to-value path with field definitions, values and zero-based field or element indices. The root index is `nwd::none`. Use `text_is_null` to distinguish null and empty strings. Return `false` to stop early. Copy any path information you need after the callback.
+
 **属性覆盖与路径字典 / Property overrides and path dictionaries**
 
 用 `Document::read_products()` 读取 `LcOpPropertyOverrideElement`。每条 `PropertyOverrides::records` 保存选择器和类别。类别含显示名称和有序属性。属性名、字符串和对象引用由该块的 `objects` 解析。覆盖与模型原始属性分开返回，调用方可保留两者的来源。

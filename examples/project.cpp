@@ -92,6 +92,27 @@ static int run(const std::filesystem::path &file) {
     if (!project.studio_bindings.empty())
       std::cout << "3DS path candidates " << project.studio_bindings.size()
                 << ", accepted " << options.accept_studio_bounds << '\n';
+    // Inspect each source once, even if the project places it many times.
+    for (const auto &source : project.sources) {
+      if (!source.scene)
+        continue;
+      const auto &scene = *source.scene;
+      auto inspect = [&](const nwd::ObjectGraph &graph) {
+        for (const auto &entry : graph.schema_attributes) {
+          nwd::visit_schema_values(entry.instance, scene.schemas, [](auto path) {
+            const auto &leaf = path.back();
+            if (leaf.value->type == 0)
+              std::cout << leaf.field->name << " = " << leaf.value->number << '\n';
+            return true;
+          });
+        }
+      };
+      for (const auto &model : scene.models) {
+        inspect(model.shared_nodes);
+        for (const auto &graph : model.graphs)
+          inspect(graph);
+      }
+    }
     for (const auto &w : project.warnings)
       std::cerr << w << '\n';
     for (nwd::Id id = 0; id < project.nodes.size(); ++id) {

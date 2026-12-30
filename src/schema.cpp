@@ -37,7 +37,7 @@ SchemaValue scalar(Cursor &r, uint32_t type) {
     require(v.integer == 0 || v.integer == 1, "schema boolean value");
     break;
   case 4:
-    v.text = r.string();
+    v.text = r.string(&v.text_is_null);
     break;
   default:
     r.fail("unknown schema scalar type");
@@ -102,11 +102,14 @@ SchemaValue value(Cursor &r, const SchemaField &f, unsigned depth,
   SchemaValue v;
   v.type = f.type;
   if (f.type == 20) {
+    require(f.children.size() <= budget, "schema instance resource limit");
     for (const auto &child : f.children)
       v.children.push_back(value(r, child, depth + 1, budget));
   } else if (f.type == 21) {
     require(f.children.size() == 1, "schema vector element definition");
-    for (auto n = count(r); n; --n)
+    auto n = count(r);
+    require(n <= budget, "schema instance resource limit");
+    for (; n; --n)
       v.children.push_back(value(r, f.children[0], depth + 1, budget));
   } else
     r.fail("unsupported schema value type");
@@ -127,16 +130,61 @@ std::vector<SchemaDefinition> decode_schemas(std::span<const uint8_t> b,
   r.exact();
   return out;
 }
+const SchemaInstance *schema_attribute(const ObjectGraph &graph, Id owner) {
+  const auto &entries = graph.schema_attributes;
+  const auto it = std::lower_bound(
+      entries.begin(), entries.end(), owner,
+      [](const SchemaPropertyAttribute &entry, Id id) { return entry.owner < id; });
+  return it != entries.end() && it->owner == owner ? &it->instance : nullptr;
+}
+bool visit_schema_values(const SchemaField &root, const SchemaValue &value,
+                         const SchemaValueVisitor &visitor) {
+  std::array<SchemaValueStep, 128> path;
+  auto walk = [&](auto &self, const SchemaField &field, const SchemaValue &v,
+                  Id index, size_t depth) -> bool {
+    detail::require(depth < path.size() && field.type == v.type,
+                    "invalid schema value depth or type");
+    const auto count = v.children.size();
+    const bool vector = field.type == 21;
+    detail::require(count <= 1000000 &&
+                        (vector ? field.children.size() == 1
+                         : field.type == 20 ? field.children.size() == count
+                         : field.type <= 4 && !count && field.children.empty()),
+                    "invalid schema value shape");
+    path[depth] = {&field, &v, index};
+    if (!visitor(std::span(path).first(depth + 1)))
+      return false;
+    for (Id i = 0; i < count; ++i)
+      if (!self(self, field.children[vector ? 0 : i], v.children[i], i, depth + 1))
+        return false;
+    return true;
+  };
+  return walk(walk, root, value, none, 0);
+}
+bool visit_schema_values(const SchemaInstance &instance,
+                         std::span<const SchemaDefinition> schemas,
+                         const SchemaValueVisitor &visitor) {
+  if (instance.schema == none)
+    return true;
+  detail::require(instance.schema < schemas.size(),
+                  "schema instance reference outside table");
+  return visit_schema_values(schemas[instance.schema].root, instance.value,
+                             visitor);
+}
 namespace detail {
 SchemaInstance read_schema_instance(Cursor &r,
-                                    std::span<const SchemaDefinition> schemas) {
+                                    std::span<const SchemaDefinition> schemas,
+                                    uint64_t *remaining) {
   SchemaInstance instance;
   auto id = r.u32();
   require(id <= schemas.size(), "schema instance reference outside table");
   if (id) {
     instance.schema = id - 1;
-    size_t budget = 1000000;
+    size_t budget = remaining ? std::min<uint64_t>(*remaining, 1000000) : 1000000;
+    const size_t before = budget;
     instance.value = value(r, schemas[instance.schema].root, 0, budget);
+    if (remaining)
+      *remaining -= before - budget;
   }
   return instance;
 }

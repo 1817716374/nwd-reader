@@ -21,6 +21,8 @@ class GraphReader {
   std::unordered_map<std::string, Id> strings;
   unsigned depth = 0;
   uint64_t url_budget;
+  std::optional<std::span<const SchemaDefinition>> schema_table;
+  uint64_t schema_budget;
   size_t spatial_nodes = 0;
   GeometryObjectArena &geometry_arena() {
     if (!geometry_context)
@@ -486,11 +488,14 @@ public:
   GraphReader(std::span<const uint8_t> b, ObjectGraph &g, Id gid, uint32_t ver,
               const Options &op, bool root = false,
               const GeometryStreamContext *context = nullptr,
-              std::vector<std::pair<uint32_t, Id>> *wire = nullptr)
+              std::vector<std::pair<uint32_t, Id>> *wire = nullptr,
+              std::optional<std::span<const SchemaDefinition>> schemas = {})
       : r(b, "metadata graph " + std::to_string(gid)), graph(g), graph_id(gid),
         version(ver), options(op), root_partition(root),
         geometry_context(context ? std::optional(*context) : std::nullopt),
-        wire_objects(wire), url_budget(op.max_objects) {
+        wire_objects(wire), url_budget(op.max_objects),
+        schema_table(schemas || !context ? schemas : context->schemas),
+        schema_budget(op.max_objects) {
     require(!context || context->version == version,
             "geometry context version mismatch");
   }
@@ -1259,6 +1264,20 @@ public:
       });
       break;
     }
+    case 184: {
+      // Earlier writers use a class proxy. Do not assume the modern payload.
+      if (version < 410 || !schema_table)
+        throw UnsupportedLayout("schema attribute version or missing context");
+      const auto slot = graph.schema_attributes.size();
+      graph.schema_attributes.push_back({index, {}});
+      common(o);
+      require(!(o.flags & 0x10000), "invalid schema attribute flags");
+      require(o.class_name == none || graph.objects.at(o.class_name).type == 82,
+              "schema attribute class type");
+      graph.schema_attributes[slot].instance =
+          read_schema_instance(r, *schema_table, &schema_budget);
+      break;
+    }
     case 200:
       common(o);
       o.references.push_back(ref());
@@ -1458,15 +1477,17 @@ struct ObjectReader::Impl {
   std::vector<std::pair<uint32_t, Id>> wire_objects;
   GraphReader reader;
   Impl(std::span<const uint8_t> b, ObjectGraph &g, uint32_t v, Options o,
-       const GeometryStreamContext *context, bool track)
+       const GeometryStreamContext *context, bool track,
+       std::optional<std::span<const SchemaDefinition>> schemas)
       : options(std::move(o)), reader(b, g, 0, v, options, false, context,
-                                      track ? &wire_objects : nullptr) {}
+                                      track ? &wire_objects : nullptr, schemas) {}
 };
 ObjectReader::ObjectReader(std::span<const uint8_t> b, ObjectGraph &g,
                            uint32_t v, Options options,
-                           const GeometryStreamContext *context, bool track)
+                           const GeometryStreamContext *context, bool track,
+                           std::optional<std::span<const SchemaDefinition>> schemas)
     : impl(std::make_unique<Impl>(b, g, v, std::move(options), context,
-                                  track)) {}
+                                  track, schemas)) {}
 ObjectReader::~ObjectReader() = default;
 Id ObjectReader::object(Cursor &r) { return impl->reader.external(r, false); }
 Id ObjectReader::string(Cursor &r) { return impl->reader.external(r, true); }
@@ -1475,10 +1496,12 @@ std::span<const std::pair<uint32_t, Id>> ObjectReader::wire_objects() const {
 }
 void read_partition(Model &model, std::span<const uint8_t> part,
                     uint32_t version, const Options &options,
-                    const GeometryStreamContext *context) {
+                    const GeometryStreamContext *context,
+                    std::optional<std::span<const SchemaDefinition>> schemas) {
   model.graphs.resize(2);
   model.schema_references.clear();
-  GraphReader(part, model.graphs[0], 0, version, options, true, context)
+  GraphReader(part, model.graphs[0], 0, version, options, true, context,
+              nullptr, schemas)
       .partition();
   const auto root = model.graphs[0].roots.at(0);
   require(root < model.graphs[0].objects.size() &&
@@ -1592,10 +1615,11 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
   }
   model.graphs.resize(2);
   auto part = raw("LcOpNwdPartition");
-  read_partition(model, part, version, options);
+  read_partition(model, part, version, options, nullptr, schemas);
   auto hierarchy = raw("LcOpNwdLogicalHierarchy");
   bool run_paths = false;
-  auto counts = GraphReader(hierarchy, model.graphs[1], 1, version, options)
+  auto counts = GraphReader(hierarchy, model.graphs[1], 1, version, options,
+                            false, nullptr, nullptr, schemas)
                     .hierarchy(legacy, run_paths);
   // GraphReader::hierarchy reserves slot zero for the partition wire ID.
   model.hierarchy_root_alias = 0;
@@ -1630,7 +1654,7 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
                                options.max_decoded_chunk);
       require(block.consumed == sizes[i], "property block compressed boundary");
       GraphReader(block.bytes, model.graphs[2 + i], static_cast<Id>(2 + i),
-                  version, options)
+                  version, options, false, nullptr, nullptr, schemas)
           .properties(counts[i]);
     });
   }

@@ -1119,7 +1119,8 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
         throw Unsupported("nonempty clash payload in skipped versions 200..222");
       return;
     }
-    ObjectReader objects(r.data, v.objects, version, options);
+    ObjectReader objects(r.data, v.objects, version, options, nullptr, false,
+                         schemas);
     if (version >= 17)
       read_ignore_plugins(r, v, options);
     if (version >= 3)
@@ -1195,7 +1196,8 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     read_cache_metadata(v, r, version, options);
   } else if (kind == "LcOpNwdPublish") {
     auto &v = b.value.emplace<PublishInformation>();
-    ObjectReader objects(r.data, v.objects, version, options);
+    ObjectReader objects(r.data, v.objects, version, options, nullptr, false,
+                         schemas);
     v.name = objects.string(r);
     v.class_name = objects.object(r);
     v.attribute_flags = r.u32();
@@ -1266,7 +1268,8 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
   } else if (kind == "LcOpPropertyOverrideElement") {
     auto &v = b.value.emplace<PropertyOverrides>();
     v.implicit_node_map = implicit_node_map;
-    ObjectReader objects(r.data, v.objects, version, options);
+    ObjectReader objects(r.data, v.objects, version, options, nullptr, false,
+                         schemas);
     uint64_t budget = options.max_objects;
     auto bounded_count = [&] {
       const auto n = count(r, budget);
@@ -1297,7 +1300,8 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
   } else if (kind == "LcOpHyperlinksOverrideElement") {
     auto &v = b.value.emplace<HyperlinkOverrides>();
     v.implicit_node_map = implicit_node_map;
-    ObjectReader objects(r.data, v.objects, version, options);
+    ObjectReader objects(r.data, v.objects, version, options, nullptr, false,
+                         schemas);
     uint64_t budget = options.max_objects;
     auto links = [&](auto &entry) {
       read_url_list(r, version, budget, [&] {
@@ -1357,7 +1361,8 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     for (auto &c : v.colors)
       for (auto &x : c)
         x = r.read<double>();
-    ObjectReader objects(r.data, v.objects, version, options);
+    ObjectReader objects(r.data, v.objects, version, options, nullptr, false,
+                         schemas);
     if (version >= 214)
       v.paper_style = objects.object(r);
     if (version >= 252)
@@ -1476,7 +1481,8 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     }
   } else if (kind == "LcOdpDBDatabaseLinksElement") {
     auto &v = b.value.emplace<DatabaseLinks>();
-    ObjectReader objects(r.data, v.objects, version, options);
+    ObjectReader objects(r.data, v.objects, version, options, nullptr, false,
+                         schemas);
     for (auto n = count(r, options.max_objects); n; --n) {
       auto &link = v.links.emplace_back();
       link.name = objects.object(r);
@@ -1596,7 +1602,8 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
         kind == "LcOpCurrentAnimationElement" || kind == "LcOpOdyFileInfoChunk"
             ? 1
             : count(r, options.max_objects);
-    ObjectReader objects(r.data, v.objects, version, options);
+    ObjectReader objects(r.data, v.objects, version, options, nullptr, false,
+                         schemas);
     items(r, v, none, v.root_count, version, schemas, options, objects, 0, 0,
           kind == "LcOpCurrentAnimationElement" ? 1
           : kind == "LcOpOdyFileInfoChunk"      ? 70

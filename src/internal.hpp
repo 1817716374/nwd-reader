@@ -337,7 +337,8 @@ class ObjectReader {
 public:
   ObjectReader(std::span<const uint8_t>, ObjectGraph &, uint32_t, Options = {},
                const GeometryStreamContext * = nullptr,
-               bool track_wire_objects = false);
+               bool track_wire_objects = false,
+               std::optional<std::span<const SchemaDefinition>> = {});
   ~ObjectReader();
   Id object(Cursor &);
   Id string(Cursor &);
@@ -410,9 +411,11 @@ Camera read_camera(Cursor &, uint32_t version);
 std::optional<uint32_t> read_clip_planes(Cursor &, std::vector<ViewFields> &,
                                          ViewFields &, uint32_t version);
 SchemaInstance read_schema_instance(Cursor &,
-                                    std::span<const SchemaDefinition>);
+                                    std::span<const SchemaDefinition>,
+                                    uint64_t *remaining = nullptr);
 void read_partition(Model &, std::span<const uint8_t>, uint32_t,
-                    const Options &, const GeometryStreamContext * = nullptr);
+                    const Options &, const GeometryStreamContext * = nullptr,
+                    std::optional<std::span<const SchemaDefinition>> = {});
 void bind_inline_partition(Model &, const Options &, uint32_t version);
 void bind_fragment_ordinals(Model &, LegacyFragmentTable &, uint32_t version);
 void project_inline_model(Model &, uint32_t, const Options &);
