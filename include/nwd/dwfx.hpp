@@ -53,6 +53,19 @@ struct DwfxCoordinate {
   // Equivalent up to homogeneous scale. Empty if the transform is unavailable.
   std::optional<PlotMeasureSpace> measure;
 };
+// W2X Font records are deltas. Each snapshot retains inherited fields.
+struct DwfxFontState {
+  Id node = none;
+  std::optional<int32_t> height, pitch, family;
+  std::optional<uint16_t> rotation; // 65536 units per turn
+  std::optional<bool> bold, italic, underline;
+};
+struct DwfxLayer {
+  enum class Status { unnamed, named, conflict };
+  Id node = none, definition = none; // change and resolved name in W2X
+  int32_t number = 0;
+  Status status = Status::unnamed;
+};
 struct DwfxGlyphs {
   Id visual = none;
   std::array<double, 2> origin{};
@@ -69,6 +82,10 @@ struct DwfxRendition {
      url = none;
   bool inherited_object = false;
   Id viewport_coordinate = none; // sheet.coordinates, distinct from the XML ID
+  Id font_state = none,
+     layer_change = none;        // sheet.font_states and sheet.layers
+  Id weight_change = none;       // W2X change for the effective weight
+  std::optional<int32_t> weight; // W2X logical line weight
 };
 struct DwfxAnnotation {
   enum class Kind {
@@ -127,12 +144,66 @@ struct DwfxSheet {
   std::vector<DwfxAnnotation> annotations;
   std::vector<DwfxViewportData> viewport_data;
   std::vector<DwfxHyperlink> hyperlinks;
+  std::vector<DwfxFontState> font_states;
+  std::vector<DwfxLayer> layers;
   const DwfxCoordinate *viewport_for(Id visual) const noexcept;
   // Local visual coordinates to paper coordinates, origin at sheet center,
   // positive Y up. No model or measurement scale is applied.
   std::optional<std::array<double, 2>>
   centered_paper_point(Id visual, std::array<double, 2> point) const noexcept;
 };
+// Optional inspection of Unicode glyph runs. These are font design units,
+// independent of hinting, complex shaping or style simulation.
+struct DwfxFontMetrics {
+  enum class Status { ready, unsupported, invalid };
+  Id entry = none, resource = none;
+  Status status = Status::unsupported;
+  uint16_t units_per_em = 0, glyph_count = 0;
+  int16_t ascent = 0, descent = 0, line_gap = 0;
+  bool glyph_boxes = false;
+  enum class Kerning { absent, horizontal, unsupported };
+  Kerning kerning = Kerning::absent; // legacy kern table only
+};
+struct DwfxGlyphMetric {
+  uint32_t codepoint = 0;
+  uint16_t glyph = 0, advance = 0; // glyph zero is the font's missing character
+  int16_t left_bearing = 0, kern_before = 0;
+  // TrueType glyph header box relative to its origin. Empty for spaces
+  // or if the font has no supported outline table.
+  std::optional<std::array<int16_t, 4>> box;
+};
+struct DwfxTextRun {
+  enum class Status {
+    ready,
+    missing_font,
+    unsupported_font,
+    invalid_font,
+    unsupported_run
+  };
+  enum class Align { unknown, left, center, right };
+  Status status = Status::missing_font;
+  Align align = Align::unknown;
+  Id visual = none, font = none,
+     annotation = none; // sheet.visuals, text.fonts, sheet.annotations
+  Id first = 0, count = 0, missing = 0; // contiguous slice of text.glyphs
+  int64_t advance = 0,
+          alignment_width = 0; // sum of advances, and sum with bearings
+  // Centered paper coordinates. The second point uses the ePlot alignment
+  // width and the effective horizontal alignment.
+  std::optional<std::array<double, 2>> origin, anchor;
+  int64_t kerned_advance = 0;
+  // Union of glyph boxes in font units from the left baseline, Y up.
+  // Uses horizontal kern pairs when available. No missing-glyph fallback.
+  std::optional<std::array<int64_t, 4>> design_bounds;
+};
+struct DwfxText {
+  std::vector<DwfxFontMetrics> fonts;
+  std::vector<DwfxGlyphMetric> glyphs;
+  std::vector<DwfxTextRun> runs; // parallel to sheet.glyphs
+};
+DwfxText dwfx_text(const DwfxSheet &, uint64_t max_glyphs = 4000000,
+                   uint64_t max_font_bytes = 64ull << 20);
+
 // Absolute XPS path geometry in local visual coordinates. The corresponding
 // command still gives access to the original operands and relative flags.
 struct DwfxSegment {

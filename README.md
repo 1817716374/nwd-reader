@@ -618,6 +618,20 @@ void inspect(const nwd::DwfxSheet& sheet, nwd::Id visual) {
 
 `viewport_for` looks up the active W2X viewport. The measurement matrix combines the graphics resource and viewport transforms. Missing or singular matrices leave `measure` empty. An explicit identity viewport retains paper coordinates. Use these points for 2D measurements within one viewport. Revit origin and 3D model placement are separate. Endpoint ranges alone do not account for stroke width, clipping or text extents.
 
+**文字、图层与线宽 / Text, layers and line weights**
+
+对每张共享图纸按需调用一次 `auto text = nwd::dwfx_text(sheet);`。同一次查询中，每个字体条目只读取一次。`text.runs` 与 `sheet.glyphs` 一一对应。先检查 `run.status`，再通过 `run.first`、`run.count` 访问 `text.glyphs` 中的 Unicode 码点、字形编号、前进宽度、左侧边距、字偶间距及可用的 TrueType 边界。字形编号 0 表示缺字。`run.missing` 非零时不返回整段的 `design_bounds`。
+
+Call `auto text = nwd::dwfx_text(sheet);` once per shared sheet when needed. Each font entry is read once per query. `text.runs` parallels `sheet.glyphs`. Check `run.status` before using `run.first` and `run.count` to access code points, glyph IDs, advances, left bearings, pair adjustments and available TrueType boxes in `text.glyphs`. Glyph zero marks a missing character. A nonzero `run.missing` leaves `design_bounds` empty.
+
+`origin` 和 `anchor` 分别是以纸张中心为原点的基线起点与 ePlot 对齐点。对齐宽度包含左侧边距。`design_bounds` 使用字体设计单位，以左侧基线起点为原点，Y 轴向上。它计入受支持的水平 `kern` 字偶间距。当前支持 Unicode `cmap` 格式 4 和 12。带显式 `Indices`、非零双向级别或侧排的文字保留原始 XML。查询不执行复杂文字整形、字体替换或样式模拟。
+
+`origin` and `anchor` give the baseline start and ePlot alignment point in centered paper coordinates. Alignment width includes left bearings. `design_bounds` uses font units from the left baseline origin with positive Y up, including supported horizontal `kern` pairs. Unicode `cmap` formats 4 and 12 are supported. Runs with explicit `Indices`, nonzero bidi levels or sideways layout remain available through XML. The query does not perform complex shaping, font substitution or style simulation.
+
+从 `sheet.renditions[visual]` 的 `font_state` 和 `layer_change` 分别索引 `sheet.font_states` 和 `sheet.layers`，先排除 `nwd::none`。字体记录按字段继承。图层重用同一编号的既有名称，冲突时返回 `conflict`。`weight` 保存 W2X 逻辑线宽，XPS 的 `StrokeThickness` 可独立查询。
+
+Use `font_state` and `layer_change` on `sheet.renditions[visual]` to index `sheet.font_states` and `sheet.layers` after checking for `nwd::none`. Font fields inherit independently. Layer numbers reuse earlier names, with conflicting definitions marked `conflict`. The W2X logical line weight in `weight` is independent of XPS `StrokeThickness`.
+
 - `renditions[i]` 与 `visuals[i]` 对应。用 `object_link` 查 `object_links`，`inherited_object` 标明同一画布内沿用的对象。样式字段指向 W2X 最近一次变更，完整属性请查 `extension`。用 `annotations` 查文字起点、轮廓、椭圆和图像参数。
 - `renditions[i]` describes `visuals[i]`. Follow `object_link` into `object_links`. `inherited_object` flags state carried between siblings on the same canvas. Style fields point to the latest W2X changes. Inspect `extension` for full attributes and `annotations` for text origins, contours, ellipses and images.
 - `centered_paper_point` 把局部点转换到以纸张中心为原点、Y 轴向上的纸面坐标。页面宽高按纸幅归一化。`viewport_data` 中的来源、比例和原点保留原值。`hyperlinks` 可定位到清单中标题唯一的图纸，`view_name(sheet)` 返回目标视口名。库不会打开外部地址。

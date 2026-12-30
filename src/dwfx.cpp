@@ -3,6 +3,8 @@
 #include "matrix4.hpp"
 #include <charconv>
 #include <map>
+#include <type_traits>
+#include <limits>
 
 namespace nwd {
 namespace {
@@ -1004,8 +1006,72 @@ struct Decoder {
       objects[v] = changed[v] || link.instance == none ? none : i;
       changed[v] = true;
     }
+
+    // W2X style changes are sequential across viewport canvases. Preserve
+    // the independent, more restrictive rules for object and viewport links.
+    Id font_state = none, layer_change = none, weight_node = none;
+    std::optional<int32_t> weight;
+    std::map<int32_t, Id> layer_names;
+    auto field = [&](Id j, View key, auto &out) {
+      if (auto t = d.attribute(j, key)) {
+        using T = typename std::decay_t<decltype(out)>::value_type;
+        int32_t v{};
+        auto r = std::from_chars(t->data(), t->data() + t->size(), v);
+        if (r.ec != std::errc{} || r.ptr != t->data() + t->size() ||
+            v < std::numeric_limits<T>::lowest() ||
+            v > std::numeric_limits<T>::max()) {
+          out.reset();
+          issue("invalid W2X style value", j);
+        } else
+          out = static_cast<T>(v);
+      }
+    };
+    auto font_change = [&](Id j) {
+      auto f = font_state == none ? DwfxFontState{} : s.font_states[font_state];
+      f.node = j;
+      field(j, "Height", f.height);
+      field(j, "Pitch", f.pitch);
+      field(j, "Family", f.family);
+      field(j, "Rotation", f.rotation);
+      field(j, "Bold", f.bold);
+      field(j, "Italic", f.italic);
+      field(j, "Underline", f.underline);
+      font_state = static_cast<Id>(s.font_states.size());
+      s.font_states.push_back(f);
+    };
+    auto layer_update = [&](Id j) {
+      layer_change = none;
+      std::optional<int32_t> n;
+      field(j, "Number", n);
+      if (!n)
+        return;
+      DwfxLayer l;
+      l.node = j;
+      l.number = *n;
+      auto name = attr(d, j, "Name");
+      if (!name.empty() && ordered) {
+        auto [it, added] = layer_names.emplace(*n, j);
+        if (!added && it->second != none && attr(d, it->second, "Name") != name)
+          it->second = none;
+      }
+      if (auto it = layer_names.find(*n); it != layer_names.end()) {
+        l.definition = it->second;
+        l.status = l.definition == none ? DwfxLayer::Status::conflict
+                                        : DwfxLayer::Status::named;
+      } else if (!name.empty()) {
+        l.definition = j;
+        l.status = DwfxLayer::Status::named;
+      }
+      layer_change = static_cast<Id>(s.layers.size());
+      s.layers.push_back(l);
+    };
+
     for (Id i = 0; i < s.visuals.size(); ++i) {
       const auto &visual = s.visuals[i];
+      if (!ordered) {
+        font_state = layer_change = weight_node = none;
+        weight.reset();
+      }
       auto &state = s.renditions[i];
       // Start each canvas with its parent's style and no active object.
       // Do not propagate through an intervening subtree or unparsed visual.
@@ -1039,12 +1105,16 @@ struct Decoder {
             state.object_link = none;
           } else if (name == "Layer") {
             state.layer = j;
+            layer_update(j);
             state.object_link = none;
-          } else if (name == "Font")
+          } else if (name == "Font") {
             state.font = j;
-          else if (name == "Line_Weight")
-            state.line_weight = j;
-          else if (name == "Line_Style")
+            font_change(j);
+          } else if (name == "Line_Weight") {
+            state.line_weight = weight_node = j;
+            weight.reset();
+            field(j, "Weight", weight);
+          } else if (name == "Line_Style")
             state.line_style = j;
           else if (name == "Text_HAlign")
             state.text_align = j;
@@ -1056,6 +1126,10 @@ struct Decoder {
           }
         }
       }
+      state.font_state = font_state;
+      state.layer_change = layer_change;
+      state.weight = weight;
+      state.weight_change = weight_node;
       if (changed[i])
         state.object_link = objects[i];
       state.inherited_object = !changed[i] && state.object_link != none;
