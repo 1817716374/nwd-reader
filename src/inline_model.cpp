@@ -51,6 +51,8 @@ void project_inline_model(Model &model, uint32_t version,
     case 103:
     case 104:
     case 105:
+    case 172:
+    case 175:
     case 181:
       add(projection->geometries, id, store_count);
       break;

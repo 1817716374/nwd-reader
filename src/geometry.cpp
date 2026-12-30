@@ -407,7 +407,8 @@ static Geometry geometry_record(std::span<const uint8_t> data,
                                 const detail::GeometryStreamContext *context,
                                 uint64_t max_entries = 100000000,
                                 uint32_t text_version = UINT32_MAX,
-                                bool use_shared_nodes = true) {
+                                bool use_shared_nodes = true,
+                                const Options *limits = nullptr) {
   using namespace detail;
   require(context || normal_bits == 8 || normal_bits == 16,
           "unsupported normal precision");
@@ -423,19 +424,21 @@ static Geometry geometry_record(std::span<const uint8_t> data,
     g.external = std::move(e);
     return g;
   }
-  if (g.type == 101 || g.type == 103) {
+  if (g.type == 101 || g.type == 103 || g.type == 172 || g.type == 175) {
+    if ((g.type == 172 || g.type == 175) && !context)
+      throw UnsupportedLayout("drawing requires a geometry stream context");
     if (g.type == 101 && !context)
       throw UnsupportedLayout("billboard requires a geometry stream context");
     if (context) {
       text_version = context->version;
       use_shared_nodes = context->use_shared_nodes;
     }
-    if (g.type == 101 || !use_shared_nodes) {
+    if (g.type != 103 || !use_shared_nodes) {
       auto graph = std::make_shared<ObjectGraph>();
       GeometryStreamContext local =
           context ? *context : GeometryStreamContext{};
       local.version = text_version;
-      Options options;
+      Options options = limits ? *limits : Options{};
       options.max_objects = max_entries;
       r.pos = 0;
       ObjectReader reader(data, *graph, text_version, options, &local);
@@ -448,7 +451,11 @@ static Geometry geometry_record(std::span<const uint8_t> data,
       graph->roots.push_back(root);
       g = graph->geometry_arena->special.front().data;
       // Clone only the root descriptor so no graph owns itself.
-      if (g.billboard) {
+      if (g.plot) {
+        auto fields = std::make_shared<PlotGeometryFields>(*g.plot);
+        fields->record_graph = std::move(graph);
+        g.plot = std::move(fields);
+      } else if (g.billboard) {
         auto fields = std::make_shared<BillboardFields>(*g.billboard);
         fields->record_graph = std::move(graph);
         g.billboard = std::move(fields);
@@ -521,10 +528,11 @@ Geometry decode_geometry(std::span<const uint8_t> data, unsigned normal_bits,
   return geometry_record(data, normal_bits, raw_coordinates, raw_strips,
                          nullptr);
 }
-Geometry detail::decode_geometry_record(std::span<const uint8_t> data,
-                                        const GeometryStreamContext &context,
-                                        unsigned normal_override,
-                                        uint64_t max_entries) {
+static Geometry contextual_record(std::span<const uint8_t> data,
+                                  const detail::GeometryStreamContext &context,
+                                  unsigned normal_override,
+                                  uint64_t max_entries, const Options *limits) {
+  using namespace detail;
   auto selected = context;
   if (normal_override) {
     require(normal_override <= 32,
@@ -533,7 +541,14 @@ Geometry detail::decode_geometry_record(std::span<const uint8_t> data,
   }
   return geometry_record(data, selected.compression.normal_precision,
                          !(selected.compression.flags & 1), false, &selected,
-                         max_entries);
+                         max_entries, selected.version,
+                         selected.use_shared_nodes, limits);
+}
+Geometry detail::decode_geometry_record(std::span<const uint8_t> data,
+                                        const GeometryStreamContext &context,
+                                        unsigned normal_override,
+                                        uint64_t max_entries) {
+  return contextual_record(data, context, normal_override, max_entries, nullptr);
 }
 Geometry decode_billboard_record(std::span<const uint8_t> data, uint32_t version,
                                  const GeometryCompression &compression,
@@ -658,7 +673,7 @@ void read_geometry(Model &model, std::span<const uint8_t> file, const Chunk &c,
             o.max_objects, o.max_decoded_chunk / (3 * sizeof(float)));
         model.geometries[i] =
             context
-                ? decode_geometry_record(data, *context, o.normal_bits, limit)
+                ? contextual_record(data, *context, o.normal_bits, limit, &o)
                 : geometry_record(data, bits, raw, raw, nullptr, limit,
                                   wire_version, use_shared_nodes);
       } catch (const Error &e) {

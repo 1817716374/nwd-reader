@@ -47,7 +47,8 @@ struct GeometryStreamContext {
 };
 
 inline bool special_geometry_type(uint32_t type) {
-  return type == 101 || type == 103 || type == 104 || type == 105 || type == 181;
+  return type == 101 || type == 103 || type == 104 || type == 105 ||
+         type == 172 || type == 175 || type == 181;
 }
 // An inline-model child already has its own Model::geometries slot.
 // A billboard page owns a private graph instead. Follow only that chain.

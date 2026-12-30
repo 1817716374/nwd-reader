@@ -3,6 +3,7 @@
 #include "shape_fields.hpp"
 #include "legacy_cs.hpp"
 namespace nwd::detail {
+static bool plot_type(uint32_t);
 class GraphReader {
   Cursor r;
   ObjectGraph &graph;
@@ -22,7 +23,7 @@ class GraphReader {
   unsigned depth = 0;
   uint64_t url_budget;
   std::optional<std::span<const SchemaDefinition>> schema_table;
-  uint64_t schema_budget;
+  uint64_t schema_budget, plot_budget;
   size_t spatial_nodes = 0;
   GeometryObjectArena &geometry_arena() {
     if (!geometry_context)
@@ -494,6 +495,7 @@ class GraphReader {
     graph.spatial_child_lists.push_back({owner, first, n});
   }
 
+  void plot(Object &, Id);
 public:
   GraphReader(std::span<const uint8_t> b, ObjectGraph &g, Id gid, uint32_t ver,
               const Options &op, bool root = false,
@@ -505,7 +507,7 @@ public:
         geometry_context(context ? std::optional(*context) : std::nullopt),
         wire_objects(wire), url_budget(op.max_objects),
         schema_table(schemas || !context ? schemas : context->schemas),
-        schema_budget(op.max_objects) {
+        schema_budget(op.max_objects), plot_budget(op.max_decoded_chunk) {
     require(!context || context->version == version,
             "geometry context version mismatch");
   }
@@ -1485,6 +1487,10 @@ public:
       break;
     }
     default:
+      if (plot_type(o.type)) {
+        plot(o, index);
+        break;
+      }
       r.fail("unsupported metadata type " + std::to_string(o.type));
     }
     graph.objects[index] = std::move(o);
@@ -1559,6 +1565,7 @@ public:
     properties(n);
   }
 };
+#include "plot_reader.inc"
 struct ObjectReader::Impl {
   Options options;
   std::vector<std::pair<uint32_t, Id>> wire_objects;
@@ -1838,6 +1845,57 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
 } // namespace nwd::detail
 
 namespace nwd {
+const PlotRecord *plot_record(const ObjectGraph &graph, Id owner) noexcept {
+  const auto &records = graph.plot_records;
+  const auto it = std::lower_bound(
+      records.begin(), records.end(), owner,
+      [](const PlotRecord &p, Id id) { return p.owner < id; });
+  return it != records.end() && it->owner == owner ? &*it : nullptr;
+}
+PlotLinkView resolve_plot_link(const Model &model, const ObjectGraph &source,
+                               const PlotLink &link) noexcept {
+  const ObjectGraph *graph = &source;
+  Id id = link.local.object;
+  if (link.shared_index) {
+    const auto index = *link.shared_index;
+    if (index == -1)
+      return {};
+    graph = &model.shared_nodes;
+    if (index < 0 || size_t(index) >= graph->roots.size())
+      return {PlotLinkStatus::unavailable};
+    id = graph->roots[index];
+  }
+  if (id == none)
+    return {};
+  if (id >= graph->objects.size())
+    return {PlotLinkStatus::unavailable};
+  if (!detail::plot_target(graph->objects[id].type, link.expected))
+    return {PlotLinkStatus::wrong_type, graph, id};
+  return {PlotLinkStatus::resolved, graph, id};
+}
+ObjectGraph decode_plot_record(std::span<const uint8_t> data, uint32_t version,
+                               bool shared_nodes, const Options &options,
+                               const GeometryCompression &compression,
+                               std::span<const SchemaDefinition> schemas) {
+  detail::require(data.size() <= options.max_decoded_chunk,
+                  "drawing record size limit");
+  detail::Cursor r(data, "drawing record");
+  detail::require(r.u32() == 100, "drawing root ID must reset to 100");
+  const auto type = r.u32();
+  detail::require(detail::plot_type(type) || type == 125,
+                  "expected a drawing record");
+  detail::GeometryStreamContext context;
+  context.version = version;
+  context.use_shared_nodes = shared_nodes;
+  context.compression = compression;
+  context.schemas = schemas;
+  ObjectGraph graph;
+  r.pos = 0;
+  detail::ObjectReader reader(data, graph, version, options, &context);
+  graph.roots.push_back(reader.object(r));
+  r.exact();
+  return graph;
+}
 namespace {
 constexpr std::array<std::string_view, 189> registry_names{
       "LcOaBad",

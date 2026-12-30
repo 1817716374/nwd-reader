@@ -256,6 +256,195 @@ struct LegacyPartitionRecord {
 };
 struct GeometryObjectArena;
 struct SchemaPropertyAttribute;
+struct ObjectGraph;
+// Drawing objects use the containing graph's object and string tables.
+// Only ReadSharedNode fields can switch to signed indices in shared_nodes.roots.
+enum class PlotTarget { brush, figure_style, stroke, embedded_font };
+struct PlotLink {
+  PlotTarget expected = PlotTarget::brush;
+  Reference local;
+  std::optional<int32_t> shared_index;
+};
+enum class PlotLinkStatus { null_value, unavailable, wrong_type, resolved };
+struct PlotLinkView {
+  PlotLinkStatus status = PlotLinkStatus::null_value;
+  const ObjectGraph *graph = nullptr;
+  Id owner = none;
+};
+using PlotPairs = std::vector<std::array<float, 2>>;
+using PlotColor = std::array<uint8_t, 4>;
+struct PlotMatrix {
+  uint32_t present = 0;
+  std::array<double, 9> values{}; // saved order, valid only when present
+};
+struct PlotAttribute {
+  uint32_t draw_order = 0;
+  double reserved = 0;
+  PlotPairs snap_points;
+  std::vector<Reference> shapes;
+};
+struct PlotTransform {
+  std::array<double, 4> linear{};
+  std::array<double, 2> translation{};
+};
+struct PlotShape {
+  uint32_t flag = 0;
+  Reference transform, geometry;
+};
+struct PlotRepresentation {
+  Reference appearance;
+  std::vector<Reference> elements; // 172 figures, 175 text lines
+};
+struct PlotAppearance {
+  Reference viewport, canvas, style, font; // font only for 177
+  std::optional<uint32_t> path_mode;
+};
+struct PlotFigure {
+  PlotLink style;
+  std::vector<Reference> segments;
+};
+struct PlotFigureStyle {
+  uint32_t flag = 0, filled = 0, polyline_connect_rule = 0;
+};
+struct PlotPathGeometry {
+  uint32_t fill_rule = 0;
+  PlotMatrix transform;
+};
+struct PlotConic {
+  std::array<double, 2> center{};
+  double radius = 0; // major radius for ellipses and arcs
+  std::optional<double> minor_radius, start_angle, end_angle, rotation;
+  std::optional<uint32_t> sweep_direction;
+  uint32_t stroked = 0;
+};
+struct PlotPointSegment {
+  uint32_t stroked = 0;
+  PlotPairs points;
+  std::vector<PlotColor> colors;
+};
+struct PlotTextLine {
+  std::array<double, 2> origin{};
+  std::optional<std::array<double, 2>> legacy_size;
+  std::optional<uint32_t> has_corners;
+  std::array<double, 8> corners{};
+  Id text = none;
+};
+struct PlotStyle {
+  PlotMatrix transform;
+  double opacity = 0;
+  Reference opacity_mask;
+  std::optional<std::array<Id, 2>> legacy_strings;
+  std::vector<Reference> clip;
+};
+struct PlotTextStyle {
+  std::array<double, 2> dimensions{};
+  std::optional<double> rotation;
+  uint32_t horizontal_alignment = 0, vertical_alignment = 0;
+  PlotLink brush;
+  uint32_t sideways = 0, right_to_left = 0;
+  std::optional<uint32_t> outline;
+  PlotStyle style;
+};
+struct PlotPathStyle {
+  PlotLink fill, stroke;
+  PlotStyle style;
+};
+struct PlotCanvas {
+  uint32_t flag = 0;
+  PlotStyle style;
+};
+struct PlotViewport {
+  PlotMatrix transform;
+  std::vector<Reference> clip;
+};
+struct PlotFont {
+  Id name = none;
+  int32_t parameter = 0, traits = 0;
+  uint32_t weight = 0, charset = 0, pitch = 0, family = 0;
+  std::optional<PlotLink> embedded;
+};
+struct PlotEmbeddedFont {
+  std::vector<uint8_t> bytes;
+  std::array<Id, 4> strings{}; // wire order; first two change order at 219
+  std::array<uint32_t, 3> parameters{};
+};
+struct PlotStroke {
+  Reference brush;
+  uint8_t caps = 0, join = 0, line_pattern = 0;
+  // Caps from low to high, two bits each: dash end, dash start, end, start.
+  std::array<double, 4> parameters{};
+  PlotPairs dashes, variable_thickness;
+  uint32_t adaptive_patterns = 0;
+  double pattern_scale = 0;
+};
+struct PlotSolidBrush { PlotColor rgba{}; };
+struct PlotVertexColorBrush {};
+struct PlotGradientStop {
+  double offset = 0;
+  PlotColor rgba{};
+};
+struct PlotGradient {
+  PlotMatrix transform;
+  double opacity = 0;
+  std::array<double, 4> points{};
+  std::optional<std::array<double, 2>> radii;
+  std::vector<PlotGradientStop> stops;
+  uint32_t spread = 0;
+};
+struct PlotHatch {
+  std::array<double, 2> size{};
+  std::vector<Reference> patterns;
+  std::vector<double> parameters;
+};
+struct PlotHatchPattern {
+  std::array<double, 5> parameters{}; // spacing at index 3
+  PlotPairs dashes;
+};
+struct PlotTile {
+  PlotMatrix transform;
+  double opacity = 0;
+  std::array<double, 4> destination{};
+  uint32_t mode = 0;
+  double offset = 0;
+};
+struct PlotGeometryBrush {
+  PlotTile tile;
+  std::array<double, 4> source{};
+  Reference resource;
+};
+struct PlotResource {
+  double parameter = 0;
+  PlotPairs points;
+  std::vector<Reference> shapes;
+};
+struct PlotImageHeader {
+  uint32_t rows = 0, columns = 0, format = 0;
+};
+struct PlotImageBrush {
+  PlotTile tile;
+  std::array<int32_t, 4> source{};
+  Id legacy_filename = none, embedded_file = none; // graph.embedded_files
+  std::optional<uint32_t> has_file;
+  Reference header;
+  std::vector<uint8_t> pixels; // retain pre-236 row padding
+};
+using PlotPayload = std::variant<
+    std::monostate, PlotAttribute, PlotTransform, PlotShape, PlotRepresentation,
+    PlotAppearance, PlotFigure, PlotFigureStyle, PlotPathGeometry, PlotConic,
+    PlotPointSegment, PlotTextLine, PlotTextStyle, PlotPathStyle, PlotCanvas,
+    PlotViewport, PlotFont, PlotEmbeddedFont, PlotStroke, PlotSolidBrush,
+    PlotVertexColorBrush, PlotGradient, PlotHatch, PlotHatchPattern,
+    PlotGeometryBrush, PlotResource, PlotImageHeader, PlotImageBrush>;
+struct PlotRecord {
+  Id owner = none;
+  PlotPayload fields;
+};
+const PlotRecord *plot_record(const ObjectGraph &, Id owner) noexcept;
+template <class T>
+const T *plot_fields(const ObjectGraph &graph, Id owner) noexcept {
+  auto *p = plot_record(graph, owner);
+  return p ? std::get_if<T>(&p->fields) : nullptr;
+}
 struct ObjectGraph {
   std::vector<std::string> strings;
   std::vector<Object> objects;
@@ -271,6 +460,7 @@ struct ObjectGraph {
       geometry_arena;                         // absent in ordinary graphs
   std::vector<SchemaPropertyAttribute> schema_attributes; // in owner ID order
   std::vector<LegacyNodeRecord> legacy_nodes; // version0, associate by owner ID
+  std::vector<PlotRecord> plot_records; // sparse, ordered by owner ID
 };
 struct Path {
   Id parent = none, object = none;
@@ -787,6 +977,10 @@ struct TextGeometryFields {
   std::shared_ptr<const ObjectGraph> record_graph;
   bool text_is_null = false; // distinguish a saved null string from empty text
 };
+struct PlotGeometryFields {
+  Reference representation;
+  std::shared_ptr<const ObjectGraph> record_graph; // owning page root only
+};
 struct BillboardFields {
   Reference child; // nullable geometry object, not a GeomRef or page index
   std::array<double, 3> up{}, right{}; // saved vectors, no normalization
@@ -806,6 +1000,7 @@ struct Geometry {
   std::shared_ptr<const CoordinateQuantization> coordinate_quantization;
   std::shared_ptr<const TextGeometryFields> text_fields;
   std::shared_ptr<const BillboardFields> billboard; // type 101
+  std::shared_ptr<const PlotGeometryFields> plot; // types 172 and 175
 };
 struct GeometrySpecialObject {
   Id owner = none;
@@ -5055,6 +5250,14 @@ ProjectAppearance loaded_appearance(const Project &, Id node, Id instance);
 const Model &appearance_arena(const Project &, ProjectAppearance);
 std::array<double, 16> project_world_matrix(const Project &, Id node,
                                             Id instance); // output meters
+// One drawing object and its nested local records. Shared links use the
+// source model's root table. Returned views borrow the model or graph.
+ObjectGraph decode_plot_record(std::span<const uint8_t> data, uint32_t version,
+                               bool shared_nodes, const Options &options = {},
+                               const GeometryCompression &compression = {},
+                               std::span<const SchemaDefinition> schemas = {});
+PlotLinkView resolve_plot_link(const Model &, const ObjectGraph &source,
+                               const PlotLink &) noexcept;
 Geometry decode_geometry(std::span<const uint8_t> data,
                          unsigned normal_bits = 8, bool raw_coordinates = false,
                          bool raw_strips = false);

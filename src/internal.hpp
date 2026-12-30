@@ -236,7 +236,8 @@ Appearance read_appearance(Cursor &r, uint32_t version,
   return a;
 }
 inline EmbeddedAssetFile read_embedded_asset(Cursor &r, std::string name,
-                                             Id owner, uint32_t ordinal) {
+                                             Id owner, uint32_t ordinal,
+                                             uint64_t limit = UINT64_MAX) {
   EmbeddedAssetFile file;
   file.name = std::move(name);
   file.owner = owner;
@@ -244,6 +245,7 @@ inline EmbeddedAssetFile read_embedded_asset(Cursor &r, std::string name,
   file.prefix = r.string();
   file.suffix = r.string();
   auto size = r.u64();
+  require(size <= limit, "embedded asset size limit");
   auto bytes =
       r.raw(size); // validate against remaining chunk before allocation
   file.bytes.assign(bytes.begin(), bytes.end());

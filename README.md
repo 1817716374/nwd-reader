@@ -459,6 +459,44 @@ if (geometry.billboard) {
 
 Use `geometry_object_view(graph, owner)` for a shared object. For a standalone page record, call `decode_billboard_record(bytes, version, compression, shared_nodes, schemas)`. The Boolean selects shared text styles. For an external descriptor nested in a page, the project loader reports the enclosing billboard’s geometry ID.
 
+**二维图纸 / 2D drawings**
+
+从属性引用所在的对象图读取类型 106 的绘制顺序、捕捉点和图形列表。沿 `PlotShape::transform` 和 `geometry` 可以取得二维变换和几何对象。类型 172 保存路径图形，175 保存文字行。路径段保留圆弧参数、点列和逐点颜色，样式保留画笔、描边、裁剪、字体和图片资源。坐标和角度保持文件中的数值。
+
+Read draw order, snap points and shapes from the graph containing the type 106 attribute. Follow `PlotShape::transform` and `geometry` for the 2D transform and geometry object. Type 172 holds path figures and type 175 holds text lines. Segments expose conic parameters, points and colors. Styles retain brushes, strokes, clips, fonts and image resources. Coordinates and angles retain their saved values.
+
+```cpp
+void visit_drawing(const nwd::Model& model, const nwd::ObjectGraph& graph,
+                   nwd::Id owner) {
+    auto* rep = nwd::plot_fields<nwd::PlotRepresentation>(graph, owner);
+    if (!rep) return;
+    for (auto item : rep->elements) {
+        if (auto* figure = nwd::plot_fields<nwd::PlotFigure>(graph, item.object)) {
+            auto link = nwd::resolve_plot_link(model, graph, figure->style);
+            if (link.status == nwd::PlotLinkStatus::resolved) {
+                auto* style = nwd::plot_fields<nwd::PlotFigureStyle>(
+                    *link.graph, link.owner);
+                // Read style and traverse figure->segments in the original graph.
+                (void)style;
+            }
+        } else if (auto* line = nwd::plot_fields<nwd::PlotTextLine>(graph, item.object)) {
+            if (line->text != nwd::none) {
+                const auto& text = graph.strings.at(line->text);
+                (void)text;
+            }
+        }
+    }
+}
+```
+
+独立几何页用 `*geometry.plot->record_graph` 和 `geometry.plot->representation.object` 调用上例。内嵌对象使用包含该对象的图。普通引用始终在原图内查找。仅 `PlotLink` 可能引用模型共享表，解析结果区分空值、不可用、类型不符和成功。读取结果借用原图及模型，请保持两者有效。
+
+For a standalone page root, pass `*geometry.plot->record_graph` and `geometry.plot->representation.object`. For a nested object, pass its containing graph. Ordinary references stay in that graph. Only `PlotLink` fields can select the model’s shared roots. Resolution distinguishes null, unavailable, wrong type and resolved targets. Keep the graph and model alive while using borrowed views.
+
+`decode_plot_record(bytes, version, shared_nodes)` 读取单条完整图纸记录，返回包含根对象的图。根据源数据是否启用共享节点设置第三个参数。旧版文字尺寸和新版四角坐标分别保存。图片像素保留旧版行填充，嵌入文件按 `embedded_file` 索引访问图中的 `embedded_files`，空索引为 `nwd::none`。
+
+`decode_plot_record(bytes, version, shared_nodes)` reads one complete drawing record into an owning graph. Set the third argument according to the source stream’s shared-node mode. Legacy text dimensions and newer corner coordinates remain distinct. Pixel bytes retain legacy row padding. Use `embedded_file` to index the graph’s `embedded_files` when the index differs from `nwd::none`.
+
 **几何节点与属性引用 / Geometry nodes and attribute references**
 
 用 `geometry_node_type(node.type)` 识别几何叶节点。类型 22 和 99 共用节点布局，`Object::type` 保留各自的编号。保存版本低于 31 时，`legacy_geometry_node_fields(node)` 返回文件记录的包围盒和图元计数。低于 22 时，节点尾部的名称和类名仍可通过 `name` 和 `class_name` 读取。
