@@ -431,7 +431,7 @@ NWF 匹配诊断优先用位 16 的路径盒评分。仅有位 32 时使用节�
 
 NWF diagnostics score the bit 16 path box first and use the node box for bit 32 alone. Spatial filtering checks placed fragments separately. Bit 32 still needs wider validation on original files. The default strict bindings remain independent.
 
-**NWF 全局路径匹配诊断 / Global NWF path diagnostics**
+**NWF 路径匹配诊断 / NWF path diagnostics**
 
 设置 `ProjectOptions::index_nwf_paths = true`，再用 `nwf_path_table(project, owner)` 查询所选上下文的全局路径表。`owner` 是工程中的 NWF 节点编号。没有表时返回空指针。表与 `NwfData::paths` 共用索引，不能用内嵌路径集的编号查询。`NwfPath::terminal` 标记负深度记录，即使文件没有包围盒也能识别。
 
@@ -446,9 +446,26 @@ if (const auto *map = nwd::nwf_path_table(project, owner)) {
 }
 ```
 
+旧版工程的内嵌路径表按工程节点、用途和记录编号分别查询。下例中的 `block` 是 `ProductData::blocks` 的索引，`selection` 是当前 NWF 的 `appearance_overrides` 索引。两个表中相同的编号可以指向不同模型。
+
+Use the owning NWF occurrence, domain and record index for embedded paths. Here `block` indexes `ProductData::blocks` and `selection` indexes the current NWF's `appearance_overrides`. The same local ID can refer to different models.
+
+```cpp
+using Domain = nwd::NwfPathDomain;
+const auto *product = nwd::nwf_path_table(project, owner, Domain::product, block);
+const auto *material = nwd::nwf_path_table(project, owner, Domain::appearance, selection);
+```
+
+- 查询选择集、碰撞或节点覆盖前启用 `options.reader.products`。仅返回当前上下文内已解码的内嵌表。旧版保存项中的有符号负编号按空引用处理。材质路径集保留每个终端，包括重复目标。正深度祖先只用于定位。可通过 `project.nwf_local_path_tables` 枚举。
+- Enable `options.reader.products` for selection sets, clashes and node overrides. Only decoded local maps from the selected context are available. Negative signed IDs in legacy saved items denote nulls. Material sets retain duplicate terminals and use positive-depth ancestors only for traversal. Enumerate local results with `project.nwf_local_path_tables`.
+
 默认按现代读取器推算。要模拟旧版，在加载前设置 `options.nwf_path_profile = nwd::PathLinkProfile::freedom_2013`。旧版按可用字段组合比较。若路径表启用 GUID 且子节点有可解析的 GUID，结构匹配只接受相同的纯 GUID 键。旧版没有独立的 GUID 查找和祖先补查。此选项与文件版本无关。
 
 The default uses the modern reader. To estimate legacy results, set `options.nwf_path_profile = nwd::PathLinkProfile::freedom_2013` before loading. The legacy structural pass compares available field masks. When the map enables GUIDs and a child has a resolvable GUID, it requires an equal GUID-only key. This profile skips independent GUID lookup and ancestor recovery. Choose the reader independently of the file version.
+
+默认的 `exporter_2017_manage_2026` 保留严格名称比较。选用 `manage_2026` 后，若缺少 GUID 且精确名称未命中，可按仅一侧带三字母扩展名的唯一同名引用推算目标。用 `partition_name` 查看比较结果。`compare_nwf_partition_names` 返回 `bypassed` 时，读取器跳过了这项比较，不能据此确认身份。非 ASCII 扩展名可能返回 `unknown`。这些诊断不会更改引用加载或原有绑定。
+
+The default `exporter_2017_manage_2026` keeps strict name comparison. With `manage_2026`, a missing GUID and no exact name match allow a unique reference with the same stem when only one name has a three-letter extension. Inspect `partition_name` for the comparison result. A `bypassed` result from `compare_nwf_partition_names` means the reader skipped the check and supplies no identity evidence. Non-ASCII suffixes may produce `unknown`. Diagnostics leave reference loading and existing bindings unchanged.
 
 | 现代 / Modern | 2013 | 推算结果 / Projected result |
 | --- | --- | --- |

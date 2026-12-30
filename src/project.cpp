@@ -2095,19 +2095,28 @@ class Loader {
             "NWF path matching traversal limit");
     path_match_work += count;
   }
+  struct PathLookup {
+    using Key = std::pair<size_t, uint32_t>;
+    std::map<Guid, std::vector<Id>> guids;
+    std::map<Key, std::vector<Id>> buckets;
+    std::vector<LogicalPathBounds> logical;
+    size_t tables = 0, last_request = 0;
+    bool indexed = false;
+  };
   // Work in one project occurrence at a time. Only the requested GUIDs and
   // checksum buckets need reverse lookups. Structural candidates stay local
   // to their saved parent, even if two references share a scene.
   void project_paths(
-      Id owner, const NwfData &data, const std::vector<Id> &scope, double scale,
+      NwfPathTable &table, const std::vector<NwfPath> &saved,
+      uint32_t kind, uint32_t flags, const std::vector<Id> &scope, double scale,
+      std::map<Id, PathLookup> &lookups, bool suppress_competing,
       const std::map<Id, const ModelIndex *> &indices,
       std::map<Id, std::vector<PathBoundsCacheEntry>> &boxes,
       std::map<const Model *, std::vector<Id>> &first_paths) {
     using E = NwfPathEvidence;
-    const auto &saved = data.paths;
-    path_budget(saved.size());
-    auto &table = out.nwf_path_tables.emplace_back();
-    table.owner = owner;
+    const auto owner = table.owner;
+    const bool global = table.domain == NwfPathDomain::global;
+    const bool set = table.domain == NwfPathDomain::appearance;
     table.profile = options.nwf_path_profile;
     const bool legacy = table.profile == PathLinkProfile::freedom_2013;
     const uint8_t unavailable = table.missing_state();
@@ -2116,7 +2125,7 @@ class Loader {
     NwfPathMatch missing;
     missing.state = unavailable;
     links.resize(saved.size(), missing);
-    if (!data.path_map_kind) {
+    if (!kind) {
       links[0] = {E::null_root, none, none, 0, 0, 0};
       return;
     }
@@ -2134,23 +2143,22 @@ class Loader {
       const auto &index = *indices.at(node);
       if (m.paths.empty())
         continue;
-      path_budget(m.paths.size());
       auto [it, fresh] = first_paths.try_emplace(&m);
-      if (fresh)
+      if (fresh) {
+        path_budget(m.paths.size());
         it->second = first_source_paths(m);
-      const auto &canonical = it->second;
-      std::map<Guid, std::vector<Id>> guids;
-      using Key = std::pair<size_t, uint32_t>;
-      std::map<Key, std::vector<Id>> buckets;
-      for (Id link : requests) {
-        const auto &p = saved[link];
-        if (!legacy && (p.flags & 512) && p.guid != Guid{})
-          guids.try_emplace(p.guid);
-        if (p.terminal && p.bounds_bit16 && !p.fragment_checksums.empty())
-          buckets.try_emplace(Key{p.fragment_checksums.size(),
-                                  p.fragment_checksums.front()});
       }
-      for (Id k = 1; k < m.paths.size(); ++k) {
+      const auto &canonical = it->second;
+      auto &lookup = lookups.at(node);
+      auto &guids = lookup.guids;
+      auto &buckets = lookup.buckets;
+      // Many small local maps need no reverse lookup at all.
+      const size_t scan = lookup.indexed || (guids.empty() && buckets.empty())
+                              ? 0 : m.paths.size();
+      lookup.indexed = true;
+      if (!fresh)
+        path_budget(scan);
+      for (Id k = 1; k < scan; ++k) {
         if (canonical[k] != k)
           continue;
         if (!guids.empty())
@@ -2180,6 +2188,12 @@ class Loader {
       auto assign = [&](Id link, Id path, Id via, E evidence, uint8_t state,
                         double score) {
         auto &target = links[link];
+        // A PathSet can contain several terminals for the same object.
+        // Keep their wire slots independent, even though FindLink folds them.
+        if (set) {
+          target = {evidence, node, path, via, state, score};
+          return;
+        }
         if (target.path != none && state != candidate_state)
           return;
         auto [pos, inserted] = claimed.try_emplace(path, link);
@@ -2240,7 +2254,8 @@ class Loader {
         assign(link, path, link, E::guid, 3, 0);
         return true;
       };
-      std::vector<LogicalPathBounds> logical;
+      auto &logical = lookup.logical;
+      --lookup.tables;
       const bool use_path_box = out.sources[out.nodes[owner].source].version >= 69;
       const auto placement = path_placement(m, node, owner);
       const bool placed = placement.has_value();
@@ -2331,6 +2346,7 @@ class Loader {
         Id path, parent = none, slot = none; // parent indexes the previous level
         Order order = Order::unavailable;
         bool different = false;
+        NwfPartitionName name = NwfPartitionName::untested;
       };
       struct Level {
         Id link;
@@ -2365,10 +2381,11 @@ class Loader {
             if (canonical[k] != k)
               return;
             bool different = base.different;
+            auto name = NwfPartitionName::untested;
             if (legacy) {
               // The old reader compares the complete available key. A
               // resolvable GUID supersedes every other descriptor field.
-              auto mask = data.path_map_flags;
+              auto mask = flags;
               if (auto g = (mask & 512) ? path_guid(node, k) : nullptr) {
                 if (p.flags != 512 || *g != p.guid)
                   return;
@@ -2388,9 +2405,26 @@ class Loader {
                                        mask & (8u | 128u)))
                   return;
               }
-            } else if (((p.flags & 256) && path_object(m, k).type != 22) ||
-                       !match_path_fields(p, m, k, index, false, 256))
-              return;
+            } else {
+              const auto &obj = path_object(m, k);
+              const bool partition = obj.type == 32;
+              const bool compare_name = partition && (p.flags & 4) &&
+                  table.profile == PathLinkProfile::manage_2026;
+              const uint32_t ignore = 256u | (partition && (p.flags & 1) ? 2u : 0u) |
+                                      (compare_name ? 4u : 0u);
+              if (((p.flags & 256) && obj.type != 22) ||
+                  !match_path_fields(p, m, k, index, false, ignore))
+                return;
+              if (compare_name) {
+                if (obj.name == none)
+                  return;
+                const auto ref = path_reference(m, k);
+                name = compare_nwf_partition_names(p.name,
+                    resolve_string(m.graphs.at(ref.graph), obj.name), table.profile);
+                if (name != NwfPartitionName::exact && name != NwfPartitionName::suffix)
+                  return;
+              }
+            }
             if (!legacy && (p.flags & 512)) {
               // Mixed-field structural passes require GUID availability.
               // Pure GUID keys and partitions always require equality.
@@ -2403,7 +2437,7 @@ class Loader {
                 different = true;
               }
             }
-            paths.push_back({k, j, slot, order, different});
+            paths.push_back({k, j, slot, order, different, name});
           };
           parent.history.visit(p.sibling, children.size(), marks, deferred, visit);
         }
@@ -2469,7 +2503,8 @@ class Loader {
         }
 
         const bool shortcut = entry.state == 2 || (!legacy && entry.state == 3);
-        const bool retry = shortcut && p.parent && links[p.parent].path == none;
+        const bool retry = global && shortcut && p.parent &&
+                           links[p.parent].path == none;
         if ((!shortcut || retry) && entry.evidence != E::displaced &&
             (hits.empty() || entry.evidence != E::ambiguous)) {
           Id best = none;
@@ -2478,7 +2513,7 @@ class Loader {
           bool first_near = false;
           const bool restricted = spatial != none;
           size_t depth = stack.size() - 1;
-          while (depth && stack[depth].paths.empty()) {
+          while (!set && depth && stack[depth].paths.empty()) {
             path_budget(1);
             --depth;
           }
@@ -2518,6 +2553,10 @@ class Loader {
               }
             }
           }
+          if (suppress_competing && state == competing) {
+            entry.evidence = E::ambiguous;
+            continue;
+          }
           if (best != none) {
             // Learn the winning chain before reverse-claim arbitration.
             // GUID and fragment-only shortcuts do not train the history.
@@ -2533,18 +2572,20 @@ class Loader {
                 if (level.paths.size() > 1 && j + 1 < stack.size())
                   refresh = j;
               }
-              assign(i, winner.path, link, E::structure, state, score);
+              if (!set || i == link)
+                assign(i, winner.path, link, E::structure, state, score);
               auto &target = links[i];
               if (target.via == link && target.evidence == E::structure) {
                 target.source_sibling = winner.slot;
                 target.sibling_order = winner.order;
                 target.guid_difference = winner.different;
+                target.partition_name = winner.name;
               }
               best = winner.parent;
             }
           }
         }
-        if (!legacy && entry.state != 1) {
+        if (global && !legacy && entry.state != 1) {
           for (Id i = p.parent; i; i = saved[i].parent) {
             path_budget(1);
             if (links[i].path == none && (saved[i].parent || saved[i].type != 32))
@@ -2552,6 +2593,8 @@ class Loader {
           }
         }
       }
+      if (!lookup.tables)
+        lookups.erase(node);
     }
   }
   void bind(Id owner, size_t end, bool ancestor_snapshot) {
@@ -2703,7 +2746,7 @@ class Loader {
     const bool need_global = have_transforms || have_product_selectors ||
                              have_saved_paths || global_appearances ||
                              have_texture_targets;
-    const bool review = options.index_nwf_paths && !data->paths.empty();
+    const bool review = options.index_nwf_paths;
     if (!need_global && !have_embedded && !review) {
       unresolved_products();
       bind_saved_paths(owner, no_saved_target);
@@ -2791,20 +2834,122 @@ class Loader {
     };
     std::map<const Model *, std::vector<Id>> first_paths;
     if (review) {
-      std::vector<Id> scope(data->paths.size(), none);
-      for (Id i = 1; i < scope.size(); ++i) {
-        const auto &p = data->paths[i];
-        if (p.parent)
-          scope[i] = scope[p.parent];
-        else if (p.type == 32) {
-          const auto r = reference_root(p);
-          if (r && *r != none && !reference_models[*r].multiple)
-            scope[i] = reference_models[*r].only;
-        } else if (leaves.size() == 1 && data->references.size() == 1)
-          scope[i] = leaves.front();
+      using Domain = NwfPathDomain;
+      using Name = NwfPartitionName;
+      std::map<std::string_view, Id> stems;
+      const auto profile = options.nwf_path_profile;
+      if (profile == PathLinkProfile::manage_2026)
+        for (Id i = 0; i < data->references.size(); ++i) {
+          std::string_view name = data->references[i].name;
+          if (name.size() > 4 && compare_nwf_partition_names(
+                  name, name.substr(0, name.size() - 4), profile) == Name::suffix)
+            index_key(stems, name.substr(0, name.size() - 4), i);
+        }
+      // Group reverse-lookup requests by occurrence. History, score claims
+      // and local IDs remain private to each map, including repeated blocks.
+      struct Request {
+        Domain domain;
+        Id record;
+        uint32_t kind, flags;
+        const std::vector<NwfPath> &paths;
+        bool suppress_competing;
+        std::vector<Id> scope;
+        std::vector<std::pair<Id, Name>> comparisons;
+      };
+      std::vector<Request> pending;
+      std::map<Id, PathLookup> lookups;
+      auto queue = [&](Domain domain, Id record, uint32_t kind, uint32_t flags,
+                       const std::vector<NwfPath> &paths, bool suppress) {
+        if (paths.empty())
+          return;
+        path_budget(paths.size());
+        auto &request = pending.emplace_back(Request{
+            domain, record, kind, flags, paths, suppress,
+            std::vector<Id>(paths.size(), none), {}});
+        auto &scope = request.scope;
+        auto &comparisons = request.comparisons;
+        for (Id i = 1; i < scope.size(); ++i) {
+          const auto &p = paths[i];
+          if (p.parent) {
+            scope[i] = scope[p.parent];
+          } else if (p.type == 32) {
+            auto ref = reference_root(p);
+            if (!ref && profile == PathLinkProfile::manage_2026 &&
+                !nonzero_guid(p.guid) && (p.flags & 4) && !p.name.empty()) {
+              // Never expand the native same-suffix bypass into a search
+              // across unrelated references. Only a unique stem may help.
+              const std::string_view name = p.name;
+              if (auto it = stems.find(name); it != stems.end())
+                ref = it->second;
+              if (name.size() > 4) {
+                auto it = names.find(name.substr(0, name.size() - 4));
+                if (it != names.end() && compare_nwf_partition_names(
+                        name, it->first, profile) == Name::suffix)
+                  ref = ref ? none : it->second;
+              }
+            }
+            if (ref && *ref != none) {
+              if (p.flags & 4)
+                comparisons.emplace_back(i, compare_nwf_partition_names(
+                    p.name, data->references[*ref].name, profile));
+              if (!reference_models[*ref].multiple)
+                scope[i] = reference_models[*ref].only;
+            } else if (ref) {
+              comparisons.emplace_back(i, Name::untested);
+            }
+          } else if (leaves.size() == 1 && data->references.size() == 1)
+            scope[i] = leaves.front();
+          if (scope[i] == none)
+            continue;
+          auto &lookup = lookups[scope[i]];
+          if (lookup.last_request != pending.size()) {
+            lookup.last_request = pending.size();
+            ++lookup.tables;
+          }
+          if (profile != PathLinkProfile::freedom_2013 &&
+              (p.flags & 512) && p.guid != Guid{})
+            lookup.guids.try_emplace(p.guid);
+          if (p.terminal && p.bounds_bit16 && !p.fragment_checksums.empty())
+            lookup.buckets.try_emplace(PathLookup::Key{
+                p.fragment_checksums.size(), p.fragment_checksums.front()});
+        }
+      };
+      queue(Domain::global, none, data->path_map_kind, data->path_map_flags,
+            data->paths, false);
+      if (products)
+        for (Id block = 0; block < products->blocks.size(); ++block) {
+          const auto &b = products->blocks[block];
+          if ((!inactive.empty() && inactive[block]) ||
+              b.status != ProductStatus::decoded ||
+              product_namespace(products->chunks[block].name) != data->path_map_namespace)
+            continue;
+          if (const auto *map = embedded(block))
+            queue(Domain::product, block, map->kind, map->flags, map->paths, true);
+          else if (const auto *items = std::get_if<SavedItems>(&b.value))
+            if (const auto *map = items->embedded_path_map())
+              queue(Domain::product, block, map->kind, map->flags, map->paths, false);
+        }
+      for (Id i = 0; i < data->appearance_overrides.size(); ++i)
+        if (const auto &set = data->appearance_overrides[i].implicit_set)
+          queue(Domain::appearance, i, set->kind, set->flags, set->paths, true);
+      for (const auto &request : pending) {
+        auto &tables = request.domain == Domain::global ? out.nwf_path_tables
+                                                       : out.nwf_local_path_tables;
+        auto &table = tables.emplace_back();
+        table.owner = owner;
+        table.domain = request.domain;
+        table.record = request.record;
+        table.signed_nulls = request.domain == Domain::product &&
+            std::holds_alternative<SavedItems>(products->blocks[request.record].value);
+        project_paths(table, request.paths, request.kind, request.flags,
+                      request.scope, path_unit_scale, lookups, request.suppress_competing,
+                      indices, path_bounds_cache, first_paths);
+        for (auto [i, result] : request.comparisons) {
+          table.links[i].partition_name = result;
+          if (result == Name::untested)
+            table.links[i].evidence = NwfPathEvidence::ambiguous;
+        }
       }
-      project_paths(owner, *data, scope, path_unit_scale, indices,
-                    path_bounds_cache, first_paths);
       if (!need_global && !have_embedded) {
         unresolved_products();
         bind_saved_paths(owner, no_saved_target);
@@ -3842,6 +3987,11 @@ public:
     }
     std::sort(out.nwf_path_tables.begin(), out.nwf_path_tables.end(),
               [](const auto &a, const auto &b) { return a.owner < b.owner; });
+    std::sort(out.nwf_local_path_tables.begin(), out.nwf_local_path_tables.end(),
+              [](const auto &a, const auto &b) {
+                return std::tie(a.owner, a.domain, a.record) <
+                       std::tie(b.owner, b.domain, b.record);
+              });
     std::sort(out.saved_path_bindings.begin(), out.saved_path_bindings.end(),
               [](const auto &a, const auto &b) {
                 return std::tie(a.owner, a.block, a.path_link) <
@@ -3888,6 +4038,54 @@ const NwfPathTable *nwf_path_table(const Project &p, Id owner) {
   const auto it = std::lower_bound(tables.begin(), tables.end(), owner,
       [](const auto &table, Id key) { return table.owner < key; });
   return it != tables.end() && it->owner == owner ? &*it : nullptr;
+}
+const NwfPathTable *nwf_path_table(const Project &p, Id owner,
+                                   NwfPathDomain domain, Id record) {
+  if (domain == NwfPathDomain::global)
+    return record == none ? nwf_path_table(p, owner) : nullptr;
+  const auto &tables = p.nwf_local_path_tables;
+  auto key = std::tie(owner, domain, record);
+  const auto it = std::lower_bound(tables.begin(), tables.end(), key,
+      [](const auto &t, const auto &k) {
+        return std::tie(t.owner, t.domain, t.record) < k;
+      });
+  return it != tables.end() && std::tie(it->owner, it->domain, it->record) == key
+             ? &*it : nullptr;
+}
+NwfPartitionName compare_nwf_partition_names(std::string_view a,
+                                              std::string_view b,
+                                              PathLinkProfile profile) {
+  using Name = NwfPartitionName;
+  if (a == b)
+    return Name::exact;
+  if (profile != PathLinkProfile::manage_2026)
+    return Name::mismatch;
+  // The native wide character test depends on the active locale.
+  // Only classify the portable three-letter subset here.
+  auto suffix = [](std::string_view s) -> std::optional<bool> {
+    const auto dot = s.rfind('.');
+    if (dot == s.npos || !dot)
+      return false;
+    const auto tail = s.substr(dot + 1);
+    if (tail.size() < 3 || tail.size() > 9)
+      return false;
+    for (unsigned char c : tail)
+      if (c >= 128)
+        return {};
+    return tail.size() == 3 && std::all_of(tail.begin(), tail.end(), [](char c) {
+      return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    });
+  };
+  const auto left = suffix(a), right = suffix(b);
+  if (!left || !right)
+    return Name::unknown;
+  if (*left == *right)
+    return Name::bypassed;
+  if (*left)
+    a.remove_suffix(4);
+  else
+    b.remove_suffix(4);
+  return a == b ? Name::suffix : Name::mismatch;
 }
 uint8_t single_path_state(uint8_t state, PathLinkProfile profile, uint32_t mode) {
   const bool legacy = profile == PathLinkProfile::freedom_2013;

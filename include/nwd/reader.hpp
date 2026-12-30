@@ -4265,7 +4265,16 @@ enum class NwfAppearanceRecovery {
 };
 // Runtime PathLink states are computed, never read from a list of IDs.
 // Select the consumer explicitly. The NWF projection defaults to the modern profile.
-enum class PathLinkProfile { freedom_2013, exporter_2017_manage_2026 };
+enum class PathLinkProfile {
+  freedom_2013, exporter_2017_manage_2026, manage_2026
+};
+// Name comparison alone cannot establish a reference identity.
+enum class NwfPartitionName : uint8_t {
+  untested, exact, suffix, bypassed, mismatch, unknown
+};
+NwfPartitionName compare_nwf_partition_names(std::string_view saved,
+                                              std::string_view source,
+                                              PathLinkProfile);
 struct PathLinkSelection {
   uint8_t state = 1;
   std::vector<size_t> slots; // retained input positions, including null links
@@ -4294,16 +4303,23 @@ struct NwfPathMatch {
   Id source_sibling = none; // original child vector order, structural results only
   NwfSiblingOrder sibling_order = NwfSiblingOrder::unavailable;
   bool guid_difference = false; // different GUID on this structural prefix
+  NwfPartitionName partition_name = NwfPartitionName::untested;
 };
+enum class NwfPathDomain : uint8_t { global, product, appearance };
 struct NwfPathTable {
   Id owner = none;
-  std::vector<NwfPathMatch> links; // same indices as NwfData::paths
+  std::vector<NwfPathMatch> links; // indices in the selected map or set
   PathLinkProfile profile = PathLinkProfile::exporter_2017_manage_2026;
+  NwfPathDomain domain = NwfPathDomain::global;
+  Id record = none; // product block or appearance selection for local IDs
+  bool signed_nulls = false; // NW3 saved selections allow any negative ID
   uint8_t missing_state() const {
     return profile == PathLinkProfile::freedom_2013 ? 5 : 6;
   }
   uint8_t state(Id link) const {
-    return link == none ? 0 : link < links.size() ? links[link].state : missing_state();
+    if (link == none || (signed_nulls && link > uint32_t(INT32_MAX)))
+      return 0;
+    return link < links.size() ? links[link].state : missing_state();
   }
   uint8_t single(Id link, uint32_t mode) const {
     return single_path_state(state(link), profile, mode);
@@ -4705,9 +4721,12 @@ struct Project {
   std::vector<StudioBinding> studio_bindings;
   // At most one per (owner, link), shared by repeated material slots.
   std::vector<NwfAppearanceCandidate> appearance_candidates;
-  std::vector<NwfPathTable> nwf_path_tables; // sorted by owner
+  std::vector<NwfPathTable> nwf_path_tables; // global maps, sorted by owner
+  std::vector<NwfPathTable> nwf_local_path_tables; // owner, domain, record
 };
 const NwfPathTable *nwf_path_table(const Project &, Id owner);
+const NwfPathTable *nwf_path_table(const Project &, Id owner, NwfPathDomain,
+                                   Id record);
 const SavedPathBinding *saved_path_binding(const Project &, Id owner, Id block,
                                            Id path_link);
 Project load_project(const std::filesystem::path &, ProjectOptions = {});

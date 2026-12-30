@@ -47,6 +47,13 @@ static int run(const std::filesystem::path &file) {
                 << ", no projected target " << missing
                 << '\n';
     }
+    for (const auto &table : project.nwf_local_path_tables) {
+      const bool product = table.domain == nwd::NwfPathDomain::product;
+      std::cout << "NWF owner " << table.owner
+                << (product ? ", product block " : ", appearance selection ")
+                << table.record << ", local path slots " << table.links.size()
+                << '\n';
+    }
     if (!project.appearance_candidates.empty()) {
       size_t eligible = 0, additional = 0, paths = 0;
       for (const auto &candidate : project.appearance_candidates) {
