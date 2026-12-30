@@ -116,6 +116,67 @@ std::span<const Id> SpatialIndex::occurrences(Id instance) const & {
       .subspan(offsets_[instance], offsets_[instance + 1] - offsets_[instance]);
 }
 
+std::optional<SpatialAttachments> SpatialIndex::attachments() const {
+  const auto &m = scene_->models[model_];
+  if (!tree_ || !tree_->fragment_slots_verified || unbound_ ||
+      m.fragment_wire_ids.size() != m.instances.size())
+    return std::nullopt;
+  SpatialAttachments out;
+  // The ordinary reverse index already knows the earliest occurrence per
+  // slot. Only aliased streams need to combine these across slots.
+  std::vector<Id> first;
+  if (!m.fragment_aliases.empty()) {
+    first.resize(m.instances.size(), none);
+    Id last = none;
+    for (const auto &alias : m.fragment_aliases) {
+      require(alias.definition < alias.instance &&
+                  alias.instance < m.instances.size() &&
+                  (last == none || last < alias.instance) &&
+                  m.fragment_wire_ids[alias.definition] ==
+                      m.fragment_wire_ids[alias.instance],
+              "invalid spatial fragment alias");
+      last = alias.instance;
+      const auto refs = occurrences(alias.instance);
+      if (!refs.empty())
+        first[alias.definition] =
+            std::min(first[alias.definition], refs.front());
+    }
+    for (const auto &alias : m.fragment_aliases) {
+      const auto refs = occurrences(alias.definition);
+      auto &origin = first[alias.definition];
+      if (!refs.empty())
+        origin = std::min(origin, refs.front());
+      first[alias.instance] = origin;
+    }
+  }
+  for (Id i = 0; i < size_; ++i) {
+    const auto &node = tree_->nodes[i];
+    const auto slot = node.partition_fragment_slot();
+    if (!slot)
+      continue;
+    const Id instance = tree_->fragment_instances[*slot];
+    const Id origin = !first.empty() && first[instance] != none
+                          ? first[instance]
+                          : occurrences_[offsets_[instance]];
+    require(origin <= i, "missing spatial fragment definition");
+    if (origin == i) {
+      ++out.distinct_shapes;
+      continue;
+    }
+    // Static leaves call SetChildren after reading the entire child list.
+    // Single leaves and direct shapes wrapped by static groups attach now.
+    if (node.parent == tree_->nodes[origin].parent && node.parent != none &&
+        tree_->nodes[node.parent].type == 2) {
+      ++out.same_leaf_repeats;
+      continue;
+    }
+    const Id definition = m.fragment_source(instance)->definition;
+    out.first_conflict = SpatialAttachmentConflict{origin, i, definition};
+    break;
+  }
+  return out;
+}
+
 std::vector<LogicalBox> SpatialIndex::bounds() const {
   return boxes(nullptr, none);
 }

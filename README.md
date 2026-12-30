@@ -1851,6 +1851,32 @@ The scene must remain alive and unchanged. Reuse one index across placements of 
 
 `bounds()` returns axis-aligned boxes in source model units. The example computes boxes in project meters including placements and instance overrides. Read lower and upper XYZ only for `nwd::LogicalBoxStatus::available`. Empty groups yield `empty`. Unresolved placements, non-affine transforms and missing fragments make affected boxes and their ancestors `unavailable`. Boxes use stored geometry reference bounds and exclude runtime culling and tolerance expansion.
 
+### 片段来源和重复挂接 / Fragment sources and repeated attachments
+
+对于独立片段表，`model.fragment_source(instance)` 返回流内对象号 `wire_id`、首次定义的实例号 `definition`、含空槽的原始位置 `position` 及数组号和数组内位置 `array`、`index`。位置从零开始。版本 28 的两个数组按顺序拼接。`model.instance_at_fragment_position(position)` 可反查实例，空槽和越界位置返回空值。同一对象的回指保留各自的实例号。对象号只在当前片段流内有效。
+
+For separate fragment arrays, `fragment_source(instance)` reports the stream-local object number, defining instance, serialized position including nulls, array number and index within the array. Positions are zero-based across both arrays in version 28. `instance_at_fragment_position(position)` returns no value for null or out-of-range slots. Back-references keep their own instance IDs.
+
+`index.attachments()` 按读取顺序检查挂接。静态叶读完整个列表后才挂接子项，因此同叶内允许重复。跨叶重复或静态组直接包装的形状再次出现时，`first_conflict` 给出两次出现的空间节点号及共享定义。计数截至首个冲突之前。内联树或槽关联未经验证时返回空值。诊断保留全部记录和原块状态。
+
+`index.attachments()` checks parent assignments in read order. A static leaf attaches its children after reading the list, allowing repeats within that leaf. Reusing an already attached shape, including one wrapped directly by a static group, reports the first and repeated occurrence IDs and the shared definition. Counts stop before the first conflict. Inline trees and unverified slot mappings yield no report. All records and block statuses are preserved.
+
+```cpp
+#include <nwd/spatial.hpp>
+
+template<class Emit>
+void check_attachments(const nwd::Scene& scene, nwd::Id model,
+                       nwd::Id block, Emit emit) {
+    nwd::SpatialIndex index(scene, model, block);
+    auto report = index.attachments();
+    if (!report || !report->first_conflict) return;
+    const auto& conflict = *report->first_conflict;
+    auto entry = index.at(conflict.repeated);
+    if (auto source = scene.models.at(model).fragment_source(entry.instance))
+        emit(conflict.first, conflict.repeated, *source);
+}
+```
+
 ## 支持范围与错误处理
 
 产品数据通过 `Document::read_products()` 单独读取，也可设置 `Options.products = true`，从 `Scene.products` 或 `ProjectSource.products` 获取。它默认关闭，便于只读取模型数据的调用方控制耗时与内存。

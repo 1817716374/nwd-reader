@@ -2895,6 +2895,17 @@ struct GeometryCompression {
   // consumes it as reserved; its value is retained without interpretation.
   std::optional<uint8_t> reserved_byte;
 };
+// Separate fragment arrays only. Repeated references have their own
+// Model.instances IDs but share the defining instance and object number.
+struct FragmentAlias {
+  Id instance = none, definition = none;
+};
+struct FragmentSource {
+  Id wire_id = none;    // object number in this fragment stream
+  Id definition = none; // Model.instances index of the original definition
+  Id position = none;   // serialized position, including nulls across arrays
+  Id array = 0, index = none; // zero-based array and position within it
+};
 struct Model {
   std::string name;
   std::vector<Id> schema_references; // Scene.schemas indices; none for null
@@ -2932,6 +2943,12 @@ struct Model {
   uint32_t fragment_version = 448; // source format, modern for synthetic models
   // Object in the separate hierarchy graph referencing the partition root.
   Id hierarchy_root_alias = none;
+  std::vector<Id> fragment_wire_ids; // parallel to separate-stream instances
+  std::vector<FragmentAlias> fragment_aliases; // sorted by instance
+  // No value for inline/generated models or out-of-range IDs. Null array
+  // entries have positions but no corresponding instance.
+  std::optional<FragmentSource> fragment_source(Id instance) const;
+  std::optional<Id> instance_at_fragment_position(Id position) const;
 };
 constexpr FragmentFlags fragment_flags(const Model &model, const Instance &i) {
   return fragment_flags(i.flags, model.fragment_version);

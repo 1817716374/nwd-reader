@@ -39,7 +39,7 @@ class Fragments {
     }
     return it->second;
   }
-  Ref object() {
+  Ref object(Id *wire = nullptr) {
     require(++depth < 128, "fragment object recursion limit");
     struct Depth {
       uint32_t &d;
@@ -53,6 +53,8 @@ class Fragments {
       id = r.u32();
       require(id < references.size() && references[id].type != 0,
               "missing object reference");
+      if (wire)
+        *wire = id;
       return references[id];
     }
     if (id < 100 || id >= options.max_objects)
@@ -62,6 +64,8 @@ class Fragments {
     require(references[id].type == 0, "duplicate object ID");
     uint32_t type = r.u32();
     require(type != 0, "invalid fragment object class");
+    if (wire)
+      *wire = id;
     Ref ref{type, none};
     if (type != 182)
       references[id] = ref; // reserve before children can redefine this wire ID
@@ -194,20 +198,25 @@ public:
     // the number of complete shapes or back-references that could fit.
     const auto capacity = std::min<size_t>(count, (r.data.size() - r.pos) / 8);
     m.instances.reserve(m.instances.size() + capacity);
+    m.fragment_wire_ids.reserve(m.instances.size() + capacity);
     if (references.empty())
       references.reserve(
           std::min<uint64_t>(options.max_objects, uint64_t(capacity) * 2 + 100));
     for (uint32_t i = 0; i < count; ++i) {
       size_t before = m.instances.size();
-      auto ref = object();
+      Id wire = none;
+      auto ref = object(&wire);
       if (!ref.type) {
         m.null_fragment_positions.push_back(static_cast<Id>(start + i));
         continue;
       }
       require(ref.type == 13 && ref.index < m.instances.size(),
               "expected completed shape object");
-      if (before == m.instances.size())
+      if (before == m.instances.size()) {
+        m.fragment_aliases.push_back({static_cast<Id>(before), ref.index});
         m.instances.push_back(m.instances[ref.index]);
+      }
+      m.fragment_wire_ids.push_back(wire);
     }
     require(m.instances.size() + m.null_fragment_positions.size() == total,
             "fragment output count mismatch");
@@ -297,6 +306,50 @@ void read_nwf_appearances(NwfData &n, std::span<const uint8_t> data,
 }
 } // namespace nwd::detail
 namespace nwd {
+std::optional<FragmentSource> Model::fragment_source(Id instance) const {
+  if (instance >= fragment_wire_ids.size() || instance >= instances.size())
+    return std::nullopt;
+  FragmentSource out;
+  out.wire_id = fragment_wire_ids[instance];
+  out.definition = instance;
+  if (!fragment_aliases.empty()) {
+    auto it = std::lower_bound(
+        fragment_aliases.begin(), fragment_aliases.end(), instance,
+        [](const FragmentAlias &a, Id i) { return a.instance < i; });
+    if (it != fragment_aliases.end() && it->instance == instance)
+      out.definition = it->definition;
+  }
+  // Null at position p with k earlier nulls precedes compact slot i iff
+  // p - k <= i. This predicate is monotone even for consecutive nulls.
+  size_t lo = 0, hi = null_fragment_positions.size();
+  while (lo < hi) {
+    const auto mid = lo + (hi - lo) / 2;
+    if (null_fragment_positions[mid] <= instance + mid)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  out.position = out.index = static_cast<Id>(instance + lo);
+  if (fragment_version == 28 && legacy_fragments &&
+      legacy_fragments->has_second_array &&
+      out.position >= legacy_fragments->first_array_size) {
+    out.array = 1;
+    out.index -= legacy_fragments->first_array_size;
+  }
+  return out;
+}
+std::optional<Id> Model::instance_at_fragment_position(Id position) const {
+  if (position >= fragment_wire_ids.size() + null_fragment_positions.size())
+    return std::nullopt;
+  const auto first = null_fragment_positions.begin();
+  auto it = std::lower_bound(first, null_fragment_positions.end(), position);
+  if (it != null_fragment_positions.end() && *it == position)
+    return std::nullopt;
+  const auto slot = position - static_cast<Id>(it - first);
+  if (slot >= fragment_wire_ids.size() || slot >= instances.size())
+    return std::nullopt;
+  return slot;
+}
 std::array<double, 16> detail::run_matrix(const Transform &t) {
   std::array<double, 16> out{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
   require(t.type >= 14 && t.type <= 17, "unsupported transform type");

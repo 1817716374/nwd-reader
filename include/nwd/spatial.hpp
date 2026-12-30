@@ -23,6 +23,15 @@ struct SpatialOccurrence {
   }
 };
 
+struct SpatialAttachmentConflict {
+  Id first = none, repeated = none; // occurrence IDs in this hierarchy
+  Id definition = none; // Model.instances index shared by these occurrences
+};
+struct SpatialAttachments {
+  uint64_t distinct_shapes = 0, same_leaf_repeats = 0;
+  std::optional<SpatialAttachmentConflict> first_conflict;
+};
+
 // Borrow an immutable Scene. Reuse the same index for every placement of
 // this model. Omit block only for a pre-28 inline partition forest.
 class SpatialIndex {
@@ -43,6 +52,10 @@ public:
   size_t size() const noexcept { return size_; }
   uint64_t unbound_fragments() const noexcept { return unbound_; }
   SpatialOccurrence at(Id occurrence) const;
+  // Simulate the saved hierarchy's parent checks in stream order. Counts
+  // stop before the first conflict. No value for inline or unverified data.
+  // This diagnostic does not discard occurrences or change block status.
+  std::optional<SpatialAttachments> attachments() const;
   // All occurrences of an instance, preserving source order and aliases.
   std::span<const Id> occurrences(Id instance) const &;
   std::span<const Id> occurrences(Id) const && = delete;
