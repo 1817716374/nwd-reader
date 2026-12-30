@@ -128,6 +128,40 @@ struct DwfxSheet {
   std::optional<std::array<double, 2>>
   centered_paper_point(Id visual, std::array<double, 2> point) const noexcept;
 };
+// Optional ePlot projection. Indices are local to one DwfxSheet. A fragment
+// spans complete source subpaths. Relative commands still use the preceding
+// pen position within the visual. Draw orders are one-based and inclusive.
+struct DwfxFragment {
+  enum class Kind { stroke, contour_set, polygon, ellipse, image, text };
+  Kind kind = Kind::stroke;
+  Id visual = none, instance = none;
+  Id first_command = 0, command_count = 0;
+  Id first_order = none, last_order = none;
+};
+struct DwfxDrawSpan {
+  Id first_order = none, last_order = none;
+  Id fragment_count = 0; // fragments of an instance need not be contiguous
+  // Compare only order bounds and count. Never tests identity or checksum
+  // values.
+  std::optional<bool> matches_layout(const NwfPath &) const noexcept;
+};
+struct DwfxLayout {
+  enum class Status {
+    projected,
+    source_issues,
+    ambiguous_annotation,
+    unsupported_visual
+  };
+  Status status = Status::source_issues;
+  Id problem_visual = none;
+  std::vector<DwfxFragment> fragments; // page order, including unowned visuals
+  std::vector<DwfxDrawSpan> instances; // parallel to sheet.instances
+};
+// All or nothing: missing visuals would shift every subsequent order.
+// max_entries bounds the number of visuals, annotations, instances, commands
+// and fragments.
+DwfxLayout dwfx_layout(const DwfxSheet &, uint64_t max_entries = 20000000);
+
 // A projection of global NWF links onto drawing occurrences only. No
 // override is applied. Local legacy maps have their own ID spaces and are
 // excluded. A record with multiple links contributes one row per path slot.

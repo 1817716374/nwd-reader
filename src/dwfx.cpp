@@ -1355,4 +1355,199 @@ std::vector<DwfxBinding> dwfx_bindings(const Project &project,
   }
   return out;
 }
+
+std::optional<bool>
+DwfxDrawSpan::matches_layout(const NwfPath &path) const noexcept {
+  if (!fragment_count || !path.bounds_bit16 || path.fragment_checksums.empty())
+    return {};
+  auto &b = *path.bounds_bit16;
+  return b[2] == first_order && b[5] == last_order &&
+         path.fragment_checksums.size() == fragment_count;
+}
+
+namespace {
+using FragmentKind = DwfxFragment::Kind;
+using PlotAnnotation = DwfxAnnotation::Kind;
+struct PlotBuilder {
+  const DwfxSheet &sheet;
+  const uint64_t limit;
+  DwfxLayout result;
+  Id order = 0, visual = none, instance = none;
+  Id annotations = 0;
+
+  void emit(FragmentKind kind, Id first, Id end, Id figures) {
+    require(result.fragments.size() < limit && figures &&
+                figures < none - order,
+            "DWFX layout limit");
+    // A filled group shares one order at its final contour. For strokes
+    // each figure advances the order, even inside a single fragment.
+    Id low = order + (kind == FragmentKind::stroke ? 1 : figures);
+    order += figures;
+    result.fragments.push_back(
+        {kind, visual, instance, first, end - first, low, order});
+    if (instance != none) {
+      auto &span = result.instances.at(instance);
+      if (!span.fragment_count)
+        span.first_order = low;
+      ++span.fragment_count;
+      span.last_order = order;
+    }
+  }
+  bool lines(const DwfxVisual &v, const DwfxAnnotation *a) {
+    const Id end = v.data.first + v.data.count;
+    Id start = v.data.first, figures = 0, complexity = 0;
+    auto figure = [&](Id i, Id points) {
+      // The figure reaching the threshold starts the next batch unless
+      // it is already the first figure. Never split a connected subpath.
+      if (figures && complexity + points >= 100) {
+        emit(FragmentKind::stroke, start, i, figures);
+        start = i;
+        complexity = figures = 0;
+      }
+      ++figures;
+      complexity += points;
+    };
+    Id pairs = 0, pair_start = 0;
+    auto flush = [&]() {
+      if (pairs)
+        figure(pair_start, 2 * pairs);
+      pairs = 0;
+    };
+    for (Id i = start; i < end;) {
+      Id begin = i++;
+      auto op = sheet.commands[begin].op;
+      if (op != 'M' && op != 'm')
+        return false;
+      bool closed = false;
+      while (i < end) {
+        op = sheet.commands[i].op;
+        if (op == 'M' || op == 'm')
+          break;
+        if (closed)
+          return false;
+        if (op == 'Z' || op == 'z')
+          closed = true;
+        else if (op != 'l' && op != 'L' && op != 'H' && op != 'h' &&
+                 op != 'V' && op != 'v')
+          return false;
+        ++i;
+      }
+      // The return edge contributes a point, including in an M L Z path.
+      Id points = i - begin;
+      if (points < 2 || (closed && points < 3))
+        return false;
+      if (a) {
+        if (!closed || points < 4)
+          return false;
+        ++figures;
+      } else if (points == 2) {
+        if (!pairs)
+          pair_start = begin;
+        if (++pairs == 50)
+          flush();
+      } else {
+        if (points > 100)
+          return false;
+        flush();
+        figure(begin, points);
+      }
+    }
+    if (!a) {
+      flush();
+      emit(FragmentKind::stroke, start, end, figures);
+    } else {
+      bool contour = a->kind == PlotAnnotation::contour_set;
+      if (contour ? (a->contours != figures || a->count != v.data.count)
+                  : figures != annotations)
+        return false;
+      emit(contour ? FragmentKind::contour_set : FragmentKind::polygon, start,
+           end, figures);
+    }
+    return true;
+  }
+  bool append(const DwfxVisual &v, const DwfxAnnotation *a) {
+    if (v.kind == DwfxVisual::Kind::canvas)
+      return !a;
+    auto link = sheet.renditions[visual].object_link;
+    instance = link == none ? none : sheet.object_links.at(link).instance;
+    if (v.kind == DwfxVisual::Kind::glyphs) {
+      if (!a || a->kind != PlotAnnotation::text)
+        return false;
+      emit(FragmentKind::text, 0, 0, 1);
+      return true;
+    }
+    auto first = v.data.first, count = v.data.count;
+    if (!count || uint64_t(first) + count > sheet.commands.size() ||
+        v.node >= sheet.page->nodes().size())
+      return false;
+    bool fill = !attr(*sheet.page, v.node, "Fill").empty();
+    bool stroke = !attr(*sheet.page, v.node, "Stroke").empty();
+    if (!a)
+      return stroke && !fill && lines(v, nullptr);
+    switch (a->kind) {
+    case PlotAnnotation::contour_set:
+    case PlotAnnotation::polygon:
+      return fill && !stroke && lines(v, a);
+    case PlotAnnotation::ellipse:
+      if (!stroke || fill || a->start != 0 || a->end != 65536 || count != 4)
+        return false;
+      for (Id i = 0; i < count; ++i) {
+        char op = sheet.commands[first + i].op;
+        if (i % 2 ? op != 'a' && op != 'A' : op != 'm' && op != 'M')
+          return false;
+      }
+      emit(FragmentKind::ellipse, first, first + count, 1);
+      return true;
+    case PlotAnnotation::image:
+      if (!fill || stroke || a->entry == none || a->entry != v.image_entry)
+        return false;
+      emit(FragmentKind::image, first, first + count, 1);
+      return true;
+    default:
+      return false;
+    }
+  }
+};
+} // namespace
+
+DwfxLayout dwfx_layout(const DwfxSheet &sheet, uint64_t max_entries) {
+  using Status = DwfxLayout::Status;
+  const auto limit = std::min<uint64_t>(none - 1, max_entries);
+  if (!sheet.page || !sheet.extension || !sheet.issues.empty() ||
+      sheet.renditions.size() != sheet.visuals.size())
+    return {};
+  require(sheet.visuals.size() <= limit && sheet.instances.size() <= limit &&
+              sheet.commands.size() <= limit &&
+              sheet.annotations.size() <= limit,
+          "DWFX layout input limit");
+  struct Group {
+    const DwfxAnnotation *first = nullptr;
+    Id count = 0;
+  };
+  std::vector<Group> annotations(sheet.visuals.size());
+  for (auto &a : sheet.annotations) {
+    if (a.kind == PlotAnnotation::named_view)
+      continue;
+    if (a.visual >= annotations.size())
+      return {};
+    // Each polygon in a merged XPS path has its own W2X record.
+    auto &group = annotations[a.visual];
+    if (!group.first)
+      group.first = &a;
+    else if (a.kind != PlotAnnotation::polygon || group.first->kind != a.kind)
+      return {Status::ambiguous_annotation, a.visual, {}, {}};
+    ++group.count;
+  }
+  PlotBuilder b{sheet, limit, {}};
+  b.result.instances.resize(sheet.instances.size());
+  b.result.fragments.reserve(sheet.visuals.size());
+  for (Id i = 0; i < sheet.visuals.size(); ++i) {
+    b.visual = i;
+    b.annotations = annotations[i].count;
+    if (!b.append(sheet.visuals[i], annotations[i].first))
+      return {Status::unsupported_visual, i, {}, {}};
+  }
+  b.result.status = Status::projected;
+  return std::move(b.result);
+}
 } // namespace nwd
