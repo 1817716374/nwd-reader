@@ -312,10 +312,18 @@ static int run(const std::filesystem::path &path) {
             if (task->find_selection)
               locate(*task->find_selection);
           }
-          if (const auto *result = std::get_if<nwd::ClashResult>(&item.clash))
+          if (const auto *result = std::get_if<nwd::ClashResult>(&item.clash)) {
             std::cout << "    distance=" << result->distance
                       << " path links=" << result->path_links[0] << ','
                       << result->path_links[1] << '\n';
+            const auto &event = result->simulation;
+            if (event.kind() == nwd::ClashSimulationType::timeliner)
+              std::cout << "    task=" << event.name
+                        << " source=" << event.task_source().value_or("")
+                        << " sync ID=" << event.task_sync_id().value_or("") << '\n';
+            if (auto offset = event.minimum_time_offset())
+              std::cout << "    minimum time offset=" << *offset << '\n';
+          }
           if (item.sheet_info)
             std::cout << "    sheet=" << item.sheet_info->sheet_id << '\n';
           if (item.file_info)

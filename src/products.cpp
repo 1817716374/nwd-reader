@@ -685,9 +685,10 @@ uint32_t clash(Cursor &r, SavedItem &s, uint32_t version, ObjectReader &objects,
       throw Unsupported("clash result simulation event");
     for (auto &x : e.times)
       x = r.read<int64_t>();
-    if (!legacy || version >= 97)
+    e.offset_stored = !legacy || version >= 97;
+    if (e.offset_stored)
       e.time = r.read<double>();
-    e.name = r.string();
+    e.name = r.string(&e.name_is_null);
     if (e.type == 1)
       for (size_t i = 0; i < e.task_names.size(); ++i)
         e.task_names[i] = r.string(&e.task_name_nulls[i]);

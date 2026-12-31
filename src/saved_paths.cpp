@@ -1322,16 +1322,24 @@ SavedReferenceIndex::SavedReferenceIndex(const ProductData &data,
   // local to a TimeLiner block. Clash names search that source's TL blocks.
   using Names = std::map<std::string_view, Id, std::less<>>;
   std::map<std::pair<Id, uint32_t>, Names> definitions;
-  std::map<std::string_view, Names, std::less<>> task_names;
-  auto add_name = [&](Names &names, std::string_view name, Id b, Id i) {
-    auto [it, fresh] = names.try_emplace(name, none);
-    if (fresh) {
+  // Only index clash keys that actually occur. Repeated events sharing
+  // a source and synchronization ID share one candidate group.
+  using Text = std::string_view;
+  struct ClashKeys {
+    Names task, source;
+    std::map<std::pair<Text, Text>, Id> sync;
+    LegacyTableTarget legacy_sources;
+  };
+  std::map<Text, ClashKeys, std::less<>> events;
+  auto add_candidate = [&](Id &group, Id b, Id i) {
+    if (group == none) {
       require(result->groups.size() < none, "saved reference group limit");
-      it->second = static_cast<Id>(result->groups.size());
+      group = static_cast<Id>(result->groups.size());
       result->groups.emplace_back();
     }
-    result->groups[it->second].push_back({b, i});
+    result->groups[group].push_back({b, i});
   };
+  uint64_t event_count = 0;
   for (Id b = 0; b < data.blocks.size(); ++b) {
     const auto &block = data.blocks[b];
     const auto *saved = std::get_if<SavedItems>(&block.value);
@@ -1340,9 +1348,44 @@ SavedReferenceIndex::SavedReferenceIndex(const ProductData &data,
     require(saved->items.size() < none && saved->items.size() <= max_items,
             "saved reference item limit");
     max_items -= saved->items.size();
-    std::string_view chunk = data.chunks[b].name;
-    if (chunk.substr(chunk.rfind('\\') + 1) != "LcTlTimelinerElement")
+    for (const auto &item : saved->items) {
+      const auto *hit = std::get_if<ClashResult>(&item.clash);
+      if (!hit || hit->simulation.type != 1)
+        continue;
+      require(++event_count <= max_references / 3, "saved reference count limit");
+      auto &keys = events[namespace_of(data.chunks[b].name)];
+      const auto &e = hit->simulation;
+      if (!e.name_is_null && !e.name.empty())
+        keys.task.try_emplace(e.name, none);
+      const auto source = e.task_source(), uid = e.task_sync_id();
+      if (source && !source->empty()) {
+        keys.source.try_emplace(*source, none);
+        if (uid && !uid->empty())
+          keys.sync.try_emplace(std::pair{*source, *uid}, none);
+      }
+    }
+  }
+  if (!events.empty())
+    for (Id b = 0; b < data.blocks.size(); ++b) {
+      if (tl_element(data, b) != "LcTlExternalLinksElement")
+        continue;
+      auto it = events.find(namespace_of(data.chunks[b].name));
+      if (it != events.end())
+        it->second.legacy_sources.add(data, b, tl_element(data, b));
+    }
+  for (Id b = 0; b < data.blocks.size(); ++b) {
+    const auto &block = data.blocks[b];
+    const auto *saved = std::get_if<SavedItems>(&block.value);
+    if (!saved || block.status != ProductStatus::decoded)
       continue;
+    const auto kind = tl_element(data, b);
+    const bool modern = kind == "LcTlTimelinerElement";
+    if (!modern && kind != "LcTlTasksElement" && kind != "LcTlExternalLinksElement")
+      continue;
+    const auto it = events.find(namespace_of(data.chunks[b].name));
+    if (!modern && it == events.end())
+      continue;
+    auto *keys = it == events.end() ? nullptr : &it->second;
     std::vector<bool> visible(saved->items.size());
     for (Id i = 0; i < saved->items.size(); ++i) {
       const auto &v = saved->items[i];
@@ -1350,12 +1393,41 @@ SavedReferenceIndex::SavedReferenceIndex(const ProductData &data,
       if (!saved->in_loaded_list(v) || (v.parent != none && !visible[v.parent]))
         continue;
       visible[i] = true;
-      if (v.name_is_null || v.name.empty())
+      const bool named = !v.name_is_null && !v.name.empty();
+      if (modern && named && (v.type == 60 || v.type == 62 || v.type == 63)) {
+        auto &names = definitions[{b, v.type}];
+        add_candidate(names.try_emplace(v.name, none).first->second, b, i);
+      }
+      if (!keys || (v.type != 60 && v.type != 61))
         continue;
-      if (v.type == 61)
-        add_name(task_names[namespace_of(chunk)], v.name, b, i);
-      else if (v.type == 60 || v.type == 62 || v.type == 63)
-        add_name(definitions[{b, v.type}], v.name, b, i);
+      if (named) {
+        auto &names = v.type == 60 ? keys->source : keys->task;
+        if (auto match = names.find(v.name); match != names.end())
+          add_candidate(match->second, b, i);
+      }
+      const auto *task = std::get_if<TimeLinerTask>(&v.timeliner);
+      if (v.type != 61 || !task || task->synchronization_id.empty() ||
+          keys->sync.empty())
+        continue;
+      Text source;
+      if (modern) {
+        if (!task->data_source_is_null)
+          source = task->data_source;
+      } else if (const auto &old = saved->legacy_timeliner;
+                 old && old->tasks.size() == saved->items.size()) {
+        const auto &row = old->tasks[i];
+        const auto link = keys->legacy_sources.at(row.data_source_index);
+        if (link.status == LegacyTimeLinerLinkStatus::resolved &&
+            !row.synchronization_id_is_null) {
+          const auto &table = std::get<SavedItems>(data.blocks[link.block].value);
+          const auto &entry = table.items[link.index];
+          if (entry.type == 60 && !entry.name_is_null)
+            source = entry.name;
+        }
+      }
+      if (auto match = keys->sync.find({source, task->synchronization_id});
+          match != keys->sync.end())
+        add_candidate(match->second, b, i);
     }
   }
   for (Id b = 0; b < data.blocks.size(); ++b) {
@@ -1396,19 +1468,9 @@ SavedReferenceIndex::SavedReferenceIndex(const ProductData &data,
       row.nulls[0] = is_null;
       if (is_null || text.empty())
         return;
-      const Names *names = nullptr;
-      if (type == 61) {
-        auto it = task_names.find(namespace_of(chunk));
-        if (it != task_names.end())
-          names = &it->second;
-      } else {
-        auto it = definitions.find({b, type});
-        if (it != definitions.end())
-          names = &it->second;
-      }
-      if (names) {
-        auto match = names->find(text);
-        if (match != names->end())
+      if (auto it = definitions.find({b, type}); it != definitions.end()) {
+        auto match = it->second.find(text);
+        if (match != it->second.end())
           row.candidate_group = match->second;
       }
     };
@@ -1494,9 +1556,22 @@ SavedReferenceIndex::SavedReferenceIndex(const ProductData &data,
       if (auto hit = std::get_if<ClashResult>(&v.clash)) {
         const auto &e = hit->simulation;
         if (e.type == 1) {
-          for (Id j = 0; j < e.task_names.size(); ++j)
-            name(Role::clash_task_name, e.task_names[j], e.task_name_nulls[j],
-                 61, j);
+          const auto &keys = events.at(namespace_of(chunk));
+          auto candidate = [&](Role role, Id slot, bool null,
+                               const auto &table, const auto &key) {
+            auto &row = append(role, slot);
+            row.nulls[0] = null;
+            if (!null)
+              if (auto match = table.find(key); match != table.end())
+                row.candidate_group = match->second;
+          };
+          candidate(Role::clash_task_name, none, e.name_is_null, keys.task,
+                    e.name);
+          candidate(Role::clash_task_source, 0, e.task_name_nulls[0],
+                    keys.source, e.task_names[0]);
+          candidate(Role::clash_task_sync_id, 1, e.task_name_nulls[1],
+                    keys.sync, std::pair{e.task_source().value_or(Text{}),
+                                         e.task_sync_id().value_or(Text{})});
         } else if (e.type == 2) {
           for (Id j = data.version >= 98 ? 0 : 1; j < e.item_paths.size(); ++j)
             path(Role::clash_event_path, e.item_paths[j], e.item_path_nulls[j],

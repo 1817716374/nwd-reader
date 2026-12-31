@@ -922,9 +922,25 @@ for (nwd::Id id = 0; id < rows.size(); ++id) {
 }
 ```
 
-`incoming` 只包含已解析路径和根引用，重名时保留首个匹配并标记 `duplicate_names`。任务类型、数据源和自定义外观（模式 3）按同一 TimeLiner 块内的对应类型匹配。碰撞事件中的任务名称只在同一源命名空间内匹配。名称候选即使唯一也不视为已确认身份。返回的视图依赖索引的生命周期。
+`incoming` 只包含已解析路径和根引用，重名时保留首个匹配并标记 `duplicate_names`。任务类型、数据源和自定义外观（模式 3）按同一 TimeLiner 块内的对应类型匹配。名称候选即使唯一也不视为已确认身份。返回的视图依赖索引的生命周期。
 
-`incoming` covers resolved paths and roots only. A first-sibling match through duplicate names sets `duplicate_names`. Task types, data sources and custom appearances (mode 3) match by type within the same TimeLiner block. Clash task names use the same source namespace. Even a single name candidate is not proof of identity. Keep the index alive while using its spans.
+`incoming` covers resolved paths and roots only. A first-sibling match through duplicate names sets `duplicate_names`. Task types, data sources and custom appearances (mode 3) match by type within the same TimeLiner block. Even a single name candidate is not proof of identity. Keep the index alive while using its spans.
+
+**碰撞模拟事件 / Clash simulation events**
+
+`ClashTest::simulation_kind()` 和 `ClashSimulationEvent::kind()` 区分无模拟、TimeLiner 和 Animator。事件的 `start_time()`、`end_time()` 和 `minimum_time_offset()` 按原始单位返回可选值。旧版未保存的偏移为空。Animator 的 `item_paths[0]` 指向场景，`item_paths[1]` 指向动画。版本 98 之前只存后者。
+
+`ClashTest::simulation_kind()` and `ClashSimulationEvent::kind()` distinguish no simulation, TimeLiner and Animator. The optional `start_time()`, `end_time()` and `minimum_time_offset()` retain stored units. Omitted offsets stay absent. Animator stores the scene in `item_paths[0]` and animation in `item_paths[1]`. Before version 98 only the animation path is present.
+
+TimeLiner 事件的 `name` 是任务显示名称。`task_source()` 和 `task_sync_id()` 分别读取历史字段 `task_names[0]` 和 `task_names[1]`，返回借用的字符串视图。用 `SavedReferenceIndex` 的 `role` 和 `slot` 区分三条记录。查询限定在同一模型范围。同步 ID 缺少源名时不推测匹配，旧任务按外部链接表槽位取得源名。重复键保留全部候选。
+
+A TimeLiner event stores the task label in `name`. The borrowed views `task_source()` and `task_sync_id()` read the historical fields `task_names[0]` and `task_names[1]`. Use `role` and `slot` to identify the three records in `SavedReferenceIndex`. Matches stay in the same model namespace. A synchronization ID requires a source label. Legacy tasks obtain the label through their external link table slot. Duplicate keys retain all candidates.
+
+| Role | Slot | 候选条件 / Candidate key |
+| --- | --- | --- |
+| `clash_task_name` | `nwd::none` | 任务显示名称 / task label |
+| `clash_task_source` | 0 | 数据源名称 / source label |
+| `clash_task_sync_id` | 1 | 数据源名称和同步 ID / source label and synchronization ID |
 
 **Presenter 场景数据 / Presenter scene data**
 

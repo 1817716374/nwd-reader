@@ -3865,6 +3865,13 @@ struct LegacyClashResult {
   std::array<LegacyClashPath, 2> sides;
   std::optional<std::string> comment; // before 3, no saved author or date
 };
+enum class ClashSimulationType : uint32_t { none, timeliner, animator };
+constexpr std::optional<ClashSimulationType>
+clash_simulation_type(uint32_t code) noexcept {
+  if (code > 2)
+    return {};
+  return static_cast<ClashSimulationType>(code);
+}
 struct ClashTest {
   uint32_t type = 0, status = 0, simulation_type = 0;
   std::string custom_test;
@@ -3882,6 +3889,9 @@ struct ClashTest {
   std::optional<Assignee> assignee;
   std::shared_ptr<const LegacyClashOptions> legacy_options; // before 68
   std::array<bool, 2> animation_path_nulls{};
+  std::optional<ClashSimulationType> simulation_kind() const noexcept {
+    return clash_simulation_type(simulation_type);
+  }
   // Primitive flags are raw from version 76. Earlier tests default to 1.
   constexpr uint32_t effective_primitives(size_t side) const {
     auto bits = primitive_flags.at(side) & 7u;
@@ -3893,10 +3903,39 @@ struct ClashSimulationEvent {
   std::array<int64_t, 2> times{};
   double time = 0;
   std::string name;
+  // Historical member name. TimeLiner stores source label and synchronization
+  // ID here. Its task name is in name. Animator stores scene then animation
+  // in item_paths, with only the latter serialized before version 98.
   std::array<std::string, 2> task_names;
   std::array<std::pair<std::string, std::string>, 2> item_paths;
   std::array<bool, 2> task_name_nulls{};
   std::array<std::array<bool, 2>, 2> item_path_nulls{};
+  bool name_is_null = false;
+  bool offset_stored = false;
+  std::optional<ClashSimulationType> kind() const noexcept {
+    return clash_simulation_type(type);
+  }
+  std::optional<int64_t> start_time() const noexcept {
+    return type ? std::optional<int64_t>(times[0]) : std::nullopt;
+  }
+  std::optional<int64_t> end_time() const noexcept {
+    return type ? std::optional<int64_t>(times[1]) : std::nullopt;
+  }
+  std::optional<double> minimum_time_offset() const noexcept {
+    return offset_stored ? std::optional<double>(time) : std::nullopt;
+  }
+  std::optional<std::string_view> task_source() const & noexcept {
+    if (type != 1 || task_name_nulls[0])
+      return {};
+    return task_names[0];
+  }
+  std::optional<std::string_view> task_sync_id() const & noexcept {
+    if (type != 1 || task_name_nulls[1])
+      return {};
+    return task_names[1];
+  }
+  std::optional<std::string_view> task_source() const && = delete;
+  std::optional<std::string_view> task_sync_id() const && = delete;
 };
 struct ClashResult {
   std::string test_name;
@@ -4287,9 +4326,11 @@ enum class SavedReferenceRole : uint8_t {
   simulation_animation,
   clash_animation,
   clash_event_path,
-  clash_task_name,
+  clash_task_name, // TimeLiner event display name (slot == none)
   script_condition,
-  script_action
+  script_action,
+  clash_task_source, // source name, task_names[0]
+  clash_task_sync_id // synchronization ID, task_names[1], scoped to the source
 };
 struct SavedReference {
   SavedReferenceRole role{};
