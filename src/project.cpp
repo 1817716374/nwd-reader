@@ -610,6 +610,11 @@ class Loader {
     std::string diagnostic;
   };
   std::map<std::string, RcsCacheEntry> external_rcs_cache;
+  struct RcpCacheEntry {
+    std::shared_ptr<const RcpProjectReader> reader;
+    std::string diagnostic;
+  };
+  std::map<std::string, RcpCacheEntry> external_rcp_cache;
   FileContext &file_context(const std::filesystem::path &file) {
     auto k = key(file);
     auto found = file_contexts.find(k);
@@ -1115,10 +1120,45 @@ class Loader {
                      saved_extension.begin(), [](unsigned char c) {
                        return static_cast<char>(std::tolower(c));
                      });
-      if (extension != ".rcs" && saved_extension != ".rcs") {
+      const bool is_rcp = extension == ".rcp" ||
+                          (extension != ".rcs" && saved_extension == ".rcp");
+      using Status = ExternalGeometryFile::ContentStatus;
+      if (is_rcp && !options.max_external_rcp_runtime_records) {
+        entry.content_status = Status::disabled;
+        entry.diagnostic = "external RCP loading disabled";
+        missing(entry.diagnostic + ": " + external->source_path);
+      } else if (is_rcp && external->loader == "lcldrc" &&
+                 external->format == "VXL") {
+        auto [it, inserted] = external_rcp_cache.try_emplace(key(reference->file));
+        if (inserted) {
+          try {
+            RcpProjectOptions nested;
+            nested.search_paths = options.search_paths;
+            for (const auto &[saved, local] : options.remaps)
+              nested.remaps.push_back({saved, local});
+            nested.max_rcs_voxels = options.max_external_rcs_voxels;
+            nested.max_runtime_records = options.max_external_rcp_runtime_records;
+            it->second.reader = std::make_shared<const RcpProjectReader>(
+                reference->file, std::move(nested));
+          } catch (const std::exception &e) {
+            it->second.diagnostic = e.what();
+          }
+        }
+        entry.rcp = it->second.reader;
+        if (!entry.rcp) {
+          entry.content_status = Status::failed;
+          entry.diagnostic = it->second.diagnostic;
+          missing("external RCP could not be indexed: " +
+                  external->source_path + ": " + entry.diagnostic);
+        } else {
+          entry.vxl = entry.rcp->resolve_vxl(*external, source.scene->schemas);
+          if (entry.vxl.scan != none)
+            entry.rcs = entry.rcp->external_rcs_files()[entry.vxl.scan].rcs;
+        }
+      } else if (is_rcp || (extension != ".rcs" && saved_extension != ".rcs")) {
         entry.content_status =
             ExternalGeometryFile::ContentStatus::unsupported;
-        entry.diagnostic = "external geometry resource is not RCS";
+        entry.diagnostic = "unsupported external geometry resource";
         missing("unsupported external geometry resource: " +
                 external->loader + "/" + external->format + ": " +
                 external->source_path);
@@ -1142,89 +1182,100 @@ class Loader {
           missing("external RCS could not be indexed: " +
                   external->source_path + ": " + entry.diagnostic);
         } else {
-          using Status = ExternalGeometryFile::ContentStatus;
           const auto &index = entry.rcs->index();
           const RcsScanView scan{index.scan_guid, index.voxels.size()};
           entry.vxl = resolve_vxl(*external, source.scene->schemas,
                                   std::span(&scan, 1));
-          switch (entry.vxl.status) {
-          case VxlStatus::resolved:
-            entry.rcs_voxel = entry.vxl.voxel;
-            entry.content_status = Status::loaded;
-            break;
-          case VxlStatus::invalid_schema:
-            entry.content_status = Status::descriptor_schema_invalid;
-            entry.diagnostic = "unrecognized VXL scan schema";
-            break;
-          case VxlStatus::negative_scan:
-            entry.content_status = Status::descriptor_scan_invalid;
-            entry.diagnostic = "negative VXL scan index";
-            break;
-          case VxlStatus::scan_unavailable:
-            entry.content_status = Status::descriptor_scan_unavailable;
-            entry.diagnostic = "RCS scan GUID unavailable";
-            break;
-          case VxlStatus::guid_mismatch:
-            entry.content_status = Status::descriptor_guid_mismatch;
-            entry.diagnostic = "VXL scan GUID does not match RCS";
-            break;
-          case VxlStatus::invalid_voxel:
-            entry.content_status = Status::descriptor_index_invalid;
-            entry.diagnostic = "VXL index is outside the voxel table";
-            break;
-          case VxlStatus::not_applicable: {
-            std::optional<int32_t> descriptor_index;
-            bool ambiguous_index = false;
-            unsigned index_fields = 0;
-            if (external->schema < source.scene->schemas.size()) {
-              const auto &fields =
-                  source.scene->schemas[external->schema].root.children;
-              const auto count =
-                  std::min(fields.size(), external->properties.children.size());
-              for (size_t i = 0; i < count; ++i) {
-                if (fields[i].name != "index")
-                  continue;
-                if (++index_fields > 1) {
-                  ambiguous_index = true;
-                  break;
-                }
-                if (fields[i].type == 2 &&
-                    external->properties.children[i].type == 2)
-                  descriptor_index =
-                      external->properties.children[i].integer;
-              }
-            }
-            const auto &voxels = entry.rcs->index().voxels;
-            if (ambiguous_index) {
-              entry.content_status = ExternalGeometryFile::ContentStatus::
-                  descriptor_index_ambiguous;
-              entry.diagnostic = "schema contains multiple index fields";
-            } else if (!descriptor_index) {
-              entry.content_status = ExternalGeometryFile::ContentStatus::
-                  descriptor_index_missing;
-              entry.diagnostic =
-                  "RCS descriptor index is absent or not an int32 field";
-            } else if (*descriptor_index < 0 ||
-                       static_cast<uint64_t>(*descriptor_index) >=
-                           voxels.size()) {
-              entry.content_status = ExternalGeometryFile::ContentStatus::
-                  descriptor_index_invalid;
-              entry.diagnostic =
-                  "RCS descriptor index is outside the voxel table";
-            } else {
-              entry.rcs_voxel =
-                  static_cast<Id>(*descriptor_index);
-              entry.content_status =
-                  ExternalGeometryFile::ContentStatus::loaded;
-            }
-            break;
-          }
-          }
-          if (entry.content_status !=
-              ExternalGeometryFile::ContentStatus::loaded)
-            missing("external RCS descriptor association failed: " +
-                    external->source_path + ": " + entry.diagnostic);
         }
+      }
+      if (entry.rcs || entry.rcp) {
+        switch (entry.vxl.status) {
+        case VxlStatus::resolved:
+          entry.rcs_voxel = entry.vxl.voxel;
+          entry.content_status = Status::loaded;
+          break;
+        case VxlStatus::invalid_schema:
+          entry.content_status = Status::descriptor_schema_invalid;
+          entry.diagnostic = "unrecognized VXL scan schema";
+          break;
+        case VxlStatus::negative_scan:
+          entry.content_status = Status::descriptor_scan_invalid;
+          entry.diagnostic = "negative VXL scan index";
+          break;
+        case VxlStatus::ambiguous_scan:
+          entry.content_status = Status::descriptor_scan_ambiguous;
+          entry.diagnostic = "multiple RCP runtime records share the VXL GUID";
+          break;
+        case VxlStatus::scan_unavailable:
+          entry.content_status = Status::descriptor_scan_unavailable;
+          entry.diagnostic = entry.rcp ? "no verifiable RCP scan for VXL GUID"
+                                       : "RCS scan GUID unavailable";
+          break;
+        case VxlStatus::guid_mismatch:
+          entry.content_status = Status::descriptor_guid_mismatch;
+          entry.diagnostic = "VXL scan GUID does not match RCS";
+          break;
+        case VxlStatus::invalid_voxel:
+          entry.content_status = Status::descriptor_index_invalid;
+          entry.diagnostic = "VXL index is outside the voxel table";
+          break;
+        case VxlStatus::not_applicable: {
+          if (entry.rcp) {
+            entry.content_status = Status::unsupported;
+            entry.diagnostic = "RCP scan requires a VXL descriptor";
+            break;
+          }
+          std::optional<int32_t> descriptor_index;
+          bool ambiguous_index = false;
+          unsigned index_fields = 0;
+          if (external->schema < source.scene->schemas.size()) {
+            const auto &fields =
+                source.scene->schemas[external->schema].root.children;
+            const auto count =
+                std::min(fields.size(), external->properties.children.size());
+            for (size_t i = 0; i < count; ++i) {
+              if (fields[i].name != "index")
+                continue;
+              if (++index_fields > 1) {
+                ambiguous_index = true;
+                break;
+              }
+              if (fields[i].type == 2 &&
+                  external->properties.children[i].type == 2)
+                descriptor_index =
+                    external->properties.children[i].integer;
+            }
+          }
+          const auto &voxels = entry.rcs->index().voxels;
+          if (ambiguous_index) {
+            entry.content_status = ExternalGeometryFile::ContentStatus::
+                descriptor_index_ambiguous;
+            entry.diagnostic = "schema contains multiple index fields";
+          } else if (!descriptor_index) {
+            entry.content_status = ExternalGeometryFile::ContentStatus::
+                descriptor_index_missing;
+            entry.diagnostic =
+                "RCS descriptor index is absent or not an int32 field";
+          } else if (*descriptor_index < 0 ||
+                     static_cast<uint64_t>(*descriptor_index) >=
+                         voxels.size()) {
+            entry.content_status = ExternalGeometryFile::ContentStatus::
+                descriptor_index_invalid;
+            entry.diagnostic =
+                "RCS descriptor index is outside the voxel table";
+          } else {
+            entry.rcs_voxel =
+                static_cast<Id>(*descriptor_index);
+            entry.content_status =
+                ExternalGeometryFile::ContentStatus::loaded;
+          }
+          break;
+        }
+        }
+        if (entry.content_status !=
+            ExternalGeometryFile::ContentStatus::loaded)
+          missing("external point cloud descriptor association failed: " +
+                  external->source_path + ": " + entry.diagnostic);
       }
     }
     out.external_geometry_files.push_back(std::move(entry));

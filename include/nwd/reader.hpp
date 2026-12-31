@@ -734,6 +734,18 @@ struct RcsRawPoint {
     return {rgba[0], rgba[2], rgba[1], rgba[3]};
   }
 };
+// Stored header values. No registration or coordinate conversion is applied.
+struct RcsScanHeader {
+  std::array<double, 3> translation{}, rotation{}, scale{}, vector_58{};
+  std::array<double, 6> svo_bounds{}, secondary_bounds{};
+  uint32_t octree_flags = 0, scan_provider = 0; // raw RCScanProvider
+  // The header and voxel table can report different totals.
+  uint64_t declared_points = 0, indexed_points = 0;
+  uint8_t has_rgb = 0, has_normals = 0, has_intensity = 0;
+  std::array<uint8_t, 32> coordinate_system_bytes{};
+  // Nonempty printable ASCII prefix ending at NUL or the field boundary.
+  std::optional<std::string_view> coordinate_system() const noexcept;
+};
 struct RcsFileIndex {
   static constexpr size_t umbrella_octree_level_count = 32;
   static constexpr size_t umbrella_octree_record_size = 0x48;
@@ -759,6 +771,7 @@ struct RcsFileIndex {
   // Fixed-width header field. A scan ID can be absent or malformed.
   std::array<char, 38> scan_id{};
   std::optional<std::array<uint8_t, 16>> scan_guid;
+  RcsScanHeader header;
 };
 struct RcsScanView {
   std::optional<std::array<uint8_t, 16>> guid;
@@ -766,14 +779,14 @@ struct RcsScanView {
 };
 enum class VxlStatus {
   not_applicable, invalid_schema, negative_scan, scan_unavailable,
-  guid_mismatch, invalid_voxel, resolved
+  guid_mismatch, invalid_voxel, resolved, ambiguous_scan
 };
 struct VxlBinding {
   VxlStatus status = VxlStatus::not_applicable;
   // Saved selectors are available once the v1 schema is validated.
   int32_t saved_scan = 0, saved_voxel = 0;
   std::array<uint8_t, 16> saved_guid{};
-  Id scan = none; // selected position in the supplied scan list
+  Id scan = none; // supplied scan list position or verified RCP runtime index
   Id voxel = none; // only when resolved
   bool guid_fallback = false;
 };
@@ -964,6 +977,12 @@ struct RcpProjectVoxelTreeRuntime {
   std::array<std::optional<std::string_view>, 3> translation, rotation, scale;
   RcpIdentityLinkStatus scan_link = RcpIdentityLinkStatus::missing_id;
   std::optional<uint32_t> scan_index;
+  std::optional<std::string_view> visible, registered, selected,
+      has_rgb, has_normals, has_intensity, normalize_intensity,
+      max_intensity, min_intensity, range_image_width, range_image_height,
+      is_lidar_data, lidar_classification;
+  // XML Color preserves both attribute spellings without rescaling.
+  std::array<std::optional<std::string_view>, 3> color_rgb{}, color_RGB{};
 };
 struct RcpProjectScan {
   Id xml_node = none;
@@ -1040,6 +1059,14 @@ struct RcpProjectSavedView {
   std::vector<RcpProjectViewScanStatus> scan_locations;
   std::vector<RcpProjectRegionStatus> default_region_status, regions;
 };
+struct RcpProjectCoordinates {
+  std::optional<std::string_view> coordinate_system, unit_type, survey_mode,
+      unit_precision, auto_unit_adapt;
+  RcpProjectVector3 geo_reference, grid_origin, last_active_geo_reference,
+      coordinate_labels;
+  // m11, m12, ... m44 in attribute-name order, preserving absent entries.
+  std::array<std::optional<std::string_view>, 16> global_transformation{};
+};
 // Source-named project records are projections of the generic XML tree: raw
 // field strings are preserved without numeric/unit normalization. Exact IDs
 // link runtime/Scan, shot/runtime, shot/group and navigator/saved-view records
@@ -1054,6 +1081,7 @@ public:
                                RcpXmlOptions = {});
   const RcpXmlDocument &xml() const noexcept;
   std::optional<std::string_view> project_uuid() const noexcept;
+  const RcpProjectCoordinates &coordinates() const noexcept;
   std::span<const RcpProjectVoxelTreeRuntime>
   voxel_tree_runtime() const noexcept;
   std::span<const RcpProjectScan> scans() const noexcept;
@@ -1077,6 +1105,7 @@ struct RcpProjectOptions {
   bool load_external_rcs = true;
   uint64_t max_rcs_voxels = 1000000;
   uint64_t max_rcs_other_data_fields = 1000000;
+  uint32_t max_runtime_records = 1000000;
 };
 enum class RcpExternalRcsStatus {
   disabled,
@@ -1112,6 +1141,10 @@ public:
   const RcpReader &archive() const noexcept;
   const RcpProjectDocument &project() const noexcept;
   std::span<const RcpExternalRcsFile> external_rcs_files() const noexcept;
+  // Require a unique nonzero XML runtime GUID and matching RCS header.
+  // saved_scan is retained, never interpreted as an XML ordinal.
+  VxlBinding resolve_vxl(const ExternalGeometry &,
+                         std::span<const SchemaDefinition>) const;
 };
 struct CoordinateQuantization {
   float saved_precision = 0;
@@ -5093,6 +5126,8 @@ struct ProjectOptions {
   // one of these options or nwf_context_namespace. Nested refs are unchanged.
   std::optional<std::string> root_sheet_id;
   bool use_saved_default_sheet = false;
+  // Nested RCP scans also require load_external_rcs. Zero disables RCP.
+  uint32_t max_external_rcp_runtime_records = 4096;
 };
 struct StudioData; // Optional 3DS source records, see nwd/studio.hpp
 struct ProjectSource {
@@ -5392,13 +5427,15 @@ struct ExternalGeometryFile {
     descriptor_schema_invalid,
     descriptor_scan_invalid,
     descriptor_scan_unavailable,
-    descriptor_guid_mismatch
+    descriptor_guid_mismatch,
+    descriptor_scan_ambiguous
   } content_status = ContentStatus::not_applicable;
   std::string diagnostic;
   // geometry is a page or projected slot, or none for graph-only records.
   // record identifies the exact descriptor, including nested page objects.
   ModelRecord record;
   VxlBinding vxl; // direct RCS is a one-scan source
+  std::shared_ptr<const RcpProjectReader> rcp; // vxl.scan indexes external_rcs_files()
 };
 struct TextureFile {
   Id source = none, model = none, asset = none;

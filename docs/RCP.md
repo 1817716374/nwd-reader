@@ -28,3 +28,26 @@ for (const auto &reference : project.external_rcs_files()) {
 ```
 
 `ClipManager/MultiSpatialFilter` exposes raw `OperationFlag/@Value` and the `AllSpatialFilters` node ID; saved views expose the equivalent clipping-boundary operation flag and container ID. Filter children remain available in the ordered XML tree, and operation enum semantics are not inferred. Encrypted members and ZIP compression methods other than stored, DEFLATE, and BZIP2 method 12 are not decoded. Their source bytes and unknown project XML remain accessible.
+
+## Coordinate and scan metadata
+
+`project().coordinates()` retains the raw XML strings for the coordinate system, unit type, survey mode, precision, automatic unit adaptation, labels, grid origin, georeference and last active georeference. Matrix entries are indexed by attribute name, with `m11` at 0, `m12` at 1 and `m44` at 15. Missing values remain empty optionals. No matrix convention, rotation unit or coordinate conversion is implied. Runtime records also preserve visibility, registration, selection, color in both attribute spellings, RGB/normal/intensity flags, intensity settings, range image dimensions and LiDAR fields.
+
+`RcsFileIndex::header` retains the separate RCS transform, SVO and secondary bounds, raw `vector_58`, octree flags, provider code and channel bytes. The meaning of `vector_58` is unresolved. `coordinate_system()` borrows a printable ASCII prefix up to the first NUL or the 32-byte limit. The raw field remains available for other encodings. Use `indexed_points` for the sum of the voxel table and `declared_points` for the independently stored count.
+
+## Resolving VXL references
+
+`RcpProjectReader::resolve_vxl(descriptor, scene.schemas)` checks the v1 schema, rejects negative scan indices, and looks up a unique nonzero GUID across all runtime records, including unavailable files. A matching RCS header is required before checking the voxel index. Duplicate runtime identities produce `ambiguous_scan`. A missing or unreadable identity produces `scan_unavailable`. A conflicting readable RCS identity produces `guid_mismatch`. The saved selector is retained even when the XML order differs. The free function `nwd::resolve_vxl` remains available for callers with a known ordered source list.
+
+```cpp
+for (const auto &link : project.external_geometry_files) {
+    if (!link.rcp || link.content_status != nwd::ExternalGeometryFile::ContentStatus::loaded)
+        continue;
+    const auto &scan = link.rcp->project().voxel_tree_runtime()[link.vxl.scan];
+    const auto &header = link.rcs->index().header;
+    const auto points = link.rcs->raw_points(link.rcs_voxel);
+    // Keep the project or its shared readers alive while using borrowed views.
+}
+```
+
+`load_project()` shares an RCP reader across references to the same resolved project. Opening an RCP indexes its external scans, subject to its runtime record limit. Search paths, exact path remaps and the per-file voxel limit also apply to these scans. Set `ProjectOptions::max_external_rcp_runtime_records` to zero to disable linked RCP projects, or `load_external_rcs` to false to disable both RCP and RCS loading. For standalone readers, `RcpProjectOptions::max_runtime_records` bounds the number of records before opening external files.

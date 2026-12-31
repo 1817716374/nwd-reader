@@ -169,6 +169,16 @@ auto camera_in_target = nwd::transformed_camera(saved_camera, placement);
 
 `load_project()` 自动关联 JSON 材质文件项和外部几何描述。`TextureFile.reference` 和 `Project.external_geometry_files` 提供原始路径、读取路径、引用表条目、容器文件、资源块身份及失败诊断。相同源的查询结果与资源缓冲会共享；空映射目标不会自动退回原路径。调用方显式 `remaps` 仍可覆盖文件位置，保存映射的身份保持可查。对已解析到的 `.rcs` 文件，项目加载器默认共享只读 RCS 映射，并按加载器和字段定义关联 voxel 描述；`ExternalGeometryFile::rcs_voxel` 是 RCS 描述表索引，`rcs` 与点数据视图共享映射生命周期。`load_external_rcs=false` 可关闭该步骤，`max_external_rcs_voxels` 限制索引规模。加载状态保存在 `content_status`，未解析引用、索引问题和未支持的外部格式会加入 `warnings` 并使 `Project.complete` 为 false。关联只保留点云数据与外部几何记录身份；调用方仍需依据模型实例和项目上下文处理坐标变换。RCP 容器、项目 XML、外部 RCS 路径解析和项目内 ID 关联均提供独立读取接口；其他 XML 字段语义及跨版本、其他插件格式仍有兼容边界。
 
+**多扫描工程与坐标 / Multi-scan projects and coordinates**
+
+`load_project()` 可以沿 `lcldrc` 的 VXL v1 引用打开 RCP 和关联的 RCS。先检查 `ExternalGeometryFile::content_status` 是否为 `loaded`。如果 `rcp` 有值，`vxl.scan` 指向 `rcp->external_rcs_files()` 中通过 GUID 核实的记录，`vxl.saved_scan` 保留原始选择值。重复、全零或无法核实的 GUID 不会按 XML 顺序猜配。通过 `max_external_rcp_runtime_records` 限制每个引用工程的扫描数，默认 4096，设为 0 可关闭 RCP 加载。
+
+For a VXL v1 link to an RCP, check for `ContentStatus::loaded` before reading `rcs_voxel`. The reader verifies a unique nonzero runtime GUID against the RCS header. `vxl.scan` indexes the verified XML occurrence in `rcp->external_rcs_files()`, while `vxl.saved_scan` retains the original selector. Set `max_external_rcp_runtime_records` to limit scans per linked project (default 4096) or to zero to skip RCP loading.
+
+`RcsReader::index().header` 提供文件头的平移、旋转、缩放、包围盒、点属性标记和坐标系原始字节。声明点数 `declared_points` 可能与体素点数之和 `indexed_points` 不同。读取点时以各体素的 `point_count` 为界。`RcpProjectDocument::coordinates()` 保留工程坐标系、原点、单位字段和全局变换的源值，库不会自动将这些变换叠加到点坐标。
+
+`RcsReader::index().header` exposes stored transforms, bounds, channel flags and coordinate system bytes. The header's `declared_points` can differ from the voxel sum `indexed_points`. Use each voxel's `point_count` for iteration. `RcpProjectDocument::coordinates()` retains project coordinate system, origins, units and global transformation fields. Point reads do not compose these transforms.
+
 **点云扫描身份 / Point cloud scan identity**
 
 `RcsFileIndex::scan_id` 保留 38 字节原始标识，`scan_guid` 是解析出的可选 GUID。`load_project()` 将单个 RCS 作为一条扫描处理。对于 `lcldrc` 的 VXL v1 描述，先检查 `ExternalGeometryFile::vxl.status`。只有 `resolved` 才能按 `rcs_voxel` 取点。扫描不符时仍可检查已打开的 RCS。其他加载器保留按唯一 `int32 index` 关联的兼容路径。

@@ -12,6 +12,12 @@ int main(int argc, char **argv) {
   try {
     nwd::RcsReader reader(argv[1]);
     const auto &index = reader.index();
+    const auto &header = index.header;
+    if (auto crs = header.coordinate_system())
+      std::cout << "coordinate system: " << *crs << '\n';
+    std::cout << "declared points: " << header.declared_points
+              << ", indexed points: " << header.indexed_points
+              << ", scan provider: " << header.scan_provider << '\n';
     const auto umbrella_levels = reader.raw_umbrella_octree_levels();
     uint64_t umbrella_entries = 0;
     uint64_t umbrella_child_links = 0;

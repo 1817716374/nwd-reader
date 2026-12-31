@@ -328,6 +328,22 @@ VxlBinding resolve_vxl(const ExternalGeometry &e,
   return out;
 }
 
+std::optional<std::string_view>
+RcsScanHeader::coordinate_system() const noexcept {
+  size_t n = 0;
+  for (uint8_t c : coordinate_system_bytes) {
+    if (!c)
+      break;
+    if (c < 0x20 || c > 0x7e)
+      return std::nullopt;
+    ++n;
+  }
+  if (!n)
+    return std::nullopt;
+  return std::string_view(
+      reinterpret_cast<const char *>(coordinate_system_bytes.data()), n);
+}
+
 RcsFileIndex read_rcs_index(std::span<const uint8_t> file,
                             uint64_t max_voxels,
                             uint64_t max_other_data_fields) {
@@ -342,6 +358,25 @@ RcsFileIndex read_rcs_index(std::span<const uint8_t> file,
         (result.version_major == 4 && result.version_minor == 0)))
     throw Error("unsupported RCS file version");
 
+  auto &header = result.header;
+  auto read_vector = [&](uint64_t offset, auto &values) {
+    for (size_t i = 0; i < values.size(); ++i)
+      values[i] = f64(file, offset + i * 8);
+  };
+  read_vector(0x10, header.translation);
+  read_vector(0x28, header.rotation);
+  read_vector(0x40, header.scale);
+  read_vector(0x58, header.vector_58);
+  read_vector(0x70, header.svo_bounds);
+  read_vector(0xa0, header.secondary_bounds);
+  header.octree_flags = u32(file, 0xd0);
+  header.scan_provider = u32(file, 0xd4);
+  header.declared_points = u64(file, 0xd8);
+  header.has_rgb = file[0xe0];
+  header.has_normals = file[0xe1];
+  header.has_intensity = file[0xe2];
+  std::memcpy(header.coordinate_system_bytes.data(), file.data() + 0x109,
+              header.coordinate_system_bytes.size());
   std::memcpy(result.scan_id.data(), file.data() + 0xe3, result.scan_id.size());
   std::string_view id(result.scan_id.data(), result.scan_id.size());
   result.scan_guid = detail::read_scan_guid(id.substr(0, id.find(char(0))));
@@ -483,6 +518,10 @@ RcsFileIndex read_rcs_index(std::span<const uint8_t> file,
     uint64_t point_bytes = lod_count * point_record_bytes;
     range(file, voxel.point_data_offset, point_bytes, "voxel point records");
     segment_offset += derived_span;
+    if (voxel.point_count >
+        std::numeric_limits<uint64_t>::max() - header.indexed_points)
+      throw Error("RCS voxel point count overflow");
+    header.indexed_points += voxel.point_count;
     result.voxels.push_back(std::move(voxel));
   }
 
@@ -491,13 +530,7 @@ RcsFileIndex read_rcs_index(std::span<const uint8_t> file,
       throw Error("RCS timestamp chunk has no point count");
     result.has_timestamp_chunk = true;
     result.timestamp_count = u32(file, timestamp_chunk->offset);
-    uint64_t point_total = 0;
-    for (const auto &voxel : result.voxels) {
-      if (voxel.point_count >
-          std::numeric_limits<uint64_t>::max() - point_total)
-        throw Error("RCS timestamp point count overflow");
-      point_total += voxel.point_count;
-    }
+    const auto point_total = header.indexed_points;
     result.timestamp_count_matches_points = result.timestamp_count == point_total;
     if (point_total >
         (std::numeric_limits<uint64_t>::max() - 4) / sizeof(double))

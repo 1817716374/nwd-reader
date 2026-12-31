@@ -899,6 +899,7 @@ void rcp_link_identities(const SourceRecords &sources,
 struct RcpProjectDocument::Impl {
   RcpXmlDocument xml;
   std::optional<std::string_view> project_uuid;
+  RcpProjectCoordinates coordinates;
   std::vector<RcpProjectVoxelTreeRuntime> runtime;
   std::vector<RcpProjectScan> scans;
   std::vector<RcpProjectShot> shots;
@@ -912,6 +913,27 @@ struct RcpProjectDocument::Impl {
     const auto root = xml.root();
     if (const auto project_id = rcp_child_element(xml, root, "ProjectId"))
       project_uuid = xml.attribute(*project_id, "UUID");
+    auto &c = coordinates;
+    c.coordinate_system = rcp_child_value(xml, root, "CoordinateSystem");
+    c.unit_type = rcp_child_value(xml, root, "UnitType");
+    if (auto unit = rcp_child_element(xml, root, "UnitType"))
+      c.survey_mode = xml.attribute(*unit, "IsSurveyMode");
+    c.unit_precision = rcp_child_value(xml, root, "UnitPrecision");
+    c.auto_unit_adapt = rcp_child_value(xml, root, "AutoUnitAdapt");
+    auto nested = [&](std::string_view parent, std::string_view child) {
+      auto node = rcp_child_element(xml, root, parent);
+      return node ? rcp_project_vector3(xml, *node, child) : RcpProjectVector3{};
+    };
+    c.geo_reference = nested("GeoReference", "Origin");
+    c.grid_origin = nested("GridOrigin", "Origin");
+    c.last_active_geo_reference = nested("LastActiveGeoReference", "Origin");
+    c.coordinate_labels = nested("CoordLabel", "Label");
+    if (auto matrix = rcp_child_element(xml, root, "GlobalTransformation")) {
+      for (size_t i = 0; i < 16; ++i) {
+        const char name[] = {'m', char('1' + i / 4), char('1' + i % 4), 0};
+        c.global_transformation[i] = xml.attribute(*matrix, name);
+      }
+    }
     if (const auto point_cloud =
             rcp_child_element(xml, root, "PointCloudSegmentList")) {
       if (const auto manager =
@@ -986,6 +1008,27 @@ struct RcpProjectDocument::Impl {
       record.translation = rcp_vector_fields(xml, node, "Translation");
       record.rotation = rcp_vector_fields(xml, node, "Rotation");
       record.scale = rcp_vector_fields(xml, node, "Scale");
+      record.visible = rcp_child_value(xml, node, "Visible");
+      record.registered = rcp_child_value(xml, node, "Registered");
+      record.selected = rcp_child_value(xml, node, "Selected");
+      record.has_rgb = rcp_child_value(xml, node, "HasRGB");
+      record.has_normals = rcp_child_value(xml, node, "HasNormals");
+      record.has_intensity = rcp_child_value(xml, node, "HasIntensity");
+      record.normalize_intensity = rcp_child_value(xml, node, "NormalizeIntensity");
+      record.max_intensity = rcp_child_value(xml, node, "MaxIntensity");
+      record.min_intensity = rcp_child_value(xml, node, "MinIntensity");
+      record.range_image_width = rcp_child_value(xml, node, "RangeImageWidth");
+      record.range_image_height = rcp_child_value(xml, node, "RangeImageHeight");
+      record.is_lidar_data = rcp_child_value(xml, node, "IsLidarData");
+      record.lidar_classification = rcp_child_value(xml, node, "LidarClassification");
+      if (const auto color = rcp_child_element(xml, node, "Color")) {
+        constexpr std::string_view lower[] = {"r", "g", "b"};
+        constexpr std::string_view upper[] = {"R", "G", "B"};
+        for (size_t axis = 0; axis < 3; ++axis) {
+          record.color_rgb[axis] = xml.attribute(*color, lower[axis]);
+          record.color_RGB[axis] = xml.attribute(*color, upper[axis]);
+        }
+      }
       runtime.push_back(std::move(record));
       }
     if (const auto navigator =
@@ -1212,6 +1255,9 @@ std::optional<std::string_view>
 RcpProjectDocument::project_uuid() const noexcept {
   return impl_->project_uuid;
 }
+const RcpProjectCoordinates &RcpProjectDocument::coordinates() const noexcept {
+  return impl_->coordinates;
+}
 std::span<const RcpProjectVoxelTreeRuntime>
 RcpProjectDocument::voxel_tree_runtime() const noexcept {
   return impl_->runtime;
@@ -1435,6 +1481,7 @@ struct RcpProjectReader::Impl {
   RcpReader archive;
   RcpProjectDocument project;
   std::vector<RcpExternalRcsFile> external;
+  std::map<std::array<uint8_t, 16>, Id> runtime_by_guid;
   Impl(const std::filesystem::path &path, RcpProjectOptions options)
       : archive(path, options.archive),
         project(rcp_load_project_document(archive, options)) {
@@ -1445,6 +1492,8 @@ struct RcpProjectReader::Impl {
     const auto directory = project_file.parent_path();
     std::map<std::filesystem::path, std::shared_ptr<const RcsReader>> cache;
     const auto runtime = project.voxel_tree_runtime();
+    if (runtime.size() > options.max_runtime_records || runtime.size() >= none)
+      throw Error("RCP runtime record limit");
     external.reserve(runtime.size());
     for (uint32_t i = 0; i < runtime.size(); ++i) {
       const auto &record = runtime[i];
@@ -1452,6 +1501,11 @@ struct RcpProjectReader::Impl {
       file.runtime_index = i;
       if (record.id)
         file.runtime_guid = detail::read_scan_guid(*record.id);
+      if (file.runtime_guid) {
+        auto [it, inserted] = runtime_by_guid.try_emplace(*file.runtime_guid, i);
+        if (!inserted)
+          it->second = none;
+      }
       file.saved_relative_path = record.relative_path;
       file.saved_path = record.path;
       if (!options.load_external_rcs) {
@@ -1509,5 +1563,36 @@ const RcpProjectDocument &RcpProjectReader::project() const noexcept {
 std::span<const RcpExternalRcsFile>
 RcpProjectReader::external_rcs_files() const noexcept {
   return impl_->external;
+}
+VxlBinding RcpProjectReader::resolve_vxl(
+    const ExternalGeometry &external,
+    std::span<const SchemaDefinition> schemas) const {
+  auto out = nwd::resolve_vxl(external, schemas, {});
+  if (out.status != VxlStatus::scan_unavailable ||
+      out.saved_guid == std::array<uint8_t, 16>{})
+    return out;
+  const auto found = impl_->runtime_by_guid.find(out.saved_guid);
+  if (found == impl_->runtime_by_guid.end())
+    return out;
+  if (found->second == none) {
+    out.status = VxlStatus::ambiguous_scan;
+    return out;
+  }
+  const auto &file = impl_->external[found->second];
+  if (!file.rcs || !file.scan_guid_matches)
+    return out;
+  if (!*file.scan_guid_matches) {
+    out.status = VxlStatus::guid_mismatch;
+    return out;
+  }
+  out.scan = found->second;
+  if (out.saved_voxel < 0 ||
+      uint64_t(out.saved_voxel) >= file.rcs->index().voxels.size()) {
+    out.status = VxlStatus::invalid_voxel;
+    return out;
+  }
+  out.voxel = static_cast<Id>(out.saved_voxel);
+  out.status = VxlStatus::resolved;
+  return out;
 }
 } // namespace nwd

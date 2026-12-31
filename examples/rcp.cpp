@@ -65,6 +65,11 @@ int main(int argc, char **argv) {
       }
       const auto &project = reader.project();
       const auto &xml = project.xml();
+      const auto &coordinates = project.coordinates();
+      if (coordinates.coordinate_system)
+        std::cout << "coordinate system: " << *coordinates.coordinate_system << '\n';
+      print_vector_fields("GeoReference", coordinates.geo_reference);
+      print_vector_fields("GridOrigin", coordinates.grid_origin);
       const auto nodes = xml.nodes();
       std::cout << "  root=" << nodes[xml.root()].name;
       if (const auto uuid = project.project_uuid())
