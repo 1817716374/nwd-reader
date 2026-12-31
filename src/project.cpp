@@ -954,7 +954,8 @@ class Loader {
     return result;
   }
   std::shared_ptr<const std::vector<uint8_t>>
-  reference_bytes(const ProjectFileReference &r) {
+  reference_bytes(const ProjectFileReference &r,
+                  bool fbx_image_request = false) {
     if (r.status == "embedded_resource") {
       auto k = std::pair{key(r.file), r.resource_block};
       auto found = resource_cache.find(k);
@@ -974,8 +975,13 @@ class Loader {
     auto found = texture_cache.find(k);
     if (found == texture_cache.end()) {
       auto size = std::filesystem::file_size(r.file);
-      require(size <= options.reader.max_decoded_chunk,
+      require(size <= options.reader.max_decoded_chunk &&
+                  size <= std::numeric_limits<size_t>::max() &&
+                  size <= uint64_t(std::numeric_limits<std::streamsize>::max()),
               "texture file resource limit");
+      if (fbx_image_request)
+        require(size <= options.reader.max_decoded_chunk - fbx_image_bytes,
+                "FBX texture byte limit");
       auto bytes =
           std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(size));
       std::ifstream f(r.file, std::ios::binary);
@@ -983,9 +989,120 @@ class Loader {
                           static_cast<std::streamsize>(size))),
               "texture read error");
       found = texture_cache.emplace(k, bytes).first;
+      if (fbx_image_request)
+        fbx_image_bytes += size;
     }
     return found->second;
   }
+  // Resolve only local sidecars under a supplied root. Absolute source
+  // names are lookup keys for remaps and basename fallbacks, not authority
+  // to access arbitrary drives, network shares or URLs.
+  Resolution fbx_image(const std::filesystem::path &owner,
+                       std::span<const std::string_view> names) {
+    std::vector<std::filesystem::path> candidates;
+    std::vector<std::filesystem::path> requests;
+    for (auto text : names) {
+      if (text.empty() || text.find('\0') != text.npos)
+        continue;
+      auto request = path(std::string(text));
+      if (request.filename().empty() ||
+          std::find(requests.begin(), requests.end(), request) !=
+              requests.end())
+        continue;
+      for (const auto &[from, to] : options.remaps)
+        if (key(path(from)) == key(request))
+          candidates.push_back(to);
+      requests.push_back(std::move(request));
+    }
+    if (!candidates.empty())
+      return choose(candidates);
+    auto add = [&](const auto &root, const std::filesystem::path &relative) {
+      if (relative.has_root_path())
+        return;
+      auto clean = relative.lexically_normal();
+      if (clean.empty() || *clean.begin() == ".." ||
+          utf8(clean).find(':') != std::string::npos)
+        return;
+      std::error_code ec;
+      auto resolved = std::filesystem::canonical(root / clean, ec);
+      if (ec)
+        return;
+      auto base = std::filesystem::canonical(root, ec);
+      if (ec)
+        return;
+      auto local = resolved.lexically_relative(base);
+      if (!local.empty() && *local.begin() != "..")
+        candidates.push_back(resolved);
+    };
+    auto search = [&](const auto &root, bool leaf) {
+      for (auto &p : requests) {
+        auto rel = leaf ? p.filename() : p;
+        if (!rel.has_root_path() && (!leaf || p != rel))
+          add(root, rel);
+      }
+    };
+    const auto folder = owner.parent_path();
+    search(folder, false);
+    auto result = choose(candidates);
+    if (result.status != "missing")
+      return result;
+    search(folder, true);
+    for (auto &dir : options.search_paths) {
+      search(dir, false);
+      search(dir, true);
+    }
+    return choose(candidates);
+  }
+  void fbx_images(FbxData &data, const std::filesystem::path &owner) {
+    using Image = FbxTexture::Image;
+    std::vector<bool> used(data.textures.size());
+    for (auto &mat : data.materials)
+      for (auto &slot : mat.textures)
+        if (slot.texture != none)
+          used.at(slot.texture) = true;
+    for (Id j = 0; j < data.textures.size(); ++j)
+      if (used[j])
+        for (auto id : data.textures[j].file_textures)
+          if (id != none)
+            used.at(id) = true;
+    for (Id i = 0; i < data.textures.size(); ++i) {
+      auto &t = data.textures[i];
+      if (t.image == Image::disabled) {
+        try {
+          std::array<std::string_view, 4> names{t.absolute_path,
+                                                t.relative_path};
+          if (t.video != none) {
+            auto &v = data.videos.at(t.video);
+            names[2] = v.absolute_path;
+            names[3] = v.relative_path;
+          }
+          auto resolved = fbx_image(owner, names);
+          if (resolved.status == "resolved") {
+            t.resolved_path = resolved.file;
+            ProjectFileReference ref;
+            ref.file = resolved.file;
+            ref.status = "resolved";
+            t.external = reference_bytes(ref, true);
+            t.image = Image::external;
+          } else
+            t.image = resolved.status == "ambiguous" ? Image::ambiguous
+                                                     : Image::missing;
+        } catch (const std::exception &) {
+          t.image = Image::read_error;
+        }
+      }
+      if (used[i] &&
+          (t.image == Image::missing || t.image == Image::ambiguous ||
+           t.image == Image::read_error)) {
+        const char *status = t.image == Image::missing     ? "missing"
+                             : t.image == Image::ambiguous ? "ambiguous"
+                                                           : "read error";
+        missing(utf8(owner) + ": FBX texture " + std::to_string(i) + " " +
+                status);
+      }
+    }
+  }
+  uint64_t fbx_image_bytes = 0;
   void drawing_resource(Id sid, Id mid, ModelRecord where,
                         const ObjectGraph &graph, const PlotRecord &record) {
     const auto &scene = out.sources[sid].scene;
@@ -1329,7 +1446,10 @@ class Loader {
             missing(utf8(file) + ": " + diagnostic);
           missing(utf8(file) + ": partial RFA geometry and element bodies");
         } else if (native_ext == ".fbx") {
-          src.fbx = std::make_shared<const FbxData>(file, options.reader);
+          auto fbx = std::make_shared<FbxData>(file, options.reader);
+          if (options.load_textures)
+            fbx_images(*fbx, file);
+          src.fbx = std::move(fbx);
           for (const auto &warning : src.fbx->warnings)
             missing(utf8(file) + ": FBX: " + std::string(warning.description));
         } else if (native_ext == ".rcs") {
@@ -3712,6 +3832,24 @@ class Loader {
           transform_overrides.emplace(std::tuple{owner, leaf, instance}, matrix);
       }
     }
+    // The occurrence transform cannot stand in for an unresolved active
+    // snapshot. A converted path ID is not an FBX node ID.
+    if (have_transforms && !ancestor_snapshot &&
+        !data->transform_chunks.empty()) {
+      for (Id i = 0; i < count; ++i) {
+        const auto &binding = out.transform_bindings[binding_start + i];
+        if (data->transform_overrides[i].chunk !=
+                data->transform_chunks.back() ||
+            binding.status != ProductBindingStatus::unresolved)
+          continue;
+        for (size_t j = owner + 1; j < end; ++j) {
+          auto &node = out.nodes[j];
+          if (node.source != none && out.sources[node.source].fbx)
+            node.placement_supported = false;
+        }
+        break;
+      }
+    }
   }
   static void set_root(ProjectNode &target, NwfRootState state,
                        const std::optional<NwfLegacyOverridePatch> &patch) {
@@ -3927,10 +4065,18 @@ class Loader {
             out.nodes[child].placement_supported = false;
             missing(r.name + ": RFA records without converted NWC partition");
           } else if (cs.fbx) {
-            // FBX matrices resolve the native hierarchy only. No converted
-            // partition IDs or NWC base transform are available here.
-            out.nodes[child].placement_supported = false;
-            missing(r.name + ": native FBX scene without NWC placement");
+            require(r.plugin == "LcNwcLoaderPlugin:lcldfbx" &&
+                        r.partition.empty(),
+                    "unverified FBX loader or partition");
+            const auto units = fbx_loader_units(cs.fbx->centimeters_per_unit);
+            auto &occ = out.nodes[child];
+            occ.to_parent = detail::reference_placement_matrix(
+                units.linear_units, identity(), r, nwf->linear_units);
+            occ.orientation_changed = r.orientation_flag != 0;
+            if (units.fallback)
+              out.warnings.push_back(
+                  r.name +
+                  ": FBX loader uses centimetres for a nonstandard scale");
           } else if (cs.rcs || cs.rcp) {
             // A raw scan index has no converted partition base. Preserve the
             // SceneSet placement on the reference without guessing registration.
@@ -4869,6 +5015,44 @@ ProjectAppearanceStack appearance_stack(const Project &p, Id node,
     ++last;
   return {{n.source, n.model, m.instances[instance].appearance},
           std::span<const AppliedAppearance>(first, last)};
+}
+FbxLoaderUnits fbx_loader_units(double centimeters_per_unit) {
+  detail::require(std::isfinite(centimeters_per_unit) &&
+                      centimeters_per_unit > 0,
+                  "invalid FBX unit scale");
+  for (uint32_t i = 0; i <= 10; ++i) {
+    const double meters = unit(i);
+    if (std::abs(centimeters_per_unit - meters * 100) < 1e-6)
+      return {i, meters, false};
+  }
+  return {1, unit(1), true};
+}
+Matrix project_fbx_world_matrix(const Project &p, Id occurrence, Id fbx_node) {
+  const auto &node = p.nodes.at(occurrence);
+  const auto &source = p.sources.at(node.source);
+  detail::require(source.fbx && node.status == "loaded",
+                  "expected loaded FBX occurrence");
+  const auto &f = *source.fbx;
+  const double meters =
+      node.parent == none
+          ? f.meters_per_unit
+          : fbx_loader_units(f.centimeters_per_unit).meters_per_unit;
+  detail::require(meters > 0 && std::isfinite(meters), "invalid FBX units");
+  auto mat = f.nodes.at(fbx_node).geometry_to_world;
+  for (unsigned col = 0; col < 4; ++col)
+    for (unsigned row = 0; row < 3; ++row)
+      mat[col * 4 + row] *= meters;
+  for (Id id = occurrence; id != none;) {
+    const auto &part = p.nodes.at(id);
+    detail::require(part.parent == none || part.parent < id,
+                    "project parent cycle");
+    detail::require(part.placement_supported, "unvalidated FBX placement");
+    mat = multiply(part.to_parent, mat);
+    id = part.parent;
+  }
+  for (double v : mat)
+    detail::require(std::isfinite(v), "nonfinite FBX placement");
+  return mat;
 }
 Matrix project_world_matrix(const Project &p, Id node, Id instance) {
   const auto &n = p.nodes.at(node);

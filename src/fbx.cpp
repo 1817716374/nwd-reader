@@ -1,4 +1,6 @@
 #include "nwd/fbx.hpp"
+#include "nwd/primitives.hpp"
+#include "matrix4.hpp"
 #include <algorithm>
 #include <fstream>
 #include <limits>
@@ -169,6 +171,12 @@ FbxData::FbxData(const std::filesystem::path &file, const Options &options) {
   version = s->metadata.version;
   ascii = s->metadata.ascii;
   meters_per_unit = s->settings.unit_meters;
+  centimeters_per_unit = 1;
+  for (const auto &prop : s->settings.props.props)
+    if (str(prop.name) == "UnitScaleFactor") {
+      centimeters_per_unit = prop.value_real;
+      break;
+    }
   frames_per_second = s->settings.frames_per_second;
   const auto &a = s->settings.axes;
   axes = {axis(a.right), axis(a.up), axis(a.front)};
@@ -321,9 +329,40 @@ FbxData::FbxData(const std::filesystem::path &file, const Options &options) {
     auto video = index_of(t->video);
     auto content =
         video == none ? std::span<const uint8_t>{} : videos.at(video).content;
-    textures.push_back({t->element_id, video, str(t->relative_filename),
-                        str(t->absolute_filename), str(t->uv_set), content,
-                        matrix(t->uv_to_texture)});
+    auto &v = textures.emplace_back();
+    v.element = t->element_id;
+    v.video = video;
+    v.relative_path = str(t->relative_filename);
+    v.absolute_path = str(t->absolute_filename);
+    v.uv_set = str(t->uv_set);
+    v.content = content;
+    v.uv_to_texture = matrix(t->uv_to_texture);
+    static_assert(int(UFBX_TEXTURE_SHADER) == int(FbxTexture::Kind::shader));
+    v.kind = static_cast<FbxTexture::Kind>(t->type);
+    v.clamp_u = t->wrap_u == UFBX_WRAP_CLAMP;
+    v.clamp_v = t->wrap_v == UFBX_WRAP_CLAMP;
+    b.reserve(v.layers, t->layers.count);
+    for (const auto &layer : t->layers)
+      v.layers.push_back(
+          {index_of(layer.texture), uint32_t(layer.blend_mode), layer.alpha});
+    v.file_textures = b.ids(t->file_textures);
+    if (v.kind == FbxTexture::Kind::file)
+      v.image = FbxTexture::Image::disabled;
+    if (video != none) {
+      switch (videos[video].status) {
+      case FbxVideo::Status::embedded:
+        v.image = FbxTexture::Image::embedded;
+        break;
+      case FbxVideo::Status::shared:
+        v.image = FbxTexture::Image::shared;
+        break;
+      case FbxVideo::Status::ambiguous:
+        v.image = FbxTexture::Image::ambiguous;
+        break;
+      default:
+        break;
+      }
+    }
   }
   b.reserve(animations, s->anim_stacks.count);
   for (auto *v : s->anim_stacks)
@@ -361,5 +400,221 @@ FbxData::FbxData(const std::filesystem::path &file, const Options &options) {
                         {k.left.dx, k.left.dy},
                         {k.right.dx, k.right.dy}});
   }
+}
+namespace {
+using MatchPoint = std::array<double, 3>;
+using MatchTriangle = std::array<MatchPoint, 3>;
+using MatchMatrix = detail::matrix4::Matrix;
+MatchPoint match_point(const MatchMatrix &m, const auto &p) {
+  MatchPoint out;
+  for (unsigned i = 0; i < 3; ++i) {
+    out[i] = m[i] * p[0] + m[i + 4] * p[1] + m[i + 8] * p[2] + m[i + 12];
+    detail::require(std::isfinite(out[i]),
+                    "nonfinite FBX comparison coordinate");
+  }
+  return out;
+}
+void check_affine(const MatchMatrix &m) {
+  detail::require(m[3] == 0 && m[7] == 0 && m[11] == 0 && m[15] == 1,
+                  "expected affine FBX comparison");
+  for (auto v : m)
+    detail::require(std::isfinite(v), "invalid FBX comparison matrix");
+}
+struct ConvertedTriangle {
+  MatchTriangle xyz;
+  Id instance, ordinal;
+  Id owner = none;
+};
+double minimum(const MatchTriangle &t, unsigned k) {
+  return std::min({t[0][k], t[1][k], t[2][k]});
+}
+// Select a sorted key with the largest range on this node. A matching
+// triangle has componentwise minima within tolerance in any cyclic order.
+unsigned comparison_axis(std::span<const ConvertedTriangle> rows) {
+  double best = -1;
+  unsigned axis = 0;
+  for (unsigned i = 0; i < 3; ++i) {
+    double lo = std::numeric_limits<double>::max(), hi = -lo;
+    for (auto &r : rows) {
+      double v = minimum(r.xyz, i);
+      lo = std::min(v, lo);
+      hi = std::max(v, hi);
+    }
+    if (hi - lo > best) {
+      best = hi - lo;
+      axis = i;
+    }
+  }
+  return axis;
+}
+} // namespace
+std::vector<FbxConvertedNode>
+match_fbx_partition(const FbxData &fbx, const Model &m, const ModelIndex &index,
+                    Id partition, const MatchMatrix &placement,
+                    double tolerance, const Options &opts) {
+  using detail::require;
+  using Status = FbxConvertedFace::Status;
+  require(std::isfinite(tolerance) && tolerance >= 0,
+          "invalid FBX comparison tolerance");
+  check_affine(placement);
+  require(path_object(m, partition).type == 32, "expected converted file path");
+  Budget budget{opts.max_objects, opts.max_decoded_chunk};
+  auto work = [&](size_t n) {
+    require(n <= budget.count, "FBX comparison work limit");
+    budget.count -= n;
+  };
+  std::vector<FbxConvertedNode> result;
+  budget.reserve(result, fbx.nodes.size());
+  result.resize(fbx.nodes.size());
+  result.at(fbx.root).path = partition;
+  std::vector<Id> pending;
+  budget.reserve(pending, fbx.nodes.size());
+  pending.push_back(fbx.root);
+  // Validate a shared geometry once. Store only occurrences for this path.
+  std::map<Id, PrimitiveView> cache;
+  while (!pending.empty()) {
+    Id node = pending.back();
+    pending.pop_back();
+    auto &part = result[node];
+    const auto &n = fbx.nodes.at(node);
+    auto paths = index.children(part.path);
+    // Keep each occurrence, including identical sibling names. A changed
+    // sibling sequence cannot be aligned safely by name alone.
+    part.children_aligned = paths.size() == n.children.size();
+    if (part.children_aligned) {
+      work(paths.size());
+      bool same = true;
+      for (size_t i = 0; i < paths.size(); ++i) {
+        const auto &child = fbx.nodes.at(n.children[i]);
+        auto ref = path_reference(m, paths[i]);
+        if (resolve_string(m.graphs.at(ref.graph),
+                           path_object(m, paths[i]).name) !=
+            fbx.elements.at(child.element).name) {
+          same = false;
+          break;
+        }
+      }
+      part.children_aligned = same;
+      if (same)
+        for (size_t i = 0; i < paths.size(); ++i) {
+          Id id = n.children[i];
+          require(result.at(id).path == none && fbx.nodes[id].parent == node,
+                  "invalid FBX tree");
+          result[id].path = paths[i];
+          pending.push_back(id);
+        }
+    }
+    const auto instances = index.instances(part.path);
+    if (n.mesh == none) {
+      part.unsupported = !instances.empty();
+      continue;
+    }
+    const auto &mesh = fbx.meshes.at(n.mesh);
+    auto mat = detail::matrix4::multiply(placement, n.geometry_to_world);
+    check_affine(mat);
+    budget.reserve(part.faces, mesh.faces.size());
+    part.faces.resize(mesh.faces.size());
+    work(instances.size());
+    struct Occurrence {
+      Id id;
+      const PrimitiveView *view;
+    };
+    std::vector<Occurrence> occurrences;
+    budget.reserve(occurrences, instances.size());
+    for (Id id : instances) {
+      const auto &ins = m.instances.at(id);
+      Id g = ins.geometry_reference == none
+                 ? none
+                 : m.geometry_references.at(ins.geometry_reference).geometry;
+      if (g == none || m.geometries.at(g).type != 94) {
+        part.unsupported = true;
+        continue;
+      }
+      auto it = cache.find(g);
+      if (it == cache.end()) {
+        constexpr size_t bytes = sizeof(PrimitiveView) + 96;
+        require(budget.bytes_left >= bytes, "FBX comparison index limit");
+        budget.bytes_left -= bytes;
+        const auto &geo = m.geometries[g];
+        work(geo.coordinate_indices.size());
+        work(geo.strip_lengths.size());
+        work(geo.strip_indices.size());
+        work(geo.attributes.size());
+        it = cache.try_emplace(g, geo).first;
+      }
+      auto &view = it->second;
+      work(view.strip_lengths().size());
+      work(view.size());
+      require(view.size() < none - part.triangles,
+              "FBX comparison triangle limit");
+      part.triangles += view.size();
+      occurrences.push_back({id, &view});
+    }
+    std::vector<ConvertedTriangle> rows;
+    budget.reserve(rows, part.triangles);
+    for (auto [id, view] : occurrences) {
+      auto world = world_matrix(m, m.instances.at(id));
+      check_affine(world);
+      view->visit([&](const PrimitiveElement &e) {
+        auto &r = rows.emplace_back();
+        r.instance = id;
+        r.ordinal = e.ordinal;
+        for (unsigned j = 0; j < 3; ++j)
+          r.xyz[j] = match_point(world, view->position(e.slots[j]));
+      });
+    }
+    unsigned axis = rows.empty() ? 0 : comparison_axis(rows);
+    auto key = [&](const auto &r) { return minimum(r.xyz, axis); };
+    std::sort(rows.begin(), rows.end(),
+              [&](const auto &a, const auto &b) { return key(a) < key(b); });
+    for (Id fi = 0; fi < mesh.faces.size(); ++fi) {
+      const auto &face = mesh.faces[fi];
+      auto &link = part.faces[fi];
+      if (face.count != 3) {
+        link.status = Status::non_triangle;
+        continue;
+      }
+      require(face.first <= mesh.corners.size() &&
+                  mesh.corners.size() - face.first >= 3,
+              "invalid FBX face range");
+      MatchTriangle xyz;
+      for (unsigned j = 0; j < 3; ++j)
+        xyz[j] =
+            match_point(mat, mesh.positions.at(mesh.corners[face.first + j]));
+      if (xyz[0] == xyz[1] || xyz[0] == xyz[2] || xyz[1] == xyz[2]) {
+        link.status = Status::collapsed;
+        continue;
+      }
+      double target = minimum(xyz, axis);
+      auto start = std::lower_bound(
+          rows.begin(), rows.end(), target,
+          [&](const auto &r, double v) { return v - key(r) > tolerance; });
+      for (auto it = start; it != rows.end() && key(*it) - target <= tolerance;
+           ++it) {
+        work(1);
+        auto &r = *it;
+        for (unsigned j = 0; j < 3; ++j) {
+          double error = 0;
+          for (unsigned k = 0; k < 3 && error <= tolerance; ++k)
+            for (unsigned c = 0; c < 3; ++c)
+              error =
+                  std::max(error, std::abs(xyz[k][c] - r.xyz[(j + k) % 3][c]));
+          if (error > tolerance)
+            continue;
+          if (r.owner == none && link.status == Status::unmatched) {
+            link = {Status::matched, r.instance, r.ordinal, uint8_t(j), error};
+          } else {
+            if (r.owner != none)
+              part.faces[r.owner] = {Status::ambiguous};
+            link = {Status::ambiguous};
+          }
+          r.owner = fi;
+        }
+      }
+    }
+    for (const auto &face : part.faces)
+      part.matched += face.status == Status::matched;
+  }
+  return result;
 }
 } // namespace nwd

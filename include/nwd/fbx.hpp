@@ -110,6 +110,35 @@ struct FbxTexture {
   std::string_view relative_path, absolute_path, uv_set;
   std::span<const uint8_t> content;
   std::array<double, 16> uv_to_texture;
+  enum class Kind { file, layered, procedural, shader };
+  struct Layer {
+    Id texture;
+    uint32_t blend_mode;
+    double alpha;
+  };
+  enum class Image {
+    none,
+    embedded,
+    shared,
+    disabled,
+    external,
+    missing,
+    ambiguous,
+    read_error
+  };
+  Kind kind = Kind::file;
+  bool clamp_u = false, clamp_v = false;
+  std::vector<Layer> layers;     // bottom to top
+  std::vector<Id> file_textures; // file leaves, self for a file
+  Image image = Image::none;
+  std::filesystem::path resolved_path;
+  std::shared_ptr<const std::vector<uint8_t>> external;
+  // Raw encoded data. content remains the original embedded view.
+  std::span<const uint8_t> image_bytes() const noexcept {
+    if (external)
+      return *external;
+    return content;
+  }
 };
 struct FbxAnimation {
   Id element;
@@ -151,6 +180,7 @@ public:
   uint32_t version;
   bool ascii;
   double meters_per_unit, frames_per_second;
+  double centimeters_per_unit; // original UnitScaleFactor, default 1
   // Right, up, front (opposite forward), encoded as +/-1,2,3 for X,Y,Z.
   std::array<int, 3> axes;
   Id root;
@@ -166,4 +196,45 @@ public:
   std::vector<FbxCurve> curves;
   std::vector<FbxWarning> warnings;
 };
+
+// Loader units are selected using the original UnitScaleFactor in cm.
+// A nonstandard scale falls back to centimetres in the NWF FBX loader.
+struct FbxLoaderUnits {
+  uint32_t linear_units;
+  double meters_per_unit;
+  bool fallback;
+};
+FbxLoaderUnits fbx_loader_units(double centimeters_per_unit);
+
+// FBX geometry-local to project metres, using the static node transform.
+// For a direct FBX project the native scale applies. An NWF occurrence
+// uses loader units, reference placement and all enclosing placements.
+std::array<double, 16> project_fbx_world_matrix(const Project &, Id occurrence,
+                                                Id fbx_node);
+
+// Explicit comparison with a converted subtree, never a path-ID assignment.
+// Results follow FBX node order. "path" is a structural candidate only.
+// Face matches require one unique, cyclic, orientation-preserving triangle
+// in each direction, after the caller's transform into Model units.
+struct FbxConvertedFace {
+  enum class Status { unmatched, matched, ambiguous, collapsed, non_triangle };
+  Status status = Status::unmatched;
+  Id instance = none,
+     triangle = none;       // Model instance and PrimitiveElement ordinal
+  uint8_t first_corner = 0; // converted corner corresponding to FBX corner zero
+  double max_error = 0; // max component difference in Model units, matched only
+};
+struct FbxConvertedNode {
+  Id path = none;
+  std::vector<FbxConvertedFace>
+      faces; // indexed by source mesh face at this occurrence
+  size_t triangles = 0, matched = 0;
+  bool children_aligned = false; // same ordered child names and count
+  bool unsupported = false;      // includes any non-triangle fragment
+};
+std::vector<FbxConvertedNode>
+match_fbx_partition(const FbxData &, const Model &, const ModelIndex &,
+                    Id partition_path,
+                    const std::array<double, 16> &fbx_world_to_model,
+                    double tolerance, const Options & = {});
 } // namespace nwd

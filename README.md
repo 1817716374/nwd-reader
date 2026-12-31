@@ -563,10 +563,44 @@ void inspect_fbx(const nwd::FbxData &fbx) {
 }
 ```
 
-- `nodes` 含隐式根节点。节点可共享网格，材质槽随节点变化。法线、UV 和颜色按多边形角点索引。列主序矩阵使用 FBX 的轴向和单位，见 `axes` 和 `meters_per_unit`。NWF 转换分区的定位及路径身份尚未验证，因此直接 FBX 引用保留原始 `NwfReference`，并返回 `placement_supported == false` 和 `Project.complete == false`。
-- `elements` 提供对象名、可用的数字 ID 和局部属性，`connections` 提供对象及属性连接。动画可沿 `animations → layers → tracks → curves` 读取。纹理通过 `video` 关联 `videos`。仅在非空绝对路径与相对路径这一对值完全匹配且只有一个嵌入来源时复用图片。多个来源标记为 `ambiguous`。外部文件只保留路径。
-- `nodes` includes an implicit root. Nodes may share a mesh with different material slots. Normals, UVs and colors use polygon corner indices. Column-major matrices use FBX axes and units given by `axes` and `meters_per_unit`. Converted NWC placement and path identities remain unverified. Direct NWF references retain the saved `NwfReference` and report `placement_supported == false` and `Project.complete == false`.
+- `nodes` 含隐式根节点。节点可共享网格，材质槽随节点变化。法线、UV 和颜色按多边形角点索引。列主序矩阵使用 FBX 的轴向和单位，见 `axes` 和 `meters_per_unit`。直接 FBX 引用保留原始 `NwfReference`，可按引用节点查询放置。
+- `elements` 提供对象名、可用的数字 ID 和局部属性，`connections` 提供对象及属性连接。动画可沿 `animations → layers → tracks → curves` 读取。纹理通过 `video` 关联 `videos`。仅在非空绝对路径与相对路径这一对值完全匹配且只有一个嵌入来源时复用图片。多个来源标记为 `ambiguous`。
+- `nodes` includes an implicit root. Nodes may share a mesh with different material slots. Normals, UVs and colors use polygon corner indices. Column-major matrices use FBX axes and units given by `axes` and `meters_per_unit`. Direct references retain the saved `NwfReference` and expose per-occurrence placement.
 - `elements` exposes names, optional numeric IDs and local properties. `connections` links elements and properties. Follow `animations → layers → tracks → curves` for keyframes. A texture's `video` indexes `videos`. Image reuse requires an exact match on both paths, a nonempty absolute path and one embedded owner. Multiple owners give `ambiguous`. External files are never opened by the FBX decoder.
+
+### FBX 工程坐标与分区比对 / FBX placement and partition comparison
+
+```cpp
+#include <nwd/fbx.hpp>
+
+void inspect_placement(const nwd::Project& project, nwd::Id occurrence) {
+    const auto& node = project.nodes.at(occurrence);
+    if (!node.placement_supported || node.source == nwd::none) return;
+    const auto& fbx = project.sources.at(node.source).fbx;
+    if (!fbx) return;
+    for (nwd::Id i = 0; i < fbx->nodes.size(); ++i) {
+        if (fbx->nodes[i].mesh == nwd::none) continue;
+        const auto world = nwd::project_fbx_world_matrix(project, occurrence, i);
+        // Apply world to the shared mesh positions for this occurrence.
+    }
+    for (const auto& texture : fbx->textures) {
+        const auto encoded = texture.image_bytes();
+        // Inspect texture.image and texture.resolved_path if needed.
+    }
+}
+```
+
+`project_fbx_world_matrix()` 把静态几何局部坐标转换为工程米制坐标，包含节点的几何偏移、当前引用和外层 NWF 放置。独立文件使用 FBX 单位。NWF 的 `lcldfbx` 默认分区按原始 `centimeters_per_unit` 选择加载单位，无法匹配标准单位时按厘米处理，可检查 `fbx_loader_units(...).fallback`。上方向单独保留，不再旋转网格。其他加载器、指定子分区及作用域中未绑定的有效变换可能使放置不可用。遇到未验证的放置链时矩阵接口抛出异常。动画、蒙皮及转换后的路径身份需另行处理。
+
+`project_fbx_world_matrix()` maps static geometry-local coordinates to project metres, including the geometry offset, occurrence and enclosing NWF placements. Standalone files use FBX units. An NWF reference to the default `lcldfbx` partition selects units from the original `centimeters_per_unit`. Unrecognized scales fall back to centimetres. Check `fbx_loader_units(...).fallback`. The up axis is retained separately without rotating vertices. Other loaders, selected subpartitions and unbound active transform records in scope can leave placement unavailable. The matrix helper throws for an unverified placement chain. Animation, skinning and converted path identity are separate.
+
+已有对应的 NWD 或 NWC 时，可调用 `match_fbx_partition(fbx, model, index, partition_path, fbx_world_to_model, tolerance)`。传入同一模型的 `ModelIndex`、文件节点路径、从原始 FBX 世界坐标到模型单位的列主序仿射矩阵，以及每个分量允许的最大误差。按 FBX 节点索引读取结果。只有同级名称和顺序完全对应时才向下比较。检查 `children_aligned`、`unsupported` 和各面状态。结构路径仅作候选，双向唯一且绕序一致的三角形才返回 `instance`、`triangle` 和 `first_corner`。通过实例可取转换后的外观，源材质槽仍取自原始网格和节点。重复顶点、非三角面、歧义和未匹配分别报告。该操作不修改工程绑定。
+
+With a corresponding NWD or NWC, call `match_fbx_partition(fbx, model, index, partition_path, fbx_world_to_model, tolerance)`. Supply the same model’s `ModelIndex`, its file path ID, a column-major affine from native FBX world coordinates to model units, and the maximum error per component. Index results by FBX node. Descent requires an identical sequence of sibling names. Check `children_aligned`, `unsupported` and individual face states. Paths are structural candidates. Only mutually unique triangles with matching winding return `instance`, `triangle` and `first_corner`. Use the instance for converted appearance and the mesh and node for source material slots. Repeated positions, non-triangles, ambiguities and misses have separate states. Project bindings remain unchanged.
+
+`FbxData` 单独构造时仅访问 FBX 文件。`load_project()` 默认加载外部图像，可用 `load_textures = false` 关闭。优先保留嵌入或共享图像。外部图像先查显式重映射，再查源目录内的相对路径，最后按文件名及搜索目录查找。保存的绝对路径可用作重映射键。每级多个不同文件视为歧义。`image_bytes()` 返回编码数据，`image` 标识来源或失败状态。分层纹理的 `layers` 从底到顶排列，含纹理索引、混合模式和权重。`file_textures` 指向底层文件纹理。
+
+Constructing `FbxData` reads only the FBX file. `load_project()` loads external images by default. Set `load_textures = false` to disable external reads. Embedded and shared payloads take priority. External lookup checks explicit remaps, relative paths in the source directory, then basenames and search directories. Saved absolute names can serve as remap keys. Multiple distinct files at one priority are ambiguous. `image_bytes()` returns encoded data and `image` identifies the source or failure. Layered textures expose bottom-to-top `layers` with a texture index, blend mode and alpha. `file_textures` lists the underlying file textures.
 
 ### 直接引用点云 / Direct point cloud references
 
