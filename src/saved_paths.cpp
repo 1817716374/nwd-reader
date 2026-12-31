@@ -324,4 +324,234 @@ resolve_zone_selection(const SavedItemPathIndex &index,
   }
   return out;
 }
+struct SavedReferenceIndex::Impl {
+  std::vector<SavedReference> rows;
+  std::vector<std::vector<SavedItemLocation>> groups;
+  std::map<std::pair<Id, Id>, std::vector<Id>> reverse;
+};
+SavedReferenceIndex::SavedReferenceIndex(const ProductData &data,
+                                         SavedItemPathSemantics semantics,
+                                         uint64_t max_items,
+                                         uint64_t max_references) {
+  using Role = SavedReferenceRole;
+  using Status = SavedItemPathStatus;
+  using detail::require;
+  require(semantics == SavedItemPathSemantics::require_context ||
+              semantics == SavedItemPathSemantics::modern ||
+              semantics == SavedItemPathSemantics::legacy_stop_at_empty,
+          "invalid reference path semantics");
+  require(data.blocks.size() < none, "saved reference block limit");
+  SavedItemPathIndex paths(data, max_items);
+  auto result = std::make_shared<Impl>();
+  auto &rows = result->rows;
+  // These keys borrow the input only during construction. Definitions are
+  // local to a TimeLiner block. Clash names search that source's TL blocks.
+  using Names = std::map<std::string_view, Id, std::less<>>;
+  std::map<std::pair<Id, uint32_t>, Names> definitions;
+  std::map<std::string_view, Names, std::less<>> task_names;
+  auto add_name = [&](Names &names, std::string_view name, Id b, Id i) {
+    auto [it, fresh] = names.try_emplace(name, none);
+    if (fresh) {
+      require(result->groups.size() < none, "saved reference group limit");
+      it->second = static_cast<Id>(result->groups.size());
+      result->groups.emplace_back();
+    }
+    result->groups[it->second].push_back({b, i});
+  };
+  for (Id b = 0; b < data.blocks.size(); ++b) {
+    const auto &block = data.blocks[b];
+    const auto *saved = std::get_if<SavedItems>(&block.value);
+    if (!saved || block.status != ProductStatus::decoded)
+      continue;
+    require(saved->items.size() < none && saved->items.size() <= max_items,
+            "saved reference item limit");
+    max_items -= saved->items.size();
+    std::string_view chunk = data.chunks[b].name;
+    if (chunk.substr(chunk.rfind('\\') + 1) != "LcTlTimelinerElement")
+      continue;
+    std::vector<bool> visible(saved->items.size());
+    for (Id i = 0; i < saved->items.size(); ++i) {
+      const auto &v = saved->items[i];
+      require(v.parent == none || v.parent < i, "TimeLiner parent order");
+      if (!saved->in_loaded_list(v) || (v.parent != none && !visible[v.parent]))
+        continue;
+      visible[i] = true;
+      if (v.name_is_null || v.name.empty())
+        continue;
+      if (v.type == 61)
+        add_name(task_names[namespace_of(chunk)], v.name, b, i);
+      else if (v.type == 60 || v.type == 62 || v.type == 63)
+        add_name(definitions[{b, v.type}], v.name, b, i);
+    }
+  }
+  for (Id b = 0; b < data.blocks.size(); ++b) {
+    const auto &block = data.blocks[b];
+    if (block.status != ProductStatus::decoded)
+      continue;
+    const auto &chunk = data.chunks[b].name;
+    Id i = none;
+    auto append = [&](Role role, Id slot,
+                      Id object = none) -> SavedReference & {
+      require(rows.size() < max_references && rows.size() < none,
+              "saved reference count limit");
+      auto &row = rows.emplace_back();
+      row.role = role;
+      row.block = b;
+      row.item = i;
+      row.slot = slot;
+      row.object = object;
+      return row;
+    };
+    auto record = [&](SavedReference &row, const SavedItemPathResult &target) {
+      row.target = target;
+      if (target.status == Status::resolved ||
+          target.status == Status::element_root)
+        result->reverse[{target.block, target.item}].push_back(
+            static_cast<Id>(rows.size() - 1));
+    };
+    auto path = [&](Role role, const auto &pair, std::array<bool, 2> nulls,
+                    Id slot = none, Id object = none) {
+      auto &row = append(role, slot, object);
+      row.nulls = nulls;
+      if (!nulls[0] && !nulls[1])
+        record(row, paths.resolve(chunk, pair.first, pair.second, semantics));
+    };
+    auto name = [&](Role role, std::string_view text, bool is_null,
+                    uint32_t type, Id slot = none) {
+      auto &row = append(role, slot);
+      row.nulls[0] = is_null;
+      if (is_null || text.empty())
+        return;
+      const Names *names = nullptr;
+      if (type == 61) {
+        auto it = task_names.find(namespace_of(chunk));
+        if (it != task_names.end())
+          names = &it->second;
+      } else {
+        auto it = definitions.find({b, type});
+        if (it != definitions.end())
+          names = &it->second;
+      }
+      if (names) {
+        auto match = names->find(text);
+        if (match != names->end())
+          row.candidate_group = match->second;
+      }
+    };
+    auto zones = [&](Role role, const std::optional<SavedSelection> &s) {
+      if (!s || s->kind != 2)
+        return;
+      auto resolved = resolve_zone_selection(
+          paths, chunk, *s,
+          std::min<uint64_t>(max_references, none) - rows.size());
+      for (Id j = 0; j < resolved->slots.size(); ++j) {
+        auto &row = append(role, j);
+        if (!s->item_path_nulls.empty())
+          row.nulls = s->item_path_nulls[j];
+        record(row, resolved->slots[j].target);
+      }
+    };
+    if (auto sim = std::get_if<TimeLinerSimulation>(&block.value);
+        sim && sim->animation_path)
+      path(Role::simulation_animation, *sim->animation_path,
+           sim->animation_path_nulls);
+    const auto *saved = std::get_if<SavedItems>(&block.value);
+    if (!saved)
+      continue;
+    // Shared action/event records may occur in several scripts. Resolve each
+    // path once, retaining a distinct row and list slot for every use.
+    std::map<Id, Id> script_paths;
+    auto script = [&](Role role, Id slot, Id object) {
+      if (object == none)
+        return;
+      auto [it, fresh] = script_paths.try_emplace(object, none);
+      if (!fresh) {
+        if (it->second != none) {
+          auto &row = append(role, slot, object);
+          const auto &prior = rows[it->second];
+          row.nulls = prior.nulls;
+          record(row, prior.target);
+        }
+        return;
+      }
+      const auto *a = animation_object(saved->objects, object);
+      if (!a)
+        return;
+      if (auto p = std::get_if<AnimationPathRecord>(&a->value))
+        path(role, p->item_path, p->item_path_nulls, slot, object);
+      else if (auto play = std::get_if<AnimationPlayRecord>(&a->value))
+        path(role, play->animation_path, play->animation_path_nulls, slot,
+             object);
+      else
+        return;
+      it->second = static_cast<Id>(rows.size() - 1);
+    };
+    auto appearance = [&](const TimeLinerStatus &v, Id slot = none) {
+      // Other modes can retain an old label or a localized built-in name.
+      if (v.mode == 3)
+        name(Role::status_appearance, v.appearance, v.appearance_is_null, 63,
+             slot);
+    };
+    for (i = 0; i < saved->items.size(); ++i) {
+      const auto &v = saved->items[i];
+      zones(Role::selection_zone, v.selection);
+      if (auto t = std::get_if<TimeLinerTask>(&v.timeliner)) {
+        name(Role::task_type, t->task_type, t->task_type_is_null, 62);
+        name(Role::task_source, t->data_source, t->data_source_is_null, 60);
+        zones(Role::task_zone, t->implicit_selection);
+        path(Role::task_animation, t->animation_path, t->animation_path_nulls);
+        path(Role::task_script, t->script_path, t->script_path_nulls);
+      } else if (auto type = std::get_if<TimeLinerTaskType>(&v.timeliner)) {
+        for (Id j = 0; j < type->states.size(); ++j)
+          appearance(type->states[j], j);
+      } else if (auto state = std::get_if<TimeLinerStatus>(&v.timeliner))
+        appearance(*state);
+      if (auto test = std::get_if<ClashTest>(&v.clash);
+          test && test->simulation_type == 2)
+        path(Role::clash_animation, test->animation_path,
+             test->animation_path_nulls);
+      if (auto hit = std::get_if<ClashResult>(&v.clash)) {
+        const auto &e = hit->simulation;
+        if (e.type == 1) {
+          for (Id j = 0; j < e.task_names.size(); ++j)
+            name(Role::clash_task_name, e.task_names[j], e.task_name_nulls[j],
+                 61, j);
+        } else if (e.type == 2) {
+          for (Id j = data.version >= 98 ? 0 : 1; j < e.item_paths.size(); ++j)
+            path(Role::clash_event_path, e.item_paths[j], e.item_path_nulls[j],
+                 j);
+        }
+      }
+      if (v.script) {
+        const auto &s = *v.script;
+        require(s.conditions.size() < none && s.actions.size() < none,
+                "script reference slot limit");
+        for (Id j = 0; j < s.conditions.size(); ++j)
+          script(Role::script_condition, j, s.conditions[j].event);
+        for (Id j = 0; j < s.actions.size(); ++j)
+          script(Role::script_action, j, s.actions[j]);
+      }
+    }
+  }
+  impl_ = std::move(result);
+}
+std::span<const SavedReference>
+SavedReferenceIndex::references() const noexcept {
+  return impl_->rows;
+}
+std::span<const SavedItemLocation>
+SavedReferenceIndex::candidates(Id row) const {
+  detail::require(row < impl_->rows.size(), "saved reference row ID");
+  auto group = impl_->rows[row].candidate_group;
+  if (group == none)
+    return {};
+  return impl_->groups[group];
+}
+std::span<const Id> SavedReferenceIndex::incoming(Id block,
+                                                  Id item) const noexcept {
+  auto it = impl_->reverse.find({block, item});
+  if (it == impl_->reverse.end())
+    return {};
+  return it->second;
+}
 } // namespace nwd

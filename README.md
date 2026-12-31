@@ -800,6 +800,29 @@ For type 71 (wire version 23 onwards), `metadata_geometry_result(object)` return
 
 In inline partitions, types 62, 80 and 81 combine a reference and an anonymous triangle strip, point set or line strip. `Object::type` retains the original type. The reference and primitive entries in the geometry arena have the same `owner`. The primitive has no separate object ID, so `inline_geometry` is `nwd::none`. Use `model.geometry_references[instance.geometry_reference].geometry` to find the shared geometry. Its projected type is 94, 96 or 95 respectively. Cache node 87 retains its identity with an empty body.
 
+**保存项的跨模块引用 / Cross-module saved item references**
+
+需要从任务、碰撞或脚本追踪到具体保存项时，按源文件构造一次索引。索引仅读取已解码块。每行保留来源块、保存项、序列化槽位和脚本对象 ID，缺省 ID 为 `nwd::none`。同一个动作被多次引用时会保留每次出现。路径对的 `nulls` 区分空值与空字符串。两个字段都存在且元素有效时，空路径可指向元素根。区域选择沿用其旧版路径规则。
+
+Build the optional index once per source to follow TimeLiner, clash, script and zone references. It scans decoded blocks. Rows retain the source block, saved item, list slot and script object IDs, using `nwd::none` for absent IDs. Repeated action uses remain separate. For path pairs, `nulls` distinguishes null markers from empty strings. An empty path can designate an element root when both fields are present and the element is valid. Zone selections keep their legacy path semantics.
+
+```cpp
+nwd::SavedReferenceIndex links(products); // nwd::ProductData
+auto rows = links.references();
+for (nwd::Id id = 0; id < rows.size(); ++id) {
+    const auto& r = rows[id];
+    if (r.target.status == nwd::SavedItemPathStatus::resolved) {
+        auto uses = links.incoming(r.target.block, r.target.item);
+        // uses contains row IDs. Check r.target.duplicate_names before binding.
+    }
+    auto names = links.candidates(id); // exact name matches, possibly empty
+}
+```
+
+`incoming` 只包含已解析路径和根引用，重名时保留首个匹配并标记 `duplicate_names`。任务类型、数据源和自定义外观（模式 3）按同一 TimeLiner 块内的对应类型匹配。碰撞事件中的任务名称只在同一源命名空间内匹配。名称候选即使唯一也不视为已确认身份。返回的视图依赖索引的生命周期。
+
+`incoming` covers resolved paths and roots only. A first-sibling match through duplicate names sets `duplicate_names`. Task types, data sources and custom appearances (mode 3) match by type within the same TimeLiner block. Clash task names use the same source namespace. Even a single name candidate is not proof of identity. Keep the index alive while using its spans.
+
 **Presenter 场景数据 / Presenter scene data**
 
 用 `Document::read_products()` 按块读取。先检查 `ProductBlock::status`，再对 `value` 使用 `std::get_if`。前景的 `PresenterForeground::foreground` 和灯光、背景共用实体结构。`mode_saved` 区分已保存的模式和省略的模式。模式 2 省略实体内容。渲染样式 `RenderStyleData` 可带归档或 `legacy_shader`。环境归档在 `PresenterEnvironment::archive`。RPC 的每个实体有一个归档索引和一组原始 XYZ 坐标，位置按文件顺序保存。

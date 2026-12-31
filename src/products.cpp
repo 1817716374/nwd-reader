@@ -107,9 +107,10 @@ bool boolean(Cursor &r) {
   require(v <= 1, "product boolean");
   return v != 0;
 }
-std::pair<std::string, std::string> string_pair(Cursor &r) {
-  auto a = r.string();
-  auto b = r.string();
+std::pair<std::string, std::string>
+string_pair(Cursor &r, std::array<bool, 2> *nulls = nullptr) {
+  auto a = r.string(nulls ? &(*nulls)[0] : nullptr);
+  auto b = r.string(nulls ? &(*nulls)[1] : nullptr);
   return {std::move(a), std::move(b)};
 }
 void comments(Cursor &r, std::vector<SavedComment> &out,
@@ -169,7 +170,7 @@ uint32_t timeliner(Cursor &r, SavedItem &s, uint32_t version,
                    ObjectReader &objects, const Options &options) {
   auto status = [&](TimeLinerStatus &v) {
     v.mode = r.u32();
-    v.appearance = r.string();
+    v.appearance = r.string(&v.appearance_is_null);
   };
   switch (s.type) {
   case 60: {
@@ -218,8 +219,8 @@ uint32_t timeliner(Cursor &r, SavedItem &s, uint32_t version,
       x = r.read<int64_t>();
     for (auto &x : v.planned_flags)
       x = boolean(r);
-    v.task_type = r.string();
-    v.data_source = r.string();
+    v.task_type = r.string(&v.task_type_is_null);
+    v.data_source = r.string(&v.data_source_is_null);
     if (boolean(r))
       implicit_selection(r, v.implicit_selection.emplace(), objects, options,
                          version);
@@ -231,8 +232,8 @@ uint32_t timeliner(Cursor &r, SavedItem &s, uint32_t version,
     for (auto n = count(r, options.max_objects); n; --n)
       v.user_data.push_back(r.string());
     v.animation_behavior = r.u32();
-    v.animation_path = string_pair(r);
-    v.script_path = string_pair(r);
+    v.animation_path = string_pair(r, &v.animation_path_nulls);
+    v.script_path = string_pair(r, &v.script_path_nulls);
     v.progress_flag = boolean(r);
     v.progress_percent = r.read<double>();
     if (version < 248) {
@@ -581,7 +582,7 @@ uint32_t clash(Cursor &r, SavedItem &s, uint32_t version, ObjectReader &objects,
         if (v.simulation_type > 2)
           throw Unsupported("clash simulation type");
         if (v.simulation_type == 2)
-          v.animation_path = string_pair(r);
+          v.animation_path = string_pair(r, &v.animation_path_nulls);
         for (auto n = count(r, options.max_objects); n; --n)
           v.rules.push_back(rule(r, objects, options));
       }
@@ -685,12 +686,12 @@ uint32_t clash(Cursor &r, SavedItem &s, uint32_t version, ObjectReader &objects,
       e.time = r.read<double>();
     e.name = r.string();
     if (e.type == 1)
-      for (auto &x : e.task_names)
-        x = r.string();
+      for (size_t i = 0; i < e.task_names.size(); ++i)
+        e.task_names[i] = r.string(&e.task_name_nulls[i]);
     else {
       if (version >= 98)
-        e.item_paths[0] = string_pair(r);
-      e.item_paths[1] = string_pair(r);
+        e.item_paths[0] = string_pair(r, &e.item_path_nulls[0]);
+      e.item_paths[1] = string_pair(r, &e.item_path_nulls[1]);
     }
   }
   if (version >= (legacy ? 228u : 303u))
@@ -1532,7 +1533,7 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
           flag();
         if (version >= 95) {
           integer();
-          v.animation_path = string_pair(r);
+          v.animation_path = string_pair(r, &v.animation_path_nulls);
           v.ordered_fields.push_back(
               {TimeLinerFieldKind::animation_path, 0});
         }

@@ -18,6 +18,18 @@ static int run(const std::filesystem::path &path) {
     nwd::Options options;
     options.threads = 0;
     auto data = nwd::Document(path, options).read_products();
+    nwd::SavedReferenceIndex links(data);
+    auto refs = links.references();
+    for (nwd::Id row = 0; row < refs.size(); ++row) {
+      const auto &r = refs[row];
+      if (r.target.status == nwd::SavedItemPathStatus::resolved)
+        std::cout << "saved reference from block " << r.block << " to "
+                  << r.target.block << "/" << r.target.item
+                  << " duplicate names=" << r.target.duplicate_names << '\n';
+      if (auto matches = links.candidates(row); !matches.empty())
+        std::cout << "name candidates for row " << row << ": "
+                  << matches.size() << '\n';
+    }
     nwd::SelectionSetIndex selection_index(data);
     bool incomplete = false;
     for (std::size_t i = 0; i < data.blocks.size(); ++i) {

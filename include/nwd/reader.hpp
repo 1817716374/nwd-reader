@@ -3561,6 +3561,7 @@ std::string_view animation_enum_name(AnimationEnum, int32_t) noexcept;
 struct AnimationPathRecord {
   std::pair<std::string, std::string> item_path;
   std::optional<int32_t> mode; // absent for show_viewpoint
+  std::array<bool, 2> item_path_nulls{};
 };
 struct AnimationVariableRecord {
   std::string name;
@@ -3576,6 +3577,7 @@ struct AnimationPlayRecord {
   bool finish = false; // pause at end (native option name "finish")
   int32_t start_type = 0, end_type = 0;
   double start_time = 0, end_time = 0; // seconds; interpreted by start/end type
+  std::array<bool, 2> animation_path_nulls{};
 };
 struct AnimationTextRecord {
   std::string text;
@@ -3681,6 +3683,7 @@ struct AnimationKeyFrame {
 struct TimeLinerStatus {
   uint32_t mode = 0;
   std::string appearance;
+  bool appearance_is_null = false;
 };
 struct TimeLinerTaskType {
   std::array<TimeLinerStatus, 5> states;
@@ -3708,6 +3711,8 @@ struct TimeLinerTask {
   std::array<double, 4> costs{};
   std::array<bool, 4> cost_flags{};
   std::optional<std::pair<std::string, double>> legacy_cost;
+  bool task_type_is_null = false, data_source_is_null = false;
+  std::array<bool, 2> animation_path_nulls{}, script_path_nulls{};
 };
 struct TimeLinerCsv {
   std::array<std::string, 4> fields; // source strings in serialized order
@@ -3828,6 +3833,7 @@ struct ClashTest {
   std::optional<int32_t> priority;
   std::optional<Assignee> assignee;
   std::shared_ptr<const LegacyClashOptions> legacy_options; // before 68
+  std::array<bool, 2> animation_path_nulls{};
   // Primitive flags are raw from version 76. Earlier tests default to 1.
   constexpr uint32_t effective_primitives(size_t side) const {
     auto bits = primitive_flags.at(side) & 7u;
@@ -3841,6 +3847,8 @@ struct ClashSimulationEvent {
   std::string name;
   std::array<std::string, 2> task_names;
   std::array<std::pair<std::string, std::string>, 2> item_paths;
+  std::array<bool, 2> task_name_nulls{};
+  std::array<std::array<bool, 2>, 2> item_path_nulls{};
 };
 struct ClashResult {
   std::string test_name;
@@ -4188,6 +4196,54 @@ public:
       std::string_view path,
       SavedItemPathSemantics = SavedItemPathSemantics::require_context) const;
 };
+// One row per serialized occurrence, including empty or null references.
+// All IDs are local to the original ProductData. The index owns its results.
+enum class SavedReferenceRole : uint8_t {
+  selection_zone,
+  task_zone,
+  task_type,
+  task_source,
+  task_animation,
+  task_script,
+  status_appearance,
+  simulation_animation,
+  clash_animation,
+  clash_event_path,
+  clash_task_name,
+  script_condition,
+  script_action
+};
+struct SavedReference {
+  SavedReferenceRole role{};
+  Id block = none, item = none; // item == none for block-level settings
+  Id slot = none;              // original array index, if applicable
+  Id object = none;            // script event/action in SavedItems.objects
+  // For paths: element and path. For single names only [0] is used.
+  std::array<bool, 2> nulls{};
+  // Name matches are candidates only. They never populate target.
+  SavedItemPathResult target;
+  Id candidate_group = none;
+};
+struct SavedItemLocation {
+  Id block = none, item = none;
+  bool operator==(const SavedItemLocation &) const = default;
+};
+class SavedReferenceIndex {
+  struct Impl;
+  std::shared_ptr<const Impl> impl_;
+
+public:
+  explicit SavedReferenceIndex(
+      const ProductData &,
+      SavedItemPathSemantics = SavedItemPathSemantics::require_context,
+      uint64_t max_items = 20000000, uint64_t max_references = 20000000);
+  std::span<const SavedReference> references() const noexcept;
+  // Takes a row ID in references(). Equal names share a candidate list.
+  std::span<const SavedItemLocation> candidates(Id row) const;
+  // Row IDs in source order for resolved paths, including first-sibling
+  // matches flagged duplicate_names. Use item == none for element roots.
+  std::span<const Id> incoming(Id block, Id item) const noexcept;
+};
 struct ZoneSelectionResult {
   // Legacy validity checks only the containment flag and path fields.
   // A valid specification may still have missing or ambiguous targets.
@@ -4236,6 +4292,7 @@ struct TimeLinerSimulation {
   std::vector<std::string> strings;
   std::optional<std::pair<std::string, std::string>> animation_path;
   std::vector<TimeLinerFieldRef> ordered_fields;
+  std::array<bool, 2> animation_path_nulls{};
 };
 struct LegacyTimeLinerState {
   bool flag = false;

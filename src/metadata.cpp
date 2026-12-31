@@ -385,9 +385,9 @@ class GraphReader {
     AnimationObject out;
     out.owner = owner;
     out.kind = static_cast<AnimationObjectKind>(type);
-    auto path = [&] {
-      auto first = r.string();
-      auto second = r.string();
+    auto path = [&](std::array<bool, 2> &nulls) {
+      auto first = r.string(&nulls[0]);
+      auto second = r.string(&nulls[1]);
       return std::pair(std::move(first), std::move(second));
     };
     auto boolean = [&] {
@@ -404,7 +404,7 @@ class GraphReader {
     case 163:
     case 165: {
       auto &v = out.value.emplace<AnimationPathRecord>();
-      v.item_path = path();
+      v.item_path = path(v.item_path_nulls);
       if (type != 150)
         v.mode = r.read<int32_t>();
       break;
@@ -430,7 +430,7 @@ class GraphReader {
     }
     case 153: {
       auto &v = out.value.emplace<AnimationPlayRecord>();
-      v.animation_path = path();
+      v.animation_path = path(v.animation_path_nulls);
       v.finish = boolean();
       v.start_type = r.read<int32_t>();
       v.end_type = r.read<int32_t>();
