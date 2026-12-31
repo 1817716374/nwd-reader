@@ -1200,12 +1200,44 @@ nwd::SelectionSearchResult find_saved(const nwd::Project& project,
 
 - 从 `result.membership.members` 读取路径。`search_hit` 表示计算得到的成员，`link == nwd::none`。同一模型的不同放置由 `node` 区分。模式 1 只检查选中路径，模式 2 检查后代并排除所有明确选中的路径，模式 3 包含选中路径与后代。`prune_below_match` 在命中后跳过下级。NWF 的范围以该工程下可绑定的源模型路径为准。
 - Read paths from `result.membership.members`. A computed `search_hit` has `link == nwd::none`. Use `node` to distinguish placements. Mode 1 tests selected paths, mode 2 visits descendants excluding every explicitly selected path, and mode 3 includes both. `prune_below_match` skips descendants after a hit. NWF searches operate on source model paths under the owning project.
-- 先检查 `membership.complete()` 和 `issues`。缺失引用、范围歧义、循环引用及空条件缓存都可能使结果不完整。`stats.diagnostics` 按原因和条件记录首个不确定路径及次数。`uncertain` 统计无法判断的路径，`dependent` 统计受祖先剪枝影响而未返回的命中。范围错误可能在检查路径前发生。
-- Check `membership.complete()` and `issues` even for an empty result. Missing references, ambiguous scopes, cycles and zero-condition caches can leave a result incomplete. `stats.diagnostics` groups uncertain evaluations by reason and condition with a sample path and count. `uncertain` counts undecidable evaluations. `dependent` counts hits withheld because an ancestor might prune them. Scope errors can occur before any path is tested.
+- 先检查 `membership.complete()` 和 `issues`。缺失引用、范围歧义和循环引用都可能使结果不完整。读入时零条件搜索的结果为空，来源见 `stats.empty_searches`。`stats.diagnostics` 按原因和条件记录首个不确定路径及次数。`uncertain` 统计无法判断的路径，`dependent` 统计受祖先剪枝影响而未返回的命中。范围错误可能在检查路径前发生。
+- Check `membership.complete()` and `issues` even for an empty result. Missing references, ambiguous scopes and cycles can leave a result incomplete. Searches with no conditions have an empty result on load. Inspect `stats.empty_searches` for their sources. `stats.diagnostics` groups uncertain evaluations by reason and condition with a sample path and count. `uncertain` counts undecidable evaluations. `dependent` counts hits withheld because an ancestor might prune them. Scope errors can occur before any path is tested.
 - `stored_fields_only` 读取 84、86 的直接属性和 184 的架构字段。较宽的 `serialized_properties` 视图遇到无法解释的类别时可返回上下文缺失。可选的 `property_tree` 只按单一源模型的 84、86 属性定位范围，查看 `stats.property_scopes` 获取定位状态。`configure` 可为每个放置提供名称、文件身份和单位等上下文。`source_overrides` 只读取源场景状态，未合成 NWF 覆盖和运行时插件属性。
 - `stored_fields_only` reads direct properties on types 84 and 86 and schema fields on type 184. The broader `serialized_properties` view can report missing context for unknown categories. Optional `property_tree` scopes use types 84 and 86 from a single source model. See `stats.property_scopes` for resolution status. Supply names, file identity and units per placement via `configure`. `source_overrides` uses saved source state only. NWF overlays and live plugin properties are outside this view.
 - 任务使用 `search_timeliner_members(project, owner, task_block, options)`，按 `membership.task_groups` 查找 `membership.groups`。仅需判断一个路径时可复用 `NodeQuery::match`，按需提供该路径的 GUID 和 `NodeOverrideIndex` 结果。查询和索引借用的源数据必须保持有效且不变。
 - For tasks, call `search_timeliner_members(project, owner, task_block, options)` and follow `membership.task_groups` into `membership.groups`. For individual paths, reuse `NodeQuery::match` with the GUID and override results for that exact path when needed. Keep borrowed data alive and unchanged while using queries and indexes.
+
+**碰撞、动画和脚本中的选择 / Selections in clashes, animations and scripts**
+
+```cpp
+#include <nwd/search.hpp>
+#include <nwd/native_paths.hpp>
+
+auto result = nwd::search_block_members(project, owner, block, options);
+for (const auto& use : result.uses) {
+    const auto& group = result.groups.at(use.group);
+    if (!use.loaded) continue;
+    for (const auto& member : group.members) {
+        if (member.status != nwd::SelectionMemberStatus::resolved) continue;
+        // member.node, member.model, member.path
+    }
+}
+```
+
+`uses` 保留碰撞测试两侧（槽位 0、1）、验证项、动画选择轨道、脚本条件和动作的每次引用。自定义测试没有标准选择侧。检查 `use.item`、`kind`、`slot`，以及脚本事件或动作的 `object`。热点可经 `selection_object` 追到保存选择的球体对象。`loaded` 检查整条祖先链上的子列表替换，不代表脚本已启用。相同定位表达式和共享对象可共用一个组，成员来源保留首次解析位置。独立场景使用 `search_block_members(scene, block, options)`。
+
+`uses` preserves each reference from a clash test side (slot 0 or 1), validation item, animation selection track, script condition or action. Custom tests have no standard sides. Check `item`, `kind`, `slot` and the script event or action `object`. A hotspot can point to a selection sphere through `selection_object`. The `loaded` flag accounts for child list replacements along the ancestor chain, independently of script enablement. Equal locator expressions and shared objects can reuse a group. The group retains the first contributor. For standalone scenes use `search_block_members(scene, block, options)`.
+
+- 检查每组的 `complete()`、`issues` 和 `select_all`。表达式 `/` 保留为全选标志。旧版碰撞定位表有实际路径时优先于显式列表。开启 `options.property_tree` 后，直接引用属性树的选择通过 `property_hit` 返回属性所有者，`target` 保留表达式中的位置。
+- Check `complete()`, `issues` and `select_all` on each group. The expression `/` stays symbolic. A legacy clash locator with paths takes precedence over explicit lists. With `options.property_tree` enabled, direct property locators produce `property_hit` members for the owning paths. The `target` field preserves the expression slot.
+- NWF 的 `member.binding` 可指向 `project.saved_path_bindings`，即使缺少转换后的模型路径。对同一工程和所属节点建立一次 `auto table = nwd::nwf_native_paths(project, owner);`，再调用 `table.find_saved(member.binding)` 查询原生引用候选。候选保留重复放置。族分组记录无法证明该组的全部成员。
+- An NWF member may have a `binding` into `project.saved_path_bindings` even when a converted path is unavailable. Build `auto table = nwd::nwf_native_paths(project, owner);` once for that project and owner. Use `table.find_saved(member.binding)` to inspect native candidates including repeated placements. A family group record alone cannot establish its full membership.
+
+**旧版区域求值 / Evaluating legacy zones**
+
+`options.zone_space` 默认关闭。确认区域的坐标系后，选择 `nwd::ZoneSpace::source_model`（NWD/NWC 源模型单位）或 `project_meters`（工程世界坐标，米）。区域仿射按选定坐标系解释。对保存的点、线段和三角形执行闭合长方体测试。相交模式只需一个片段相交。完全包含要求同一路径的所有直接片段都在同一个区域内，再合并各区域的路径。查看 `zone_hit`、`stats.zones` 和组内问题。缺少引用、无效变换、旧式内联投影和无法判定的图元可能使结果不完整。产品拾取容差、运行时可见性和动态几何仍可能影响结果。
+
+`options.zone_space` defaults to disabled. Once the cuboid frame is known, choose `nwd::ZoneSpace::source_model` for NWD/NWC source units or `project_meters` for project world coordinates in meters. The cuboid affine is interpreted in that frame. The closed-box test uses stored points, line segments and triangles. Intersection needs one intersecting fragment. Containment requires every direct fragment of a path to lie inside the same zone before combining paths across zones. Inspect `zone_hit`, `stats.zones` and group issues. Missing targets, invalid transforms, legacy inline projections and undecidable primitives can leave partial results. Application pick tolerances, runtime visibility and dynamic geometry may affect the result.
 
 **任务树汇总 / Task hierarchy summaries**
 

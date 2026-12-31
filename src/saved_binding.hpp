@@ -28,7 +28,10 @@ struct SavedPathContext {
     Id node = none, model = none, path = none;
     bool project_root = false;
   };
-  Binding bind(Id block, const SavedItems &saved, Id link) const {
+  Binding bind(Id block, const SavedItems &saved, Id link,
+               Id *binding = nullptr) const {
+    if (binding)
+      *binding = none;
     if (link == none)
       return {ProductBindingStatus::empty};
     Id node = owner, model = saved.model, path = link;
@@ -36,6 +39,12 @@ struct SavedPathContext {
       if (!saved.implicit_node_map || project->nodes[owner].model != none)
         return {};
       const auto *b = saved_path_binding(*project, owner, block, link);
+      if (b && binding) {
+        auto index =
+            static_cast<size_t>(b - project->saved_path_bindings.data());
+        require(index < none, "saved path binding index");
+        *binding = static_cast<Id>(index);
+      }
       if (!b || b->status == ProductBindingStatus::unresolved)
         return {};
       if (b->status == ProductBindingStatus::empty)
@@ -51,7 +60,8 @@ struct SavedPathContext {
       return {};
     }
     const auto *s = target(node);
-    if (!s || model >= s->models.size() || path >= s->models[model].paths.size())
+    if (!s || model >= s->models.size() ||
+        path >= s->models[model].paths.size())
       return {};
     return {ProductBindingStatus::resolved, node, model, path};
   }

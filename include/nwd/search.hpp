@@ -162,6 +162,15 @@ struct SelectionSearchDiagnostic {
   NodeMatchResult result;
   uint64_t count = 0;
 };
+// Evaluate the serialized cuboid against stored triangle/line strips and
+// points. Choose a frame explicitly. Project meters use project_world_matrix,
+// including placement. Source units use world_matrix on the owning NWD/NWC.
+enum class ZoneSpace { disabled, source_model, project_meters };
+struct ZoneEvaluation {
+  SavedItemLocation source;
+  ZoneSelectionResult selection; // one slot for every saved zone path
+  uint64_t paths = 0, unknown = 0, fragments = 0;
+};
 struct SelectionSearchOptions {
   NodeSearchOptions query; // schemas and source_version come from each Scene
   // Opt into direct property-tree scopes (types 84/86). Display labels
@@ -175,6 +184,7 @@ struct SelectionSearchOptions {
   // Optional per-occurrence context. Called once per target before compilation.
   std::function<void(NodeSearchOptions &, const Scene &, Id node, Id model)>
       configure;
+  ZoneSpace zone_space = ZoneSpace::disabled;
 };
 struct PropertyScopeDiagnostic {
   SavedItemLocation source;
@@ -185,6 +195,8 @@ struct SelectionSearchStats {
   std::vector<PropertyScopeDiagnostic> property_scopes;
   uint64_t evaluated = 0, uncertain = 0, pruned = 0, dependent = 0;
   std::vector<SelectionSearchDiagnostic> diagnostics;
+  std::vector<SavedItemLocation> empty_searches; // no conditions after loading
+  std::vector<ZoneEvaluation> zones;
 };
 struct SelectionSearchResult {
   SelectionMembership membership;
@@ -211,4 +223,34 @@ TimeLinerSearchResult
 search_timeliner_members(const Project &, Id owner, Id task_block,
                          const SelectionSearchOptions & = {},
                          TimeLinerEventOptions = {});
+// One row per serialized use. Two sides, repeated script slots, or distinct
+// placements never lose their identities. Groups can share a resolved locator
+// or a script object. IDs refer to the supplied block, except for member.source
+// which identifies the contributing selection when a locator is expanded.
+enum class SelectionUseKind {
+  clash_side,
+  validation,
+  animation_track,
+  script_condition,
+  script_action
+};
+struct SelectionUse {
+  SelectionUseKind kind{};
+  Id item = none, slot = none, group = none;
+  Id object = none;           // script event or action
+  Id selection_object = none; // owner of selection, e.g. sphere via hotspot
+  bool loaded = true;         // includes ancestor child-list replacement
+};
+struct BlockSearchResult {
+  std::vector<SelectionUse> uses;
+  std::vector<SelectionMembership> groups;
+  SelectionSearchStats stats;
+};
+// Enumerate clash tests (except custom tests), validation items, Animator
+// selection tracks and selection-bearing Scripter events/actions. Other item
+// types are skipped. Requires a decoded SavedItems block. No script execution.
+BlockSearchResult search_block_members(const Scene &, Id block,
+                                       const SelectionSearchOptions & = {});
+BlockSearchResult search_block_members(const Project &, Id owner, Id block,
+                                       const SelectionSearchOptions & = {});
 } // namespace nwd

@@ -29,6 +29,9 @@ struct NwfNativePaths {
   std::vector<NwfNativePath> paths; // sorted by (path,node)
   std::vector<NwfNativeUse> uses;   // implicit map links only
   std::span<const NwfNativePath> find(Id path) const noexcept;
+  // Takes SelectionMember::binding from the same unchanged Project.
+  // Requires a saved use in this owner and the shared implicit PathMap.
+  std::span<const NwfNativePath> find_saved(Id binding) const noexcept;
 };
 NwfNativePaths nwf_native_paths(const Project &, Id owner,
                                 const Options & = {});

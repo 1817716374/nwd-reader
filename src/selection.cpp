@@ -1,4 +1,6 @@
 #include "saved_binding.hpp"
+#include "zone_match.hpp"
+#include <set>
 #include <nwd/search.hpp>
 #include <map>
 #include <tuple>
@@ -178,7 +180,8 @@ struct MembershipReader {
     limits.max_work -= n;
   }
   void record(size_t size) {
-    require(limits.max_records && size < none - 1, "selection membership record limit");
+    require(limits.max_records && size < none - 1,
+            "selection membership record limit");
     --limits.max_records;
   }
   void issue(SelectionMembership &out, Issue kind, SavedItemLocation source,
@@ -188,7 +191,8 @@ struct MembershipReader {
     out.issues.push_back({kind, source, target, member, status});
   }
   void append(SelectionMembership &out, const SavedItems &saved,
-              SavedItemLocation source, Id target, Kind kind, Id slot, Id link) {
+              SavedItemLocation source, Id target, Kind kind, Id slot, Id link,
+              bool clash = false) {
     work();
     record(out.members.size());
     auto &m = out.members.emplace_back();
@@ -202,7 +206,10 @@ struct MembershipReader {
             static_cast<Id>(out.members.size() - 1));
     };
     if (kind != Kind::path) {
-      const auto *map = saved.legacy_selection_map.get();
+      const auto *map =
+          clash ? saved.embedded_path_map() : saved.legacy_selection_map.get();
+      if (clash && saved.legacy_selection_map)
+        return missing();
       if (link > uint32_t(INT32_MAX) || (map && !link && !map->kind)) {
         m.status = Status::empty;
         return;
@@ -210,13 +217,14 @@ struct MembershipReader {
       if (!map)
         return missing();
       if (!saved.implicit_node_map) {
-        if (link >= saved.legacy_selection_targets.size() ||
-            saved.legacy_selection_targets[link] == none)
+        const auto &targets =
+            clash ? saved.legacy_clash_targets : saved.legacy_selection_targets;
+        if (link >= targets.size() || targets[link] == none)
           return missing();
-        link = saved.legacy_selection_targets[link];
+        link = targets[link];
       }
     }
-    auto b = context.bind(source.block, saved, link);
+    auto b = context.bind(source.block, saved, link, &m.binding);
     if (b.status == ProductBindingStatus::unresolved)
       return missing();
     if (b.status == ProductBindingStatus::empty) {
@@ -273,15 +281,352 @@ struct MembershipReader {
       issue(out, problem.kind, problem.source, target, none,
             problem.locator_status);
   }
+  using Roots = std::map<Occurrence, std::vector<Id>>;
+  bool active_namespace(SavedItemLocation source,
+                        const SavedItems &saved) const {
+    if (!context.project)
+      return true;
+    auto &owner = context.source(context.owner);
+    return !owner.nwf || (saved.implicit_node_map &&
+                          namespace_of(data.chunks[source.block].name) ==
+                              owner.nwf->path_map_namespace);
+  }
+  void collect_roots(SelectionMembership &out, const SavedItems &saved,
+                     SavedItemLocation source, bool all, Roots &roots) {
+    if (context.project && context.source(context.owner).nwf) {
+      const auto &nodes = context.project->nodes;
+      require(nodes.size() < none, "search project node limit");
+      work(nodes.size());
+      std::vector<bool> inside(nodes.size()), has_child(nodes.size());
+      inside.at(context.owner) = true;
+      for (Id i = context.owner + 1; i < nodes.size(); ++i) {
+        const auto &n = nodes[i];
+        if (n.parent == none)
+          continue;
+        require(n.parent < i, "search project parent order");
+        if (!inside[n.parent])
+          continue;
+        inside[i] = true;
+        has_child[n.parent] = true;
+        if (n.model != none) {
+          auto &paths = roots[{i, n.model}];
+          if (all)
+            paths.push_back(0);
+        }
+      }
+      for (Id i = context.owner; i < nodes.size(); ++i)
+        if (inside[i] && !has_child[i] && nodes[i].model == none)
+          issue(out, Issue::search_scope, source);
+    } else {
+      // Collections without path links intentionally have no bound model.
+      // Resolve a symbolic "/" only within a unique chunk namespace.
+      auto id = saved.model;
+      if (id == none && !saved.implicit_node_map) {
+        auto s = context.target(context.owner);
+        if (!s || s->models.size() >= none)
+          return issue(out, Issue::search_scope, source);
+        work(s->models.size());
+        const auto name = namespace_of(data.chunks[source.block].name);
+        for (Id i = 0; i < s->models.size(); ++i)
+          if (s->models[i].name == name) {
+            if (id != none)
+              return issue(out, Issue::search_scope, source);
+            id = i;
+          }
+      }
+      if (id == none || saved.implicit_node_map ||
+          (context.project &&
+           context.project->nodes.at(context.owner).model != id))
+        return issue(out, Issue::search_scope, source);
+      auto &paths = roots[{context.owner, id}];
+      if (all)
+        paths.push_back(0);
+    }
+  }
+  std::optional<SavedItemPathIndex> zone_index;
+  std::map<const Model *, ModelIndex> fragments;
+  std::map<const Geometry *, PrimitiveView> primitives;
+  void zones(SelectionMembership &out, const SavedItems &saved,
+             SavedItemLocation source, Id target, const SavedSelection &v) {
+    work(v.item_paths.size());
+    for (auto &[a, b] : v.item_paths)
+      work(a.size() + b.size());
+    if (!zone_index) {
+      work(data.blocks.size());
+      zone_index.emplace(data, limits.max_work);
+    }
+    record(stats.zones.size());
+    auto &report = stats.zones.emplace_back();
+    report.source = source;
+    require(v.item_paths.size() <= limits.max_records,
+            "selection zone record limit");
+    limits.max_records -= v.item_paths.size();
+    report.selection = *resolve_zone_selection(
+        *zone_index, data.chunks[source.block].name, v, v.item_paths.size());
+    auto &spec = report.selection;
+    auto incomplete = [&] { issue(out, Issue::zones, source, target); };
+    if (!spec.valid_spec || !spec.contained_only)
+      return incomplete();
+    bool contained = *spec.contained_only;
+    bool missing = false;
+    std::set<std::pair<Id, Id>> seen;
+    std::vector<detail::ZoneFrame> boxes;
+    for (auto &slot : spec.slots) {
+      auto &z = slot.target;
+      if (z.status != SavedItemPathStatus::resolved) {
+        missing = true;
+        continue;
+      }
+      if (!seen.emplace(z.block, z.item).second)
+        continue;
+      auto &item =
+          std::get<SavedItems>(data.blocks.at(z.block).value).items.at(z.item);
+      if (!item.complete || !item.zone) {
+        missing = true;
+        continue;
+      }
+      if (!item.zone->shape)
+        continue;
+      if (item.zone->shape != 1 || !item.zone->cuboid) {
+        missing = true;
+        continue;
+      }
+      auto frame = detail::ZoneFrame::make(*item.zone->cuboid);
+      if (!frame) {
+        missing = true;
+        continue;
+      }
+      boxes.push_back(*frame);
+    }
+    if (missing)
+      incomplete();
+    if (boxes.empty())
+      return;
+    const bool project = search->zone_space == ZoneSpace::project_meters;
+    if ((project && !context.project) ||
+        (!project && context.project && context.source(context.owner).nwf))
+      return incomplete();
+    if (!active_namespace(source, saved))
+      return incomplete();
+    Roots roots;
+    collect_roots(out, saved, source, true, roots);
+    const size_t start = out.members.size();
+    for (auto &[where, paths] : roots) {
+      auto [node, model] = where;
+      auto *scene = context.target(node);
+      if (!scene || model >= scene->models.size()) {
+        incomplete();
+        continue;
+      }
+      auto &m = scene->models[model];
+      if (!fragments.contains(&m))
+        work(m.instances.size());
+      if (m.paths.empty() || m.missing_partition() || m.inline_projection ||
+          (!fragments.contains(&m) &&
+           std::any_of(m.instances.begin(), m.instances.end(),
+                       [](const auto &v) { return v.path == none; }))) {
+        incomplete();
+        continue;
+      }
+      size_t depth = 0;
+      if (project) {
+        bool valid = m.meters_per_unit > 0 && std::isfinite(m.meters_per_unit);
+        for (Id id = node; id != none;
+             id = context.project->nodes.at(id).parent) {
+          work();
+          auto &placement = context.project->nodes.at(id);
+          require(placement.parent == none || placement.parent < id,
+                  "zone placement order");
+          valid &= placement.placement_supported;
+          ++depth;
+        }
+        if (!valid) {
+          incomplete();
+          continue;
+        }
+      }
+      work(m.paths.size());
+      auto &index = fragments.try_emplace(&m, m).first->second;
+      auto check = [&](Id id,
+                       const detail::ZoneFrame &box) -> std::optional<bool> {
+        work(1 + depth);
+        ++report.fragments;
+        auto &ins = m.instances[id];
+        if (ins.geometry_reference == none)
+          return {};
+        auto geometry =
+            m.geometry_references.at(ins.geometry_reference).geometry;
+        if (geometry == none)
+          return {};
+        auto &g = m.geometries.at(geometry);
+        if (g.type < 94 || g.type > 96)
+          return {};
+        if (!primitives.contains(&g))
+          work(g.coordinate_indices.size() + g.strip_lengths.size() +
+               g.strip_indices.size());
+        auto &p = primitives.try_emplace(&g, g).first->second;
+        work(p.size() + p.strip_lengths().size());
+        auto mat = project ? project_world_matrix(*context.project, node, id)
+                           : world_matrix(m, ins);
+        return box.test(p, mat, contained);
+      };
+      // A single zone must accept the whole path in containment mode.
+      // Only then are the per-zone path sets combined.
+      for (Id path = 0; path < m.paths.size(); ++path) {
+        auto instances = index.instances(path);
+        if (instances.empty())
+          continue;
+        ++report.paths;
+        bool selected = false, unknown = false;
+        for (auto &box : boxes) {
+          // Containment requires all fragments. Intersection needs any one.
+          bool accepted = contained, uncertain = false;
+          for (auto id : instances) {
+            auto hit = check(id, box);
+            if (!hit)
+              uncertain = true;
+            else if (*hit != contained) {
+              accepted = *hit;
+              uncertain = false;
+              break;
+            }
+          }
+          if (uncertain) {
+            unknown = true;
+            continue;
+          }
+          if (accepted) {
+            selected = true;
+            break;
+          }
+        }
+        if (!selected) {
+          if (unknown)
+            ++report.unknown;
+          continue;
+        }
+        record(out.members.size());
+        auto slot = static_cast<Id>(out.members.size() - start);
+        auto &hit = out.members.emplace_back();
+        hit.source = source;
+        hit.target = target;
+        hit.slot = slot;
+        hit.kind = Kind::zone_hit;
+        hit.status = Status::resolved;
+        hit.node = node;
+        hit.model = model;
+        hit.path = path;
+        hit.object = path_reference(m, path);
+      }
+    }
+    if (report.unknown)
+      incomplete();
+  }
+  const Model *property_source(const Roots &roots) const {
+    const Model *result = nullptr;
+    for (auto &[where, selected] : roots) {
+      auto *scene = context.target(where.first);
+      if (!scene || where.second >= scene->models.size())
+        return nullptr;
+      auto *m = &scene->models[where.second];
+      if ((result && result != m) || m->paths.empty() ||
+          m->missing_partition() ||
+          (m->paged_metadata && !m->paged_metadata->properties_complete()))
+        return nullptr;
+      result = m;
+    }
+    return result;
+  }
+  template <class Emit>
+  bool property_paths(const Model &m, SavedItemLocation source,
+                      Occurrence where, Id part,
+                      const SelectionLocatorPath &path, Emit emit) {
+    if (!properties.contains(&m))
+      work(m.paths.size());
+    auto &index =
+        properties.try_emplace(&m, m, *search->property_tree).first->second;
+    auto found = index.resolve(path);
+    record(stats.property_scopes.size());
+    stats.property_scopes.push_back(
+        {source, part, where.first, where.second, found.status});
+    if (found.status != PropertyLocatorStatus::resolved)
+      return false;
+    work(found.records.size());
+    for (auto &row : found.records) {
+      auto owners = index.owners(row.attribute);
+      work(owners.size());
+      for (auto id : owners)
+        emit(id);
+    }
+    return true;
+  }
+  // Plain FindSelection records (Animator, Clash and TimeLiner) use the
+  // locator as the actual selection. A search instead treats it as a scope.
+  void locator_members(SelectionMembership &out, const SavedItems &saved,
+                       SavedItemLocation source,
+                       const SelectionLocator &locator) {
+    if (locator.select_all) {
+      out.select_all = true;
+      return;
+    }
+    require(locator.paths.size() < none, "selection locator size");
+    Roots roots;
+    const Model *property_model = nullptr;
+    bool initialized = false;
+    for (Id i = 0; i < locator.paths.size(); ++i) {
+      auto &part = locator.paths[i];
+      work(1 + part.parts.size());
+      if (part.root == "lcop_property_tree" && search->property_tree) {
+        if (!initialized) {
+          initialized = true;
+          if (active_namespace(source, saved)) {
+            SelectionMembership scope;
+            collect_roots(scope, saved, source, false, roots);
+            if (scope.complete())
+              property_model = property_source(roots);
+          }
+        }
+        if (!property_model) {
+          issue(out, Issue::search_scope, source, i);
+          continue;
+        }
+        Id slot = 0;
+        for (auto &[where, unused] : roots) {
+          std::set<Id> seen;
+          auto emit = [&](Id path) {
+            if (!seen.insert(path).second)
+              return;
+            record(out.members.size());
+            auto &m = out.members.emplace_back();
+            m.source = source;
+            m.target = i;
+            m.slot = slot++;
+            m.kind = Kind::property_hit;
+            m.status = Status::resolved;
+            m.node = where.first;
+            m.model = where.second;
+            m.path = path;
+            m.object = path_reference(*property_model, path);
+          };
+          if (!property_paths(*property_model, source, where, i, part, emit)) {
+            issue(out, Issue::search_scope, source, i);
+            break;
+          }
+        }
+        continue;
+      }
+      if (!sets)
+        sets.emplace(data, limits.max_work);
+      SelectionLocator single;
+      single.paths.push_back(part);
+      auto r = sets->resolve(data.chunks[source.block].name, single);
+      located_target(out, r.targets.front(), i);
+    }
+  }
   void evaluate(SelectionMembership &out, const SavedItems &saved,
                 SavedItemLocation source, const SavedSelection &v) {
-    if (context.project) {
-      const auto &owner = context.source(context.owner);
-      if (owner.nwf && (!saved.implicit_node_map ||
-                        namespace_of(data.chunks[source.block].name) !=
-                            owner.nwf->path_map_namespace))
-        return issue(out, Issue::search_scope, source);
-    }
+    if (!active_namespace(source, saved))
+      return issue(out, Issue::search_scope, source);
     if (v.search_mode < 1 || v.search_mode > 3)
       return issue(out, Issue::search_scope, source);
     SelectionMembership scope;
@@ -323,7 +668,7 @@ struct MembershipReader {
         issue(out, p.kind, p.source, none, none, p.locator_status);
       return issue(out, Issue::search_scope, source);
     }
-    std::map<Occurrence, std::vector<Id>> roots;
+    Roots roots;
     bool all = scope.select_all;
     for (auto &m : scope.members) {
       if (m.status == Status::project_root)
@@ -331,73 +676,15 @@ struct MembershipReader {
       if (m.status == Status::resolved)
         roots[{m.node, m.model}].push_back(m.path);
     }
-    if (all || !property_parts.empty()) {
-      if (context.project && context.source(context.owner).nwf) {
-        const auto &nodes = context.project->nodes;
-        require(nodes.size() < none, "search project node limit");
-        work(nodes.size());
-        std::vector<bool> inside(nodes.size()), has_child(nodes.size());
-        inside.at(context.owner) = true;
-        for (Id i = context.owner + 1; i < nodes.size(); ++i) {
-          const auto &n = nodes[i];
-          if (n.parent == none)
-            continue;
-          require(n.parent < i, "search project parent order");
-          if (!inside[n.parent])
-            continue;
-          inside[i] = true;
-          has_child[n.parent] = true;
-          if (n.model != none) {
-            auto &paths = roots[{i, n.model}];
-            if (all)
-              paths.push_back(0);
-          }
-        }
-        for (Id i = context.owner; i < nodes.size(); ++i)
-          if (inside[i] && !has_child[i] && nodes[i].model == none)
-            issue(out, Issue::search_scope, source);
-      } else {
-        // Collections without path links intentionally have no bound model.
-        // Resolve a symbolic "/" only within a unique chunk namespace.
-        auto id = saved.model;
-        if (id == none && !saved.implicit_node_map) {
-          auto s = context.target(context.owner);
-          if (!s || s->models.size() >= none)
-            return issue(out, Issue::search_scope, source);
-          work(s->models.size());
-          const auto name = namespace_of(data.chunks[source.block].name);
-          for (Id i = 0; i < s->models.size(); ++i)
-            if (s->models[i].name == name) {
-              if (id != none)
-                return issue(out, Issue::search_scope, source);
-              id = i;
-            }
-        }
-        if (id == none || saved.implicit_node_map ||
-            (context.project &&
-             context.project->nodes.at(context.owner).model != id))
-          return issue(out, Issue::search_scope, source);
-        auto &paths = roots[{context.owner, id}];
-        if (all)
-          paths.push_back(0);
-      }
-    }
-    // A per-model value label cannot prove uniqueness across unrelated
-    // source trees. Repeated placements of the same model share one index.
+    if (all || !property_parts.empty())
+      collect_roots(out, saved, source, all, roots);
     const Model *property_model = nullptr;
     if (!property_parts.empty()) {
       if (!out.complete())
         return;
-      for (const auto &[where, selected] : roots) {
-        auto s = context.target(where.first);
-        if (!s || where.second >= s->models.size())
-          return issue(out, Issue::search_scope, source);
-        auto m = &s->models[where.second];
-        if ((property_model && property_model != m) || m->missing_partition() ||
-            (m->paged_metadata && !m->paged_metadata->properties_complete()))
-          return issue(out, Issue::search_scope, source);
-        property_model = m;
-      }
+      property_model = property_source(roots);
+      if (!property_model)
+        return issue(out, Issue::search_scope, source);
     }
     for (auto &[where, selected] : roots) {
       const auto [node, model] = where;
@@ -409,30 +696,19 @@ struct MembershipReader {
       }
       if (property_model) {
         const auto &m = *property_model;
-        if (!properties.contains(&m))
-          work(m.paths.size());
-        const auto &index =
-            properties.try_emplace(&m, m, *search->property_tree).first->second;
+        work(m.paths.size());
         std::vector<bool> seen(m.paths.size());
         for (auto id : selected)
           seen.at(id) = true;
         for (Id i : property_parts) {
-          auto resolved = index.resolve(locator.paths[i]);
-          record(stats.property_scopes.size());
-          stats.property_scopes.push_back(
-              {source, i, node, model, resolved.status});
-          if (resolved.status != PropertyLocatorStatus::resolved)
+          auto add = [&](Id id) {
+            if (!seen.at(id)) {
+              selected.push_back(id);
+              seen[id] = true;
+            }
+          };
+          if (!property_paths(m, source, where, i, locator.paths[i], add))
             return issue(out, Issue::search_scope, source);
-          work(resolved.records.size());
-          for (const auto &entry : resolved.records) {
-            auto owners = index.owners(entry.attribute);
-            work(owners.size());
-            for (Id id : owners)
-              if (!seen.at(id)) {
-                selected.push_back(id);
-                seen[id] = true;
-              }
-          }
         }
       }
       auto options = search->query;
@@ -567,11 +843,20 @@ struct MembershipReader {
   }
   void paths(SelectionMembership &out, const SavedItems &saved,
              SavedItemLocation source, Id target, const SavedSelection &v) {
-    if (search && v.kind == 1 && !v.conditions.empty())
-      return find(out, saved, source, target, v);
+    if (search && v.kind == 1) {
+      if (!v.conditions.empty())
+        return find(out, saved, source, target, v);
+      // ReadContents resets the explicit selection before the nonempty
+      // condition vector can trigger FindAll. The scope is never a hit list.
+      record(stats.empty_searches.size());
+      stats.empty_searches.push_back(source);
+      return;
+    }
+    if (search && v.kind == 2 && search->zone_space != ZoneSpace::disabled)
+      return zones(out, saved, source, target, v);
     if (v.kind == 1 || v.kind == 2) {
-      // A find specification may itself have path links. They identify
-      // search scope only. A zero-condition search can return a cache.
+      // Static membership never consults a transient cache or treats a
+      // saved search scope as the final hit list.
       auto reason = v.kind == 2            ? Issue::zones
                     : v.conditions.empty() ? Issue::cache
                                            : Issue::search;
@@ -581,18 +866,24 @@ struct MembershipReader {
       return issue(out, Issue::unsupported_item, source, target);
     explicit_paths(out, saved, source, target, v);
   }
+  void legacy_paths(SelectionMembership &out, const SavedItems &saved,
+                    SavedItemLocation source, Id target,
+                    const LegacySelection &legacy, bool clash) {
+    auto add = [&](Kind kind, const auto &rows) {
+      require(rows.size() < none, "selection legacy slot limit");
+      for (Id i = 0; i < rows.size(); ++i)
+        append(out, saved, source, target, kind, i, rows[i].binding_id(),
+               clash);
+    };
+    add(Kind::nw3_path, legacy.paths);
+    add(Kind::nw3_node, legacy.node_paths);
+  }
   void explicit_paths(SelectionMembership &out, const SavedItems &saved,
                       SavedItemLocation source, Id target,
                       const SavedSelection &v) {
     const auto &legacy = saved.items[source.item].legacy_selection;
     if (legacy) {
-      auto add = [&](Kind kind, const auto &rows) {
-        require(rows.size() < none, "selection legacy slot limit");
-        for (Id i = 0; i < rows.size(); ++i)
-          append(out, saved, source, target, kind, i, rows[i].binding_id());
-      };
-      add(Kind::nw3_path, legacy->paths);
-      add(Kind::nw3_node, legacy->node_paths);
+      legacy_paths(out, saved, source, target, *legacy, false);
     } else {
       require(v.path_links.size() < none, "selection path slot limit");
       for (Id i = 0; i < v.path_links.size(); ++i)
@@ -652,16 +943,19 @@ struct MembershipReader {
       i = end[i];
     }
   }
+  void located_target(SelectionMembership &out, const SelectionTarget &t,
+                      Id i) {
+    if (t.status == SelectionTargetStatus::resolved ||
+        t.status == SelectionTargetStatus::tree_root)
+      expand(out, t.block, t.item, i);
+    else
+      issue(out, Issue::locator, {t.block, t.item}, i, none, t.status);
+  }
   void locate(SelectionMembership &out, const SelectionLocatorResult &locator) {
     out.select_all = locator.select_all;
     for (Id i = 0; i < locator.targets.size(); ++i) {
       work();
-      auto &t = locator.targets[i];
-      if (t.status == SelectionTargetStatus::resolved ||
-          t.status == SelectionTargetStatus::tree_root)
-        expand(out, t.block, t.item, i);
-      else
-        issue(out, Issue::locator, {t.block, t.item}, i, none, t.status);
+      located_target(out, locator.targets[i], i);
     }
   }
 
@@ -686,8 +980,8 @@ struct MembershipReader {
     for (Id i = 0; i < rows.size(); ++i) {
       auto &m = rows[i];
       if (root != none) {
-        if (i != root && (m.status == Status::resolved ||
-                          m.status == Status::project_root))
+        if (i != root &&
+            (m.status == Status::resolved || m.status == Status::project_root))
           m.covered_by = root;
         continue;
       }
@@ -702,7 +996,8 @@ struct MembershipReader {
           top = it->second;
           break;
         }
-        require(paths[p].parent == none || paths[p].parent < p, "selection path parent");
+        require(paths[p].parent == none || paths[p].parent < p,
+                "selection path parent");
         chain.push_back(p);
       }
       for (auto j = chain.rbegin(); j != chain.rend(); ++j) {
@@ -721,6 +1016,122 @@ struct MembershipReader {
     expand(out, block, item, none);
     cover(out);
     return out;
+  }
+  BlockSearchResult block_members(Id block) {
+    require(block < data.blocks.size(), "selection block ID");
+    auto &b = data.blocks[block];
+    auto *s = std::get_if<SavedItems>(&b.value);
+    require(s && b.status == ProductStatus::decoded,
+            "expected decoded saved items");
+    auto &items = s->items;
+    require(items.size() < none, "selection use item limit");
+    work(items.size());
+    BlockSearchResult result;
+    std::vector<bool> loaded(items.size());
+    std::map<std::string_view, Id> shared;
+    std::map<Id, Id> objects;
+    for (Id i = 0; i < items.size(); ++i) {
+      auto &item = items[i];
+      require(item.parent == none || item.parent < i, "selection use parent");
+      loaded[i] = (item.parent == none || loaded[item.parent]) &&
+                  s->in_loaded_list(item);
+      auto use = [&](SelectionUseKind kind, Id slot, const SavedSelection &sel,
+                     Id object = none, Id owner = none,
+                     const LegacySelection *legacy = nullptr,
+                     const SelectionLocator *early = nullptr) {
+        work();
+        record(result.uses.size());
+        auto &u = result.uses.emplace_back();
+        u = {kind, i, slot, none, object, owner, loaded[i]};
+        if (!item.complete) {
+          record(result.groups.size());
+          u.group = static_cast<Id>(result.groups.size());
+          issue(result.groups.emplace_back(), Issue::unavailable, {block, i});
+          return;
+        }
+        if (owner != none) {
+          if (auto it = objects.find(owner); it != objects.end()) {
+            u.group = it->second;
+            return;
+          }
+        }
+        if (!sel.locator.empty()) {
+          work(sel.locator.size());
+          if (auto it = shared.find(sel.locator); it != shared.end()) {
+            u.group = it->second;
+            return;
+          }
+        }
+        record(result.groups.size());
+        u.group = static_cast<Id>(result.groups.size());
+        auto &g = result.groups.emplace_back();
+        if (owner != none)
+          objects.emplace(owner, u.group);
+        if (!sel.locator.empty())
+          shared.emplace(sel.locator, u.group);
+        if (early || !sel.locator.empty()) {
+          if (early)
+            locator_members(g, *s, {block, i}, *early);
+          else
+            locator_members(
+                g, *s, {block, i},
+                parse_selection_locator(sel.locator, limits.max_work));
+        } else if (legacy)
+          legacy_paths(g, *s, {block, i}, none, *legacy, true);
+        else
+          explicit_paths(g, *s, {block, i}, none, sel);
+        cover(g);
+      };
+      using U = SelectionUseKind;
+      if (auto *test = std::get_if<ClashTest>(&item.clash);
+          test && test->type != 4) {
+        auto *old = test->legacy_options.get();
+        for (Id j = 0; j < 2; ++j) {
+          const auto *loc = old && !old->locators[j].paths.empty()
+                                ? &old->locators[j]
+                                : nullptr;
+          const auto *legacy =
+              old && data.version < 36 ? &old->selections[j] : nullptr;
+          use(U::clash_side, j, test->selections[j], none, none, legacy, loc);
+        }
+      }
+      if ((item.type == 37 || item.type == 58) && item.selection)
+        use(item.type == 37 ? U::animation_track : U::validation, none,
+            *item.selection);
+      if (!item.script)
+        continue;
+      auto script = [&](U kind, Id slot, Id id) {
+        if (id == none)
+          return;
+        auto *a = animation_object(s->objects, id);
+        if (!a)
+          return;
+        if (auto *h = std::get_if<AnimationHotspotRecord>(&a->value)) {
+          if (h->hotspot.object == none)
+            return;
+          require(h->hotspot.graph == 0, "script hotspot graph");
+          a = animation_object(s->objects, h->hotspot.object);
+          if (!a)
+            return;
+        }
+        std::visit(
+            [&](const auto &v) {
+              if constexpr (requires { v.selection; })
+                use(kind, slot, v.selection, id, a->owner);
+            },
+            a->value);
+      };
+      auto &sc = *item.script;
+      require(sc.conditions.size() < none && sc.actions.size() < none,
+              "script use limit");
+      work(sc.conditions.size() + sc.actions.size());
+      for (Id j = 0; j < sc.conditions.size(); ++j)
+        script(U::script_condition, j, sc.conditions[j].event);
+      for (Id j = 0; j < sc.actions.size(); ++j)
+        script(U::script_action, j, sc.actions[j]);
+    }
+    result.stats = std::move(stats);
+    return result;
   }
   TimeLinerMembership tasks(Id block, TimeLinerEventOptions options) {
     TimeLinerMembership out;
@@ -747,12 +1158,23 @@ struct MembershipReader {
       const auto &task = std::get<TimeLinerTask>(saved.items[item].timeliner);
       if (row.form == Form::locator) {
         shared[row.locator] = id;
-        locate(group, ev.selections[row.locator]);
-      } else if (row.form == Form::legacy_cache) {
+        if (search && search->property_tree && task.find_selection &&
+            task.find_selection->locator.find("lcop_property_tree") !=
+                std::string::npos) {
+          auto &text = task.find_selection->locator;
+          work(text.size());
+          locator_members(group, saved, {block, item},
+                          parse_selection_locator(text, limits.max_work));
+        } else
+          locate(group, ev.selections[row.locator]);
+      } else if (row.form == Form::legacy_cache &&
+                 (!search || !task.implicit_selection ||
+                  task.implicit_selection->kind != 1)) {
         issue(group, Issue::cache, {block, item});
       } else {
-        const auto &selection = task.implicit_selection ? *task.implicit_selection
-                                                        : *task.find_selection;
+        const auto &selection = task.implicit_selection
+                                    ? *task.implicit_selection
+                                    : *task.find_selection;
         paths(group, saved, {block, item}, none, selection);
       }
       cover(group);
@@ -771,13 +1193,13 @@ SelectionMembership selection_members(const Project &p, Id owner, Id block,
   return MembershipReader({nullptr, &p, owner}, limits).single(block, item);
 }
 TimeLinerMembership timeliner_members(const Scene &s, Id block,
-                                     TimeLinerEventOptions options,
-                                     SelectionMemberLimits limits) {
+                                      TimeLinerEventOptions options,
+                                      SelectionMemberLimits limits) {
   return MembershipReader({&s}, limits).tasks(block, options);
 }
 TimeLinerMembership timeliner_members(const Project &p, Id owner, Id block,
-                                     TimeLinerEventOptions options,
-                                     SelectionMemberLimits limits) {
+                                      TimeLinerEventOptions options,
+                                      SelectionMemberLimits limits) {
   return MembershipReader({nullptr, &p, owner}, limits).tasks(block, options);
 }
 
@@ -807,5 +1229,17 @@ TimeLinerSearchResult search_timeliner_members(const Project &p, Id owner,
   MembershipReader reader({nullptr, &p, owner}, o.limits);
   reader.search = &o;
   return {reader.tasks(task, std::move(events)), std::move(reader.stats)};
+}
+BlockSearchResult search_block_members(const Scene &s, Id block,
+                                       const SelectionSearchOptions &o) {
+  MembershipReader reader({&s}, o.limits);
+  reader.search = &o;
+  return reader.block_members(block);
+}
+BlockSearchResult search_block_members(const Project &p, Id owner, Id block,
+                                       const SelectionSearchOptions &o) {
+  MembershipReader reader({nullptr, &p, owner}, o.limits);
+  reader.search = &o;
+  return reader.block_members(block);
 }
 } // namespace nwd

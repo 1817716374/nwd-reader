@@ -184,6 +184,19 @@ std::span<const NwfNativePath> NwfNativePaths::find(Id path) const noexcept {
                        [](Id key, const auto &a) { return key < a.path; });
   return {first, last};
 }
+std::span<const NwfNativePath>
+NwfNativePaths::find_saved(Id binding) const noexcept {
+  // collect_uses appends saved bindings in Project index order, then other
+  // kinds. Link numbers alone can collide with block-local path tables.
+  auto it = std::lower_bound(
+      uses.begin(), uses.end(), binding, [](const NwfNativeUse &u, Id i) {
+        return u.kind == NwfNativeUse::Kind::saved && u.binding < i;
+      });
+  if (binding == none || it == uses.end() ||
+      it->kind != NwfNativeUse::Kind::saved || it->binding != binding)
+    return {};
+  return find(it->path);
+}
 NwfNativePaths nwf_native_paths(const Project &p, Id owner,
                                 const Options &opts) {
   const auto &source = p.sources.at(p.nodes.at(owner).source);

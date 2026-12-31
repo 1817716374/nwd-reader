@@ -68,14 +68,22 @@ public:
   // reference. Use attribute_value(*uv(), slot) etc. with the same slot as
   // position().
   template <class F> void visit(F &&emit) const {
+    visit_while([&](const PrimitiveElement &e) {
+      emit(e);
+      return true;
+    });
+  }
+  // Stop immediately when emit returns false. Returns true on exhaustion.
+  template <class F> bool visit_while(F &&emit) const {
     PrimitiveElement e;
     if (type_ == 96) {
       e.size = 1;
       for (Id i = 0; i < count_; ++i) {
         e.ordinal = e.offset = e.slots[0] = i;
-        emit(std::as_const(e));
+        if (!emit(std::as_const(e)))
+          return false;
       }
-      return;
+      return true;
     }
     const bool triangles = type_ == 94;
     e.size = triangles ? 3 : 2;
@@ -101,10 +109,12 @@ public:
           e.repeated_position_index |=
               positions_[a] == positions_[c] || positions_[b] == positions_[c];
         }
-        emit(std::as_const(e));
+        if (!emit(std::as_const(e)))
+          return false;
       }
       base += length;
     }
+    return true;
   }
 };
 
