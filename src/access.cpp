@@ -640,6 +640,11 @@ const Object &resolve_object(const Model &m, Reference r) {
 Reference path_reference(const Model &m, Id path) {
   detail::require(path < m.paths.size(), "path outside hierarchy");
   if (path == 0) {
+    if (m.missing_partition()) {
+      detail::require(m.hierarchy_root_alias != none,
+                      "missing hierarchy alias");
+      return {m.hierarchy_graph, m.hierarchy_root_alias};
+    }
     detail::require(!m.graphs.empty() && !m.graphs[0].roots.empty(),
                     "missing partition root");
     return {0, m.graphs[0].roots[0]};

@@ -253,6 +253,10 @@ void bind_fragment_ordinals(Model &model, LegacyFragmentTable &table,
     require(ordinal < table.ordinals.size(), "fragment ordinal outside table");
     const auto &entry = table.ordinals[ordinal];
     require(entry.count, "fragment ordinal has no matching geometry path");
+  }
+  // Do not rewrite raw ordinals until every binding has been validated.
+  for (size_t i = 0; i < model.instances.size(); ++i) {
+    const auto &entry = table.ordinals[table.instance_ordinals[i]];
     model.instances[i].path = table.path_candidates[entry.offset];
   }
   table.hierarchy_loaded = true;

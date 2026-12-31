@@ -273,6 +273,8 @@ bool detail::match_path_fields(const NwfPath &p, const Model &m, Id id,
                                const ModelIndex &model_index,
                                bool legacy_fragments, uint32_t ignore_fields,
                                uint32_t exact_attributes) {
+  if (!id && m.missing_partition())
+    return false;
   const auto flags = p.flags & ~ignore_fields;
   auto ref = path_reference(m, id);
   const auto &o = resolve_object(m, ref);
@@ -329,8 +331,14 @@ bool detail::match_path_fields(const NwfPath &p, const Model &m, Id id,
     // attribute of each requested kind, in node attribute order.
     auto pending = (flags | exact_attributes) & (8u | 128u);
     for (auto r : o.attributes) {
-      if (r.object == none)
+      if (r.object == none) {
+        if (m.paged_metadata && r.graph >= 2 &&
+            r.graph - 2 < m.paged_metadata->pages.size() &&
+            m.paged_metadata->pages[r.graph - 2].status !=
+                PropertyPage::Status::decoded)
+          return false;
         continue;
+      }
       const auto &a = resolve_object(m, r);
       const auto attributes = a.flags >> 24;
       if ((pending & 8) && (attributes & 1) &&

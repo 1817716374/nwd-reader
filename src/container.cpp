@@ -759,16 +759,43 @@ Scene Document::read_scene_impl(std::optional<std::string_view> selected) const 
                             impl_->options, &*geometry_context);
           out.parsed_chunks[*shared_page] = true;
         }
-        if (has_partition && has_hierarchy) {
-          read_metadata(m, impl_->file, out.chunks, version(), impl_->options,
-                        out.parsed_chunks, &*geometry_context, out.schemas,
-                        legacy.get());
+        if (has_hierarchy) {
+          try {
+            read_metadata(m, impl_->file, out.chunks, version(), impl_->options,
+                          out.parsed_chunks, &*geometry_context, out.schemas,
+                          legacy.get(), !has_partition);
+          } catch (const Error &error) {
+            if (has_partition)
+              throw;
+            // Keep geometry and the raw fragment ordinals when the independent
+            // hierarchy cannot be verified. No chunk has been committed yet.
+            m.graphs.clear();
+            m.paths.clear();
+            m.property_attribute_count = 0;
+            m.hierarchy_root_alias = none;
+            if (legacy) {
+              legacy->node_offsets.clear();
+              legacy->nodes.clear();
+              legacy->ordinals.clear();
+              legacy->path_candidates.clear();
+              legacy->run_paths_present = false;
+            }
+            out.warnings.push_back(
+                m.name + ": missing LcOpNwdPartition, hierarchy unavailable: " +
+                error.what());
+          }
+          if (m.missing_partition())
+            out.warnings.push_back(m.name +
+                                   ": missing LcOpNwdPartition, hierarchy "
+                                   "loaded without partition fields or units");
+          if (m.paged_metadata && !m.paged_metadata->properties_complete())
+            out.warnings.push_back(
+                m.name +
+                ": incomplete LcOaPartitionProps, unavailable slots: " +
+                std::to_string(m.paged_metadata->unavailable_slots));
           for (Id schema : m.schema_references)
             require(schema == none || schema < out.schemas.size(),
                     "partition schema reference outside global table");
-          for (auto &instance : m.instances)
-            require(instance.path < m.paths.size(),
-                    "instance path outside logical hierarchy");
         } else {
           // The partition has its own object table. Keep usable geometry
           // even if this independently recoverable block is malformed.

@@ -467,7 +467,8 @@ void read_metadata(Model &, std::span<const uint8_t>,
                    const std::vector<Chunk> &, uint32_t, const Options &,
                    std::vector<bool> &, const GeometryStreamContext * = nullptr,
                    std::span<const SchemaDefinition> = {},
-                   LegacyFragmentTable * = nullptr);
+                   LegacyFragmentTable * = nullptr,
+                   bool missing_partition = false);
 template <class F> bool material_groups(const Object &o, F accept) {
   if (o.integers.empty())
     return false;

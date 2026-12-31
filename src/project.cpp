@@ -69,6 +69,14 @@ Matrix affine(std::span<const double> a) {
 }
 const Object *base_attribute(const Model &m, Id path = 0) {
   for (auto ref : path_object(m, path).attributes) {
+    if (ref.object == none) {
+      detail::require(!m.paged_metadata || ref.graph < 2 ||
+                          (ref.graph - 2 < m.paged_metadata->pages.size() &&
+                           m.paged_metadata->pages[ref.graph - 2].status ==
+                               PropertyPage::Status::decoded),
+                      "base transform needs an unavailable property page");
+      continue;
+    }
     const auto &o = resolve_object(m, ref);
     if (o.type >= 38 && o.type <= 41)
       return &o;
@@ -1392,6 +1400,11 @@ class Loader {
       s.scene = std::make_shared<Scene>(
           selected ? d.read_scene_sheet(*selected) : d.read_scene());
     }
+    if (s.scene)
+      for (const auto &model : s.scene->models)
+        if (model.missing_partition() ||
+            (model.paged_metadata && !model.paged_metadata->properties_complete()))
+          out.complete = false;
     if (options.reader.products) {
       if (entry.first != none)
         s.products = out.sources[entry.first].products;
@@ -1507,6 +1520,8 @@ class Loader {
     if (!source.scene)
       return nullptr;
     const auto &candidate_model = source.scene->models.at(node.model);
+    if (!path_id && candidate_model.missing_partition())
+      return nullptr;
     const auto slot = node_guid_index(path_object(candidate_model, path_id));
     if (!slot || !*slot)
       return nullptr;
@@ -2036,6 +2051,10 @@ class Loader {
       ++child_count.at(data.paths[i].parent);
     for (auto &[node, by_guid] : anchors) {
       const auto &m = model(node);
+      // Missing attributes could conceal a conflicting entity or material.
+      if (m.missing_partition() ||
+          (m.paged_metadata && !m.paged_metadata->properties_complete()))
+        continue;
       const auto &index = *indices.at(node);
       PathFrames frames;
       recovery_budget(m.paths.size());
@@ -4457,6 +4476,7 @@ Matrix nwf_transform_matrix(const NwfTransformOverride &t) {
 }
 double detail::grid_unit_meters(uint32_t units) { return unit(units); }
 Matrix model_base_matrix(const Model &m) {
+  detail::require(!m.missing_partition(), "missing model base partition");
   return attribute_matrix(base_attribute(m));
 }
 detail::ReferenceUnitTransform

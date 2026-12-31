@@ -51,6 +51,9 @@ struct Options {
   // Optional known registration table for empty cache classes 87/186/187.
   // Leave unset when the writer's class table is unknown.
   std::optional<MetadataRegistry> cache_node_registry;
+  // Keep independently decoded pages and the logical hierarchy when
+  // property data is missing or corrupt. Strict by default.
+  bool recover_property_pages = false;
 };
 struct Chunk {
   std::string name;
@@ -3125,6 +3128,30 @@ struct FragmentSource {
   Id position = none;   // serialized position, including nulls across arrays
   Id array = 0, index = none; // zero-based array and position within it
 };
+// One entry per logical page declared by the hierarchy. Page i owns
+// graph 2+i even if its payload cannot be read.
+struct PropertyPage {
+  enum class Status { unavailable, decoded, unsupported, failed };
+  Id count = 0; // attribute slots, including nulls and repeated references
+  uint64_t offset = 0, compressed_bytes = 0, decoded_bytes = 0;
+  Status status = Status::unavailable;
+  std::string diagnostic;
+};
+struct PagedMetadata {
+  Id hierarchy_block = none, properties_block = none;
+  uint32_t root_wire_id = 0; // original hierarchy object number
+  std::optional<uint32_t> run_paths_word; // stored from version 30
+  std::optional<uint32_t> property_prefix; // raw four-byte prefix, not a count
+  std::vector<PropertyPage> pages;
+  bool missing_partition = false;
+  uint64_t unavailable_slots = 0;
+  uint32_t failed_pages = 0;
+  std::string property_diagnostic; // missing or invalid page directory
+  bool properties_complete() const noexcept {
+    return property_diagnostic.empty() && unavailable_slots == 0 &&
+           failed_pages == 0;
+  }
+};
 struct Model {
   std::string name;
   std::vector<Id> schema_references; // Scene.schemas indices; none for null
@@ -3168,6 +3195,12 @@ struct Model {
   // entries have positions but no corresponding instance.
   std::optional<FragmentSource> fragment_source(Id instance) const;
   std::optional<Id> instance_at_fragment_position(Id position) const;
+  // Present after decoding a separate logical hierarchy, including partial
+  // metadata. With no partition, path 0 names only the hierarchy root slot.
+  std::shared_ptr<const PagedMetadata> paged_metadata;
+  bool missing_partition() const noexcept {
+    return paged_metadata && paged_metadata->missing_partition;
+  }
 };
 constexpr FragmentFlags fragment_flags(const Model &model, const Instance &i) {
   return fragment_flags(i.flags, model.fragment_version);
@@ -6311,8 +6344,8 @@ struct LogicalPathBounds {
 std::vector<LogicalPathBounds> logical_bounds(const Model &, const ModelIndex &);
 // References point into the model. No string/property materialization occurs.
 const Object &path_object(const Model &model, Id path);
-Reference path_reference(const Model &model,
-                         Id path); // root resolves to partition graph
+// Path zero resolves to the hierarchy alias when missing_partition() is true.
+Reference path_reference(const Model &model, Id path);
 const Object &resolve_object(const Model &model, Reference reference);
 std::string_view resolve_string(const ObjectGraph &graph, Id string);
 
@@ -6347,7 +6380,8 @@ enum class NodeGuidStatus {
   unavailable_store,
   ambiguous_store,
   index_out_of_range,
-  detached_index // positive index but no logical path to a store
+  detached_index, // positive index but no logical path to a store
+  missing_partition // root alias without a serialized partition
 };
 struct NodeGuidResult {
   NodeGuidStatus status = NodeGuidStatus::no_index;

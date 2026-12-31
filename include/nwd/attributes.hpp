@@ -44,8 +44,25 @@ struct PropertyPageStatus {
   Id first_graph = none, last_graph = none;
   size_t slots = 0, missing = 0, non_attributes = 0, unverified = 0;
   bool split = false;
+  size_t unavailable = 0; // subset of missing whose pages could not be read
 };
 PropertyPageStatus property_page_status(const Model &, Id owner);
+// One position in the page root array. owner is an object ID in graph 1,
+// attribute indexes that object's attributes (including inline entries).
+struct PropertySlot {
+  Id owner = none, attribute = none;
+};
+// Built on demand. Shared paths do not repeat slots. Serialized nulls,
+// duplicate roots and unavailable pages retain their original positions.
+class PropertySlotIndex {
+  std::vector<PropertySlot> slots_;
+  std::vector<size_t> offsets_;
+
+public:
+  explicit PropertySlotIndex(const Model &, uint64_t max_slots = 20000000);
+  std::span<const PropertySlot> slots(Id graph) const &;
+  std::span<const PropertySlot> slots(Id) const && = delete;
+};
 // Each entry is a distinct type-92 object in one model. A matching block
 // has the same publication body, not necessarily the same owner or header.
 struct PublicationRecord {

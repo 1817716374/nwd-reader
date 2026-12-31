@@ -39,7 +39,10 @@ NodePathIndex::NodePathIndex(const Model &model) : model_(&model) {
   require(n < none, "node path index object limit");
   if (model.hierarchy_root_alias != none) {
     const Reference alias{model.hierarchy_graph, model.hierarchy_root_alias};
-    require(alias.graph != root_.graph && resolve_object(model, alias).type == 32,
+    require((model.missing_partition()
+                 ? alias.graph == root_.graph && alias.object == root_.object
+                 : alias.graph != root_.graph) &&
+                resolve_object(model, alias).type == 32,
             "invalid hierarchy root alias");
   }
   // Keep the one partition root out of the child table. Count, prefix sum
@@ -145,8 +148,10 @@ NodeGuidIndex::NodeGuidIndex(const Scene &scene) {
 NodeGuidResult NodeGuidIndex::resolve(Id model, Id path) const {
   detail::require(impl_ && model < impl_->bindings.size(),
                   "GUID model outside scene");
-  const auto index =
-      node_guid_index(path_object(impl_->scene->models[model], path));
+  const auto &source = impl_->scene->models[model];
+  if (!path && source.missing_partition())
+    return {NodeGuidStatus::missing_partition};
+  const auto index = node_guid_index(path_object(source, path));
   detail::require(index.has_value(), "GUID path does not name a node");
   NodeGuidResult result;
   result.index = *index;

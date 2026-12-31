@@ -1699,7 +1699,9 @@ public:
         plot(o, index);
         break;
       }
-      r.fail("unsupported metadata type " + std::to_string(o.type));
+      throw UnsupportedLayout(r.label + " @ " + std::to_string(r.pos) +
+                              ": unsupported metadata type " +
+                              std::to_string(o.type));
     }
     graph.objects[index] = std::move(o);
     return index;
@@ -1737,7 +1739,7 @@ public:
     return id;
   }
   std::vector<uint32_t> hierarchy(LegacyFragmentTable *legacy,
-                                  bool &run_paths) {
+                                  bool &run_paths, PagedMetadata &layout) {
     std::vector<uint32_t> pages;
     if (version >= 43) {
       const auto size = count();
@@ -1749,6 +1751,7 @@ public:
     auto rootid = r.u32();
     require(rootid >= 100 && rootid < options.max_objects,
             "invalid hierarchy root");
+    layout.root_wire_id = rootid;
     ids.resize(rootid + 1, none);
     ids[rootid] = 0;
     graph.objects.emplace_back();
@@ -1777,7 +1780,8 @@ public:
         legacy->node_offsets.push_back(static_cast<uint32_t>(end));
       }
     } else if (version >= 30) {
-      run_paths = r.u32() != 0;
+      layout.run_paths_word = r.u32();
+      run_paths = *layout.run_paths_word != 0;
     }
     if (legacy)
       legacy->run_paths_present = run_paths;
@@ -1898,16 +1902,23 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
                    const Options &options, std::vector<bool> &parsed,
                    const GeometryStreamContext *context,
                    std::span<const SchemaDefinition> schemas,
-                   LegacyFragmentTable *legacy) {
+                   LegacyFragmentTable *legacy, bool missing_partition) {
   if (version < 28)
     throw UnsupportedLayout("inline model requires legacy container loading");
-  auto find = [&](const std::string &suffix) -> const Chunk & {
-    for (auto &c : chunks)
-      if (c.name == (model.name.empty() ? "" : model.name + "\\") + suffix) {
-        parsed[static_cast<size_t>(&c - chunks.data())] = true;
-        return c;
+  require(chunks.size() == parsed.size() && chunks.size() < none,
+          "metadata directory size");
+  const auto prefix = model.name.empty() ? std::string{} : model.name + "\\";
+  auto find = [&](const std::string &suffix) {
+    const auto name = prefix + suffix;
+    Id id = none;
+    for (Id i = 0; i < chunks.size(); ++i)
+      if (chunks[i].name == name) {
+        require(id == none, "ambiguous metadata chunk " + suffix);
+        id = i;
       }
-    throw Error("missing metadata chunk " + suffix);
+    require(id != none, "missing metadata chunk " + suffix);
+    require(chunks[id].flags == 1, "unsupported metadata encoding");
+    return id;
   };
   auto raw_chunk = [&](const Chunk &chunk) {
     auto blocks = chunk_blocks(file, chunk, options);
@@ -1922,7 +1933,6 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
       data.insert(data.end(), b.begin(), b.end());
     return data;
   };
-  auto raw = [&](const std::string &suffix) { return raw_chunk(find(suffix)); };
   // The container reads the independent shared table first. Its presence
   // selects shared links even if the table contains zero roots.
   // Attribute GeomRefs use this model's page table. The graph IDs in
@@ -1933,73 +1943,124 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
   local.schemas = schemas;
   local.geometry_record_count = static_cast<uint32_t>(model.geometries.size());
   model.graphs.resize(2);
-  auto part = raw("LcOpNwdPartition");
-  read_partition(model, part, version, options, &local, schemas);
-  auto hierarchy = raw("LcOpNwdLogicalHierarchy");
+  auto layout = std::make_shared<PagedMetadata>();
+  layout->missing_partition = missing_partition;
+  Id partition_block = none;
+  if (!missing_partition) {
+    partition_block = find("LcOpNwdPartition");
+    auto part = raw_chunk(chunks[partition_block]);
+    read_partition(model, part, version, options, &local, schemas);
+  }
+  layout->hierarchy_block = find("LcOpNwdLogicalHierarchy");
+  auto hierarchy = raw_chunk(chunks[layout->hierarchy_block]);
   bool run_paths = false;
   auto counts = GraphReader(hierarchy, model.graphs[1], 1, version, options,
                             false, &local, nullptr, schemas)
-                    .hierarchy(legacy, run_paths);
+                    .hierarchy(legacy, run_paths, *layout);
   // GraphReader::hierarchy reserves slot zero for the partition wire ID.
   model.hierarchy_root_alias = 0;
   require(run_paths || model.instances.empty(),
           "fragments require a populated run path table");
-  if (!counts.empty()) {
-    auto &chunk = find("LcOaPartitionProps");
-    require(chunk.index_bytes && chunk.prefix_bytes,
-            "missing property block index");
-    auto index =
-        inflate_one(file.subspan(chunk.offset + chunk.size - chunk.index_bytes,
-                                 chunk.index_bytes),
-                    options.max_decoded_chunk);
+  require(counts.size() <= none - 2 && counts.size() <= options.max_objects &&
+              counts.size() <= options.max_decoded_chunk /
+                                   (sizeof(ObjectGraph) + sizeof(PropertyPage)),
+          "property graph limit");
+  uint64_t expected = 0;
+  for (auto n : counts) {
+    require(n <= options.max_objects - expected, "property slot limit");
+    expected += n;
+  }
+  // Validate the independent index before accepting any page extents.
+  const auto properties = prefix + "LcOaPartitionProps";
+  auto prepare_pages = [&] {
+    layout->pages.resize(counts.size());
+    for (size_t i = 0; i < counts.size(); ++i)
+      layout->pages[i].count = counts[i];
+  };
+  auto directory = [&] {
+    for (Id i = 0; i < chunks.size(); ++i) {
+      if (chunks[i].name != properties)
+        continue;
+      require(layout->properties_block == none, "ambiguous property directory");
+      layout->properties_block = i;
+    }
+    if (layout->properties_block == none) {
+      require(counts.empty(), "missing metadata chunk LcOaPartitionProps");
+      return;
+    }
+    const auto &chunk = chunks[layout->properties_block];
+    require(chunk.flags == 1 && chunk.prefix_bytes == 4 && chunk.index_bytes &&
+                uint64_t(chunk.prefix_bytes) + chunk.index_bytes <= chunk.size,
+            "invalid property page envelope");
+    Cursor pre(file.subspan(chunk.offset, chunk.prefix_bytes));
+    layout->property_prefix = pre.u32();
+    if (counts.empty())
+      require(*layout->property_prefix == 0, "empty property page prefix");
+    const auto end = chunk.offset + chunk.size - chunk.index_bytes;
+    auto index = inflate_one(file.subspan(end, chunk.index_bytes),
+                             options.max_decoded_chunk);
+    require(index.consumed == chunk.index_bytes, "property index extent");
     Cursor r(index.bytes, "property page index");
     require(r.u32() == counts.size(), "property page count mismatch");
-    std::vector<uint32_t> sizes(counts.size());
-    uint64_t total = 0;
-    for (auto &size : sizes) {
-      size = r.u32();
-      total += size;
+    uint64_t at = chunk.offset + chunk.prefix_bytes;
+    for (size_t i = 0; i < counts.size(); ++i) {
+      const auto size = r.u32();
+      require(size <= end - at, "property page outside chunk");
+      at += size;
     }
     r.exact();
-    require(total + chunk.prefix_bytes + chunk.index_bytes == chunk.size,
-            "property compressed lengths mismatch");
-    std::vector<uint64_t> offsets(sizes.size() + 1);
-    offsets[0] = chunk.offset + chunk.prefix_bytes;
-    for (size_t i = 0; i < sizes.size(); ++i)
-      offsets[i + 1] = offsets[i] + sizes[i];
-    model.graphs.resize(2 + counts.size());
+    require(at == end, "property compressed lengths mismatch");
+    prepare_pages();
+    r.pos = 4;
+    at = chunk.offset + chunk.prefix_bytes;
+    for (auto &page : layout->pages) {
+      page.offset = at;
+      page.compressed_bytes = r.u32();
+      at += page.compressed_bytes;
+    }
+  };
+  try {
+    directory();
+  } catch (const Error &error) {
+    if (!options.recover_property_pages)
+      throw;
+    prepare_pages();
+    layout->property_diagnostic = error.what();
+  }
+  model.graphs.resize(2 + counts.size());
+  if (layout->property_diagnostic.empty()) {
     parallel_for(counts.size(), options.threads, [&](size_t i) {
-      auto block = inflate_one(file.subspan(offsets[i], sizes[i]),
-                               options.max_decoded_chunk);
-      require(block.consumed == sizes[i], "property block compressed boundary");
-      GraphReader(block.bytes, model.graphs[2 + i], static_cast<Id>(2 + i),
-                  version, options, false, &local, nullptr, schemas)
-          .properties(counts[i]);
+      auto &page = layout->pages[i];
+      auto &g = model.graphs[2 + i];
+      try {
+        auto block =
+            inflate_one(file.subspan(page.offset, page.compressed_bytes),
+                        options.max_decoded_chunk);
+        page.decoded_bytes = block.bytes.size();
+        require(block.consumed == page.compressed_bytes,
+                "property block compressed boundary");
+        require(page.count <= block.bytes.size() / 4,
+                "truncated property roots");
+        GraphReader(block.bytes, g, static_cast<Id>(2 + i), version, options,
+                    false, &local, nullptr, schemas)
+            .properties(page.count);
+        page.status = PropertyPage::Status::decoded;
+      } catch (const Error &error) {
+        if (!options.recover_property_pages)
+          throw;
+        g = {};
+        page.status = dynamic_cast<const UnsupportedLayout *>(&error)
+                          ? PropertyPage::Status::unsupported
+                          : PropertyPage::Status::failed;
+        page.diagnostic = error.what();
+      }
     });
   }
-  if (counts.empty()) {
-    const auto name =
-        (model.name.empty() ? "" : model.name + "\\") + "LcOaPartitionProps";
-    for (size_t i = 0; i < chunks.size(); ++i) {
-      const auto &c = chunks[i];
-      if (c.name != name)
-        continue;
-      require(c.flags == 1 && c.prefix_bytes == 4 && c.index_bytes &&
-                  c.prefix_bytes + c.index_bytes == c.size,
-              "empty property page envelope");
-      Cursor prefix(file.subspan(c.offset, c.prefix_bytes));
-      require(prefix.u32() == 0, "empty property page prefix");
-      auto index =
-          inflate_one(file.subspan(c.offset + c.prefix_bytes, c.index_bytes),
-                      options.max_decoded_chunk);
-      require(index.consumed == c.index_bytes, "empty property index extent");
-      Cursor r(index.bytes);
-      require(r.u32() == 0,
-              "unexpected property pages without hierarchy references");
-      r.exact();
-      parsed[i] = true;
+  for (const auto &page : layout->pages)
+    if (page.status != PropertyPage::Status::decoded) {
+      ++layout->failed_pages;
+      layout->unavailable_slots += page.count;
     }
-  }
   auto &graph = model.graphs[1];
   size_t page = 2, slot = 0;
   // Pages follow the first forward logical occurrence of each node. A
@@ -2008,14 +2069,17 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
     for (auto &a : node.attributes) {
       if (a.object != none)
         continue;
-      while (page < model.graphs.size() &&
-             slot == model.graphs[page].roots.size()) {
+      while (page < model.graphs.size() && slot == counts[page - 2]) {
         ++page;
         slot = 0;
       }
       require(page < model.graphs.size(),
               "more attribute placeholders than property records");
-      a = {static_cast<Id>(page), model.graphs[page].roots[slot++]};
+      // Advance by the declared count even if this page failed. Later
+      // pages keep their original graph IDs and owner positions.
+      const auto &roots = model.graphs[page].roots;
+      a = {static_cast<Id>(page), roots.empty() ? none : roots[slot]};
+      ++slot;
       ++model.property_attribute_count;
     }
   };
@@ -2027,12 +2091,12 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
                                                    unsigned depth) {
     require(depth < 512 && id < graph.objects.size() && state[id] != visiting,
             "invalid/cyclic hierarchy");
-    require(model.paths.size() < options.max_objects && model.paths.size() < none,
+    require(model.paths.size() < options.max_objects &&
+                model.paths.size() < none,
             "expanded path count limit");
-    if (legacy) {
+    if (legacy || missing_partition) {
       const auto type = graph.objects[id].type;
-      require(logical_node_type(type),
-              "invalid legacy logical child type");
+      require(logical_node_type(type), "invalid logical child type");
     }
     if (state[id] == unseen)
       bind(graph.objects[id]);
@@ -2056,9 +2120,6 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
     for (Id id : graph.roots)
       walk(id, 0, 0);
   }
-  uint64_t expected = 0;
-  for (auto n : counts)
-    expected += n;
   require(expected == model.property_attribute_count,
           "unbound property page records");
   for (size_t i = 1; i < state.size(); ++i)
@@ -2067,6 +2128,16 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
         require(a.object != none, "unreachable property placeholder");
   if (legacy)
     bind_fragment_ordinals(model, *legacy, version);
+  else
+    for (const auto &instance : model.instances)
+      require(instance.path < model.paths.size(),
+              "instance path outside logical hierarchy");
+  if (partition_block != none)
+    parsed[partition_block] = true;
+  parsed[layout->hierarchy_block] = true;
+  if (layout->properties_block != none && layout->properties_complete())
+    parsed[layout->properties_block] = true;
+  model.paged_metadata = std::move(layout);
 }
 } // namespace nwd::detail
 
@@ -2160,6 +2231,64 @@ std::optional<BinaryAttribute> binary_attribute(const ObjectGraph &graph,
   return out;
 }
 
+PropertySlotIndex::PropertySlotIndex(const Model &model, uint64_t max_slots) {
+  using detail::require;
+  require(model.paged_metadata && model.hierarchy_graph == 1 &&
+              !model.paths.empty() && model.graphs.size() >= 2,
+          "property index requires a separate hierarchy");
+  const auto &pages = model.paged_metadata->pages;
+  require(pages.size() == model.graphs.size() - 2, "property graph count");
+  offsets_.reserve(pages.size() + 1);
+  offsets_.push_back(0);
+  for (const auto &page : pages) {
+    require(page.count <= max_slots - offsets_.back() &&
+                page.count <= slots_.max_size() - offsets_.back(),
+            "property index slot limit");
+    offsets_.push_back(offsets_.back() + page.count);
+  }
+  require(offsets_.back() == model.property_attribute_count,
+          "property index slot count");
+  if (!offsets_.back())
+    return;
+  slots_.reserve(offsets_.back());
+  const auto &objects = model.graphs[1].objects;
+  std::vector<bool> seen(objects.size());
+  size_t page = 0;
+  for (size_t i = 1; i < model.paths.size(); ++i) {
+    const auto owner = model.paths[i].object;
+    require(owner < objects.size(), "property index owner");
+    if (seen[owner])
+      continue;
+    seen[owner] = true;
+    const auto &attrs = objects[owner].attributes;
+    require(attrs.size() < none, "property index attribute limit");
+    for (Id j = 0; j < attrs.size(); ++j) {
+      const auto ref = attrs[j];
+      if (ref.graph == 1)
+        continue;
+      while (page < pages.size() && slots_.size() == offsets_[page + 1])
+        ++page;
+      require(page < pages.size() && ref.graph == page + 2,
+              "property index page order");
+      const auto &roots = model.graphs[ref.graph].roots;
+      if (pages[page].status == PropertyPage::Status::decoded)
+        require(roots.size() == pages[page].count &&
+                    roots[slots_.size() - offsets_[page]] == ref.object,
+                "property index root mismatch");
+      else
+        require(roots.empty() && ref.object == none,
+                "unavailable property root");
+      slots_.push_back({owner, j});
+    }
+  }
+  require(slots_.size() == offsets_.back(), "property index incomplete");
+}
+std::span<const PropertySlot> PropertySlotIndex::slots(Id graph) const & {
+  detail::require(graph >= 2 && graph - 1 < offsets_.size(),
+                  "property index graph");
+  const size_t i = graph - 2;
+  return std::span(slots_).subspan(offsets_[i], offsets_[i + 1] - offsets_[i]);
+}
 PropertyPageStatus property_page_status(const Model &model, Id owner) {
   using detail::require;
   require(!model.inline_partition && model.graphs.size() > 1 &&
@@ -2178,6 +2307,9 @@ PropertyPageStatus property_page_status(const Model &model, Id owner) {
     result.split |= a.graph != result.first_graph;
     if (a.object == none) {
       ++result.missing;
+      if (model.paged_metadata && a.graph - 2 < model.paged_metadata->pages.size() &&
+          model.paged_metadata->pages[a.graph - 2].status != PropertyPage::Status::decoded)
+        ++result.unavailable;
       continue;
     }
     const auto &objects = model.graphs[a.graph].objects;

@@ -2582,6 +2582,37 @@ void visit_binary(const nwd::Model& model, nwd::Id owner, Emit emit) {
 
 Type 88 borrows its bytes from the graph. Before wire version 5, the helper also recognizes marked type 76 text proxies and owns the decoded bytes while preserving the original text. Names borrow the graph. Copy data retained beyond the callback. Direct payloads are limited to 10 MiB. The optional fourth argument caps returned bytes and defaults to 10 MiB. Odd counts of valid hex digits and exceeded limits raise `nwd::Error`.
 
+### 独立结构树与属性页恢复 / Separate hierarchy and property page recovery
+
+读取独立逻辑树后，`model.paged_metadata` 保存层级块和属性块编号、根对象的原始编号、路径标志原值和属性块前缀。若缺少分区块，`model.missing_partition()` 返回真。路径 0 指向层级中的根占位对象。此时可沿子路径读取实例和属性，根 GUID、分区字段、单位和模型基准变换不可用。请先检查该状态，再进行单位换算或外部引用放置。
+
+After a separate hierarchy loads, `model.paged_metadata` records the chunk IDs, root wire ID, raw run-path word and property prefix. When `model.missing_partition()` is true, path zero refers to the hierarchy placeholder. Child paths, instances and attributes remain accessible. Check this flag before using the root GUID, partition fields, units or model base transform for placement.
+
+默认严格检查属性页。可在构造 `Document` 前设置 `options.recover_property_pages = true`。索引有效时，损坏或不支持的页保留原有图号和槽位。索引缺失或无效时，所有声明页均不可用，原因见 `property_diagnostic`。检查 `properties_complete()` 和各页状态后再导出。部分恢复的属性块不会标为已解析，工程标为不完整。
+
+Property pages are strict by default. Set `options.recover_property_pages = true` before constructing the `Document` to retain verified pages. A bad page keeps its graph ID and slot positions. A missing or invalid index leaves all declared pages unavailable and sets `property_diagnostic`. Check `properties_complete()` and the individual page states before exporting. Partial recovery leaves the property chunk unparsed in `Scene::parsed_chunks` and the project incomplete.
+
+```cpp
+#include <nwd/attributes.hpp>
+
+template<class Emit>
+void visit_slots(const nwd::Model& model, Emit emit) {
+    if (!model.paged_metadata) return;
+    nwd::PropertySlotIndex index(model);
+    const auto& pages = model.paged_metadata->pages;
+    for (nwd::Id i = 0; i < pages.size(); ++i) {
+        for (auto slot : index.slots(2 + i)) {
+            const auto& owner = model.graphs[1].objects[slot.owner];
+            emit(pages[i], slot, owner.attributes[slot.attribute]);
+        }
+    }
+}
+```
+
+`PropertySlotIndex` 按需建立。第 i 页对应图 2+i，`slots` 返回的视图在索引销毁时失效。页状态为 `decoded` 时，`ref.object == nwd::none` 表示文件中保存的空引用。其余状态下，该值表示内容不可用。可用 `property_page_status(model, owner).unavailable` 单独统计后者。
+
+Build `PropertySlotIndex` on demand. Page i uses graph 2+i. Spans returned by `slots` borrow the index. On a `decoded` page, `ref.object == nwd::none` denotes a serialized null. On other pages it denotes unavailable data, counted separately by `property_page_status(model, owner).unavailable`.
+
 ## 支持范围与错误处理
 
 产品数据通过 `Document::read_products()` 单独读取，也可设置 `Options.products = true`，从 `Scene.products` 或 `ProjectSource.products` 获取。它默认关闭，便于只读取模型数据的调用方控制耗时与内存。

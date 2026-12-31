@@ -84,7 +84,8 @@ auto light_key(Reference r) { return std::pair{r.graph, r.object}; }
 PartitionLightIndex::PartitionLightIndex(const Model &m, uint64_t max_records) {
   using detail::require;
   max_records = std::min<uint64_t>(max_records, none - 1);
-  if (m.graphs.empty() || m.graphs.front().roots.empty())
+  if (m.graphs.empty() ||
+      (m.graphs.front().roots.empty() && !m.missing_partition()))
     return;
   require(m.paths.size() < none, "partition path limit");
   std::map<std::pair<Id, Id>, Id> by_object;
@@ -111,7 +112,8 @@ PartitionLightIndex::PartitionLightIndex(const Model &m, uint64_t max_records) {
       partitions_[it->second].paths.push_back(path);
     }
   };
-  add({0, m.graphs.front().roots.front()}, m.paths.empty() ? none : 0);
+  if (!m.missing_partition())
+    add({0, m.graphs.front().roots.front()}, m.paths.empty() ? none : 0);
   for (Id path = 1; path < m.paths.size(); ++path) {
     auto ref = path_reference(m, path);
     if (resolve_object(m, ref).type == 32) {
@@ -181,7 +183,8 @@ std::vector<ProjectLightScope> project_light_scopes(const Project &p,
                 "light model outside scene");
         const auto &m = s.scene->models[n.model];
         ns = m.name;
-        if (!s.studio && !m.graphs.empty() && !m.graphs.front().roots.empty()) {
+        if (!s.studio && !m.graphs.empty() &&
+            (!m.graphs.front().roots.empty() || m.missing_partition())) {
           const auto &parts = scope.partitions.emplace(m, max_records);
           consume_light_records(max_records, parts.partitions().size());
           consume_light_records(max_records, parts.slots().size());
