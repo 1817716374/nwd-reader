@@ -413,6 +413,44 @@ Field offsets are relative to the record. Keep it alive while using byte views. 
 
 `geometry` extracts selected fields including bounds, lines, arcs, ellipses and some instance transforms. Check `consumed` for the extent of this projection. `rfa_path_candidates(project, owner_node, path_index)` matches the NWF reference and entity ID against each partition's primary document. Callers must resolve revision and coordinate differences. Native RFA sources lack a converted NWC partition and leave the project incomplete.
 
+#### 族图形与保存历史 / Family graphics and save history
+
+`rfa_topology(family, element)` 按需读取图形记录。它保留对象图，并提取组、显示条件、实例放置、实体、面、环、边、曲面、轮廓曲线、填充、点、折线和位图记录。对象引用指向 `graph.objects`，通过 `by_object` 的类型和索引访问对应数组。空引用为 `nwd::none`。实例的 `symbol` 是所在文档的元素编号。重复放置保留各自的变换，可按文档和符号编号共享符号几何。
+
+`rfa_topology(family, element)` reads graphics on demand. It retains the object graph and projects groups, display conditions, placements, bodies, faces, loops, edges, surfaces, profiles, fills, points, polylines and bitmap records. Object references index `graph.objects`. Use the kind and index in `by_object` to access typed arrays. Null references use `nwd::none`. An instance's `symbol` is an element ID in its document. Keep placement transforms separate when sharing symbol geometry by document and symbol ID.
+
+```cpp
+#include <nwd/rfa.hpp>
+
+void inspect_loops(const nwd::RfaData &family, const nwd::RfaElement &element) {
+    const auto topology = nwd::rfa_topology(family, element);
+    for (const auto &loop : topology.loops) {
+        if (!loop.closed_chain) continue;
+        for (auto side : loop.ordered) {
+            auto link = topology.by_object.at(side.edge);
+            const auto &edge = topology.edges.at(link.index);
+            const auto &uv = edge.endpoints[0][side.side];
+            (void)uv;
+        }
+    }
+}
+```
+
+`closed_chain` 表示边的前后链接与面、环起止标记一致。它不保证实体封闭。端点和内部采样按文件顺序保存，每个采样有两组 UV，分别对应 `faces[0]`、`faces[1]`，仅使用存在的面。保留没有环链接的边侧。检查 `unprojected_surfaces` 获取仅能通过对象图读取的面曲面引用。包围盒是文件中的值，可能超出实际可见边界。
+
+`closed_chain` verifies the edge links against the face and both loop sentinels. It does not guarantee a watertight body. Endpoints and interior samples keep their stored order. Each sample contains two UV pairs for `faces[0]` and `faces[1]`. Use only sides with a face. Sides outside loop chains are preserved. Check `unprojected_surfaces` for face surface references available only in the graph. Stored bounds can extend beyond visible geometry.
+
+| 曲面 / Surface | 参数 / Parameters |
+| --- | --- |
+| 平面 / Plane | U、V 分别沿 X、Y 基向量 / U and V along the X and Y basis vectors |
+| 圆柱面 / Cylinder | U 为弧度角，V 为轴向距离 / U is the angle in radians and V is the axial distance |
+| 旋转面 / Revolution | U 为弧度角，V 为局部 XZ 轮廓参数 / U is the angle in radians and V is the local XZ profile parameter |
+| 直纹面 / Ruled | U 分别映射到两条曲线的参数区间，V 在两者间插值，可能超出 0–1 / Map U to each profile's parameter range and interpolate between them with V, which may extend outside 0–1 |
+
+`globals` 中的 `record` 可传给 `rfa_graph`，通过 `stream` 查看源流。用相同的 `content_key` 关联嵌套文档与分区。`history` 和 `increment_table` 保留创建记录及保存增量。主文档中，`rfa_element_guid` 根据连续且没有重排的创建记录和原始元素编号推导候选 GUID。`rfa_path_candidates` 的 `guid_match` 有匹配、不匹配、无法判断三种情况。此值不能单独确定分区修订。
+
+Pass a `globals` entry's `record` to `rfa_graph` and use `stream` to identify its source. Match nested documents to partition documents by `content_key`. Read creation episodes and save increments through `history` and `increment_table`. For the primary document, `rfa_element_guid` derives a candidate GUID from the original element ID and a contiguous, unpermuted episode sequence. The optional `guid_match` returned by `rfa_path_candidates` distinguishes matches, mismatches and unavailable comparisons. It cannot select a partition revision by itself.
+
 ### FBX 几何与引用 / FBX geometry and references
 
 包含 [nwd/fbx.hpp](include/nwd/fbx.hpp) 后，可直接构造 `nwd::FbxData(file, options)`，也可从 `load_project()` 返回的 `ProjectSource::fbx` 读取。NWF 的多次引用共享同一文件的 FBX 数据，各自保留引用节点。优先级仍遵循工程的重映射和 NWC 缓存规则。`resolve_external_geometry = false` 会关闭 NWF 中直接引用的 FBX 加载。原生 FBX 源的 `scene` 和 `nwf` 均为空，文件版本见 `fbx->version`。字符串和数组视图要求源对象保持存活。

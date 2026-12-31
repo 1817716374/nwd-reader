@@ -343,10 +343,145 @@ struct Records {
     }
     check(c.u() == none, "RFA identifier source pointer");
     expect(c.u16(), "IdentifierSource", 1);
-    c.u();
-    c.u();
-    c.read(1);
+    c.u();     // IdentifierSource::m_last
+    c.read(1); // ElemTable::m_bExpandAllOnLoad
     check(!c.left(), "extra RFA element table fields");
+  }
+  void history(View data, RfaGlobalRecord &global) {
+    Cursor c{data};
+    expect(c.u16(), "DocumentHistory", 12);
+    check(c.u() == 1 && !c.u() && !c.u(), "unsupported RFA embedded history");
+    RfaHistory h{};
+    h.next_sequence = c.u();
+    h.subsequence_deficit = c.u();
+    h.creation = c.get<RfaGuid>();
+    h.detach = c.get<RfaGuid>();
+    h.upgrade = c.get<RfaGuid>();
+    h.previous_upgrade = c.get<RfaGuid>();
+    h.save_as = c.get<RfaGuid>();
+    auto count = c.u();
+    check(count <= c.left() / 4, "RFA upgrade version count");
+    b.take(count, sizeof(Id));
+    h.upgrade_versions.reserve(count);
+    for (Id j = 0; j < count; j++)
+      h.upgrade_versions.push_back(c.u());
+    auto end = c.pos;
+    auto n = c.u();
+    check(n <= c.left() / 17, "RFA episode count");
+    b.take(n, sizeof(RfaEpisode));
+    h.episodes.reserve(n);
+    for (Id j = 0; j < n; j++)
+      h.episodes.push_back({c.get<RfaGuid>(), c.get<uint8_t>()});
+    check(!c.left(), "trailing RFA history data");
+    global.record.data.resize(end);
+    out.history = std::move(h);
+  }
+  void increments(View data) {
+    Cursor c{data};
+    expect(c.u16(), "DocumentIncrementTable", 9);
+    RfaIncrementTable table;
+    auto string = [&]() {
+      auto n = c.u();
+      check(n <= c.left() / 2, "RFA increment string length");
+      b.bytes(size_t(n) * 2);
+      std::u16string v(n, u'\0');
+      if (n)
+        std::memcpy(v.data(), c.read(size_t(n) * 2).data(), size_t(n) * 2);
+      return v;
+    };
+    for (auto *set : {&table.increments, &table.local}) {
+      auto n = c.u();
+      check(n <= c.left() / 85, "RFA increment count");
+      b.take(n, sizeof(RfaIncrement));
+      set->reserve(n);
+      for (Id i = 0; i < n; i++) {
+        auto &r = set->emplace_back();
+        auto k = c.u();
+        check(k <= c.left() / 8, "RFA increment versions");
+        b.take(k, sizeof(RfaIncrement::Version));
+        r.versions.reserve(k);
+        for (Id j = 0; j < k; j++)
+          r.versions.push_back({c.u(), c.u()});
+        r.user = string();
+        r.comment = string();
+        r.greatest = c.u();
+        r.total_episodes = c.u();
+        r.timestamp = uint64_t(c.u()) << 32;
+        r.timestamp |= c.u();
+        r.major_version = c.u();
+        r.elements = c.u();
+        r.revisions = c.get<std::array<Id, 12>>();
+        auto flag = c.get<uint8_t>();
+        check(flag <= 1, "RFA increment overwrite flag");
+        r.overwrite = flag != 0;
+      }
+    }
+    auto n = c.u();
+    check(n <= c.left() / 8, "RFA increment permutation");
+    b.take(n, sizeof(RfaIncrementTable::Entry));
+    table.permutation.reserve(n);
+    for (Id j = 0; j < n; j++)
+      table.permutation.push_back({c.u(), c.u()});
+    check(!c.left(), "trailing RFA increment table");
+    out.increment_table = std::move(table);
+  }
+  void global(Id stream, Bytes data) {
+    check(data.size() >= 6 && data.size() < none &&
+              word(data, data.size() - 4) == 0,
+          "RFA global terminator");
+    data.resize(data.size() - 4);
+    const auto &name = out.streams[stream].path;
+    if (name == "Global/ContentDocuments") {
+      Cursor c{data};
+      std::vector<RfaGlobalRecord> pending;
+      std::set<RfaGuid> keys;
+      for (;;) {
+        expect(c.u16(), "ContentMarker", 1);
+        auto ptr = c.u();
+        if (!ptr) {
+          check(c.u() == none && !c.left(), "RFA content terminator");
+          break;
+        }
+        check(ptr == none, "RFA content pointer");
+        expect(c.u16(), "ContentKey", 1);
+        check(c.u() == none, "RFA content count");
+        auto key = c.get<RfaGuid>();
+        check(keys.insert(key).second, "duplicate RFA content key");
+        auto length = c.u();
+        auto start = static_cast<Id>(c.pos);
+        auto v = c.read(length);
+        expect(Cursor{v}.u16(), "ADocument", 2662);
+        check(c.u() == length, "RFA content document footer");
+        b.take(1, sizeof(RfaGlobalRecord));
+        b.bytes(length);
+        pending.push_back({stream,
+                           start,
+                           key,
+                           {none, start, {}, Bytes(v.begin(), v.end()), 2}});
+      }
+      for (auto &r : pending)
+        out.globals.push_back(std::move(r));
+      return;
+    }
+    b.take(1, sizeof(RfaGlobalRecord));
+    RfaGlobalRecord entry{stream, 0, {}, {none, 0, {}, std::move(data), none}};
+    auto &raw = entry.record.data;
+    auto tag = Cursor{raw}.u16();
+    if (name == "Global/ElemTable")
+      table({raw});
+    else if (name == "Global/History")
+      history(raw, entry);
+    else if (name == "Global/DocumentIncrementTable")
+      increments(raw);
+    else if (name == "Global/PartitionTable")
+      expect(tag, "PartitionTable", 9);
+    else if (name == "Contents")
+      expect(tag, "DocumentStorageIndexImpl", 29);
+    else {
+      expect(tag, "ADocument", 2662);
+      entry.record.root_wire_id = 1;
+    }
+    out.globals.push_back(std::move(entry));
   }
   void header(RfaElement &e) {
     Cursor c{e.records[0].data};
@@ -655,17 +790,45 @@ RfaData::RfaData(const std::filesystem::path &path, const Options &options) {
     return;
   }
   Records rec{*this, b};
-  try {
-    auto framed = unframe(find("Global/ElemTable"));
-    check(framed.size() > 8 && Cursor{framed}.get<uint64_t>() == 0,
-          "RFA element table profile");
-    auto raw = inflate_member(View(framed).subspan(8), b, false);
-    rec.table({raw});
-  } catch (const Error &e) {
-    elements.clear();
-    graveyard.clear();
-    diagnostics.push_back(e.what());
+  for (Id i = 0; i < streams.size(); i++) {
+    const auto &s = streams[i];
+    const auto &name = s.path;
+    try {
+      if (name == "Contents") {
+        auto data = View(s.bytes);
+        check(data.size() > 91 && word(data, 0) == 0x05221962 &&
+                  word(data, 4) == 26 && word(data, 83) == word(data, 0) &&
+                  word(data, 87) == 25,
+              "unsupported RFA storage index profile");
+        rec.global(i, inflate_member(data.subspan(91), b, false));
+        continue;
+      }
+      uint64_t version;
+      if (name == "Global/Latest")
+        version = 5;
+      else if (name == "Global/ElemTable" || name == "Global/PartitionTable")
+        version = 0;
+      else if (name == "Global/History" ||
+               name == "Global/DocumentIncrementTable" ||
+               name == "Global/ContentDocuments")
+        version = 1;
+      else
+        continue;
+      auto framed = unframe(s.bytes);
+      Cursor c{framed};
+      check(c.get<uint64_t>() == version, "RFA global profile");
+      rec.global(i, inflate_member(c.data.subspan(c.pos), b, false));
+    } catch (const Error &e) {
+      if (name == "Global/ElemTable") {
+        elements.clear();
+        graveyard.clear();
+      }
+      diagnostics.push_back(name + ": " + e.what());
+    }
   }
+  if (std::none_of(streams.begin(), streams.end(),
+                   [](auto &s) { return s.path == "Global/ElemTable"; }))
+    diagnostics.push_back("missing RFA stream: Global/ElemTable");
   for (Id i = 0; i < streams.size(); i++)
     if (streams[i].path.starts_with("Partitions/")) {
       try {
@@ -806,8 +969,9 @@ struct GraphReader {
     v.end = at();
     g.values[slot] = v;
   }
-  RfaGraph parse() {
-    add(2, c.u16());
+  RfaGraph parse(Id root) {
+    check(root == 1 || root == 2 || root == none, "invalid RFA graph root");
+    add(root, c.u16());
     for (Id i = 0; i < g.objects.size(); i++) {
       auto obj = g.objects[i];
       obj.offset = at();
@@ -818,7 +982,7 @@ struct GraphReader {
     check(!c.left(), "extra RFA graph data");
     for (auto &v : g.values) {
       if (v.kind != RfaValue::Kind::reference || v.target != none ||
-          v.wire_reference <= 1)
+          !v.wire_reference || (v.wire_reference == 1 && root != 1))
         continue;
       auto it = ids.find(v.wire_reference);
       check(it != ids.end(), "unknown RFA record reference");
@@ -837,7 +1001,7 @@ RfaGraph rfa_graph(const RfaData &f, const RfaRecord &record,
                      {options.max_objects, options.max_decoded_chunk},
                      {},
                      {}}
-      .parse();
+      .parse(record.root_wire_id);
 }
 std::span<const uint8_t> RfaGraph::bytes(const RfaRecord &record,
                                          Id index) const {
@@ -845,6 +1009,359 @@ std::span<const uint8_t> RfaGraph::bytes(const RfaRecord &record,
   check(v.offset <= v.end && v.end <= record.data.size(),
         "RFA value outside record");
   return View(record.data).subspan(v.offset, v.end - v.offset);
+}
+namespace {
+struct TopologyReader {
+  const RfaData &f;
+  const RfaRecord &record;
+  RfaTopology result;
+  Budget b;
+  const RfaValue &value(const RfaObject &o, std::string_view name) const {
+    for (Id i = o.first; i < o.first + o.count; i++) {
+      const auto &v = result.graph.values[i];
+      if (f.classes[v.schema].fields[v.field].name == name)
+        return v;
+    }
+    throw Error("missing RFA topology field: " + std::string(name));
+  }
+  template <class T> T raw(const RfaValue &v) const {
+    check(v.end - v.offset == sizeof(T), "RFA topology field width");
+    return Cursor{record.data, v.offset}.get<T>();
+  }
+  template <class T = Id>
+  T get(const RfaObject &o, std::string_view name) const {
+    return raw<T>(value(o, name));
+  }
+  Id target(const RfaValue &v) const {
+    check(v.kind == RfaValue::Kind::reference, "RFA topology reference");
+    return v.target;
+  }
+  Id ref(const RfaObject &o, std::string_view name) const {
+    return target(value(o, name));
+  }
+  const RfaValue &child(const RfaValue &a, Id i) const {
+    check(a.kind == RfaValue::Kind::array && i < a.count, "RFA topology array");
+    return result.graph.values[a.first + i];
+  }
+  std::array<Id, 2> pair(const RfaObject &o, std::string_view name) const {
+    auto &a = value(o, name);
+    check(a.count == 2, "RFA edge side count");
+    return {target(child(a, 0)), target(child(a, 1))};
+  }
+  std::vector<Id> links(const RfaObject &o, std::string_view name) {
+    const auto &a = value(o, name);
+    check(a.kind == RfaValue::Kind::array, "RFA topology links");
+    b.take(a.count, sizeof(Id));
+    std::vector<Id> ids;
+    ids.reserve(a.count);
+    for (Id i = 0; i < a.count; i++)
+      ids.push_back(target(child(a, i)));
+    return ids;
+  }
+  using Kind = RfaTopology::Index::Kind;
+  template <class T> T &add(std::vector<T> &items, Id id, Kind k) {
+    b.take(1, sizeof(T));
+    result.by_object[id] = {k, static_cast<Id>(items.size())};
+    auto &v = items.emplace_back();
+    v.object = id;
+    return v;
+  }
+  using Vec = std::array<double, 3>;
+  using Pair = std::array<double, 2>;
+  template <class T>
+  std::vector<T> items(const RfaObject &o, std::string_view name) {
+    auto &a = value(o, name);
+    check(a.kind == RfaValue::Kind::array, "RFA object array");
+    b.take(a.count, sizeof(T));
+    std::vector<T> out;
+    out.reserve(a.count);
+    for (Id i = 0; i < a.count; i++)
+      out.push_back(raw<T>(child(a, i)));
+    return out;
+  }
+  void profile(Id id, const RfaObject &o, const RfaClass &t) {
+    using P = RfaProfile::Kind;
+    auto &v = add(result.profiles, id, Kind::profile);
+    v.parameters = get<Pair>(o, "m_endParams");
+    if (t.name == "GLine") {
+      v.kind = P::line;
+      v.origin = get<Vec>(o, "m_origin");
+      v.x_axis = get<Vec>(o, "m_dirVec");
+    } else if (t.name == "GArc" || t.name == "GEllipse") {
+      v.origin = get<Vec>(o, "m_center");
+      v.x_axis = get<Vec>(o, "m_xVec");
+      v.y_axis = get<Vec>(o, "m_yVec");
+      if (t.name == "GArc") {
+        v.kind = P::arc;
+        v.radii.fill(get<double>(o, "m_radius"));
+        v.filled = get<uint8_t>(o, "m_bFilled") != 0;
+      } else {
+        v.kind = P::ellipse;
+        v.radii = {get<double>(o, "m_xLen"), get<double>(o, "m_yLen")};
+      }
+    } else if (t.name == "GHermiteSpline") {
+      v.kind = P::hermite;
+      v.periodic = get<uint8_t>(o, "m_Periodic") != 0;
+      v.nodes = items<RfaProfile::Node>(o, "m_NodeArray");
+    } else {
+      v.kind = P::nurbs;
+      v.degree = get(o, "m_Degree");
+      v.closed = get<uint8_t>(o, "m_Closed") != 0;
+      v.rational = get<uint8_t>(o, "m_Rational") != 0;
+      v.controls = items<RfaProfile::Control>(o, "m_ctrlPoints");
+      auto &a = value(o, "m_Knots");
+      check(a.kind == RfaValue::Kind::scalar_array &&
+                uint64_t(a.count) * sizeof(double) == a.end - a.offset,
+            "RFA spline knots");
+      b.take(a.count, sizeof(double));
+      v.knots.resize(a.count);
+      if (a.count)
+        std::memcpy(v.knots.data(), record.data.data() + a.offset,
+                    a.end - a.offset);
+    }
+  }
+  void project(Id id) {
+    auto &o = result.graph.objects[id];
+    const auto &t = f.classes[o.class_id];
+    const auto &name = t.name;
+    if ((name == "GLine" && t.version == 4) ||
+        (name == "GArc" && t.version == 5) ||
+        (name == "GEllipse" && t.version == 1) ||
+        (name == "GHermiteSpline" && t.version == 2) ||
+        (name == "GNurbSpline" && t.version == 1)) {
+      profile(id, o, t);
+    } else if ((name == "GElement" && t.version == 4) ||
+               (name == "GGroup" && t.version == 1) ||
+               (name == "GFilter" && t.version == 3) ||
+               (name == "GGTag" && t.version == 3)) {
+      auto &v = add(result.groups, id, Kind::group);
+      v.children = links(o, "m_subNodes");
+      if (name == "GFilter")
+        v.conditions = links(o, "m_oConditions");
+      if (name == "GGTag") {
+        v.model_test = get<Vec>(o, "m_modelTestPoint");
+        v.use_test = get<uint8_t>(o, "m_bUseModelTestPoint") != 0;
+        v.select_by_test = get<uint8_t>(o, "m_selectByModelTestPoint") != 0;
+      }
+    } else if (name == "GInstance" && t.version == 6) {
+      auto &v = add(result.placements, id, Kind::placement);
+      v.info = ref(o, "m_instanceInfo");
+      v.embedded = ref(o, "m_oEmbeddedSymbolGRep");
+      v.forbidden_target = get(o, "m_forbiddenTarget");
+      v.tag = get(o, "m_tagId");
+      v.resolve_in_view = get<uint8_t>(o, "m_resolveSymInView") != 0;
+      v.has_scale = get<uint8_t>(o, "m_bHasScale") != 0;
+      if (v.info != none) {
+        auto &info = result.graph.objects.at(v.info);
+        auto &cls = f.classes.at(info.class_id);
+        if (cls.name == "InstanceInfo" && cls.version == 2) {
+          auto &x = v.instance.emplace();
+          x.transform = get<std::array<double, 12>>(info, "m_Trf");
+          x.symbol = get(info, "m_symbolId");
+          x.representation = get(info, "m_GRepId");
+        }
+      }
+    } else if (name == "GFilling" && t.version == 6) {
+      auto &v = add(result.fillings, id, Kind::filling);
+      v.face = ref(o, "m_pGFace");
+      v.data = ref(o, "m_data");
+      v.pattern = get(o, "m_patternId");
+      v.color = get(o, "m_fillColor");
+      v.flags = get(o, "m_flags");
+      auto &placer = value(o, "m_placer");
+      Cursor c{
+          View(record.data).subspan(placer.offset, placer.end - placer.offset)};
+      v.scale = c.get<double>();
+      v.origin = c.get<Pair>();
+      v.direction = c.get<Pair>();
+      v.uv_scale = c.get<Pair>();
+      v.mirrored = c.get<uint8_t>() != 0;
+      v.placed_draft = c.get<uint8_t>() != 0;
+      check(!c.left(), "RFA fill placement");
+    } else if (t.version == 1 &&
+               (name == "GConditionDir" || name == "GConditionInt" ||
+                name == "GConditionSelected")) {
+      auto &v = add(result.conditions, id, Kind::condition);
+      v.comparison = get(o, "m_comp");
+      using C = RfaCondition::Kind;
+      if (name == "GConditionDir") {
+        v.kind = C::direction;
+        v.direction = get<Vec>(o, "m_dir");
+        v.negate = get<uint8_t>(o, "m_negateDirCondition") != 0;
+      } else if (name == "GConditionInt") {
+        v.kind = C::integer;
+        v.parameter = get(o, "m_param");
+        v.value = get(o, "m_value");
+      } else {
+        v.kind = C::selected;
+        v.view = get(o, "m_dbViewId");
+      }
+    } else if (name == "GPolyLine" && t.version == 3) {
+      auto &v = add(result.polylines, id, Kind::polyline);
+      v.points = items<Vec>(o, "m_coord");
+      v.bounds = get<std::array<double, 6>>(o, "m_bbox");
+      v.filled = get<uint8_t>(o, "m_bFilled") != 0;
+    } else if (name == "GPoint" && t.version == 4) {
+      auto &v = add(result.points, id, Kind::point);
+      v.point = get<Vec>(o, "m_coord");
+      v.size = get(o, "m_size");
+      v.border = get(o, "m_borderSize");
+      v.flags = get(o, "m_pointFlags");
+    } else if (name == "GBitmap" && t.version == 3) {
+      auto &v = add(result.bitmaps, id, Kind::bitmap);
+      v.point = get<Vec>(o, "m_point");
+      v.size = get<std::array<Id, 2>>(o, "m_size");
+      v.type = get(o, "m_bitmapType");
+      v.alignment = get(o, "m_alignment");
+    } else if (name == "Geometry" && t.version == 3) {
+      auto &v = add(result.bodies, id, Kind::body);
+      v.flags = get(o, "m_flags");
+      v.tag = get(o, "m_geometryTag");
+      auto ctrl = get<std::array<Id, 2>>(o, "m_tessEpsCntrl");
+      v.tessellation_type = ctrl[0];
+      v.tessellation_version = ctrl[1];
+      v.faces = links(o, "m_pFaces");
+      v.edges = links(o, "m_pEdges");
+      v.shared_surfaces = links(o, "m_sharedSurfInfo");
+    } else if (name == "Face" && t.version == 6) {
+      auto &v = add(result.faces, id, Kind::face);
+      v.first_loop = ref(o, "m_pFirstLoop");
+      v.surface = ref(o, "m_pSurf");
+      v.filling = ref(o, "m_pGFilling");
+      v.background = ref(o, "m_oBackgroundFilling");
+      v.cut_type = get(o, "m_cutType");
+      v.flags = get(o, "m_faceFlags_v9");
+      v.render_style = get(o, "m_renderStyleId");
+      v.regions = links(o, "m_faceRegions");
+    } else if (name == "Edge" && t.version == 3) {
+      auto &v = add(result.edges, id, Kind::edge);
+      v.faces = pair(o, "m_pFace");
+      v.next = pair(o, "m_next");
+      v.previous = pair(o, "m_prev");
+      v.flags = get<uint8_t>(o, "m_flags");
+      auto &ends = value(o, "m_firstAndLastEdgePnts");
+      check(ends.count == 2, "RFA edge endpoints");
+      for (Id k = 0; k < 2; k++)
+        v.endpoints[k] = raw<RfaEdge::Sample>(child(ends, k));
+      auto &points = value(o, "m_interiorEdgePnts");
+      b.take(points.count, sizeof(RfaEdge::Sample));
+      v.interior.reserve(points.count);
+      for (Id k = 0; k < points.count; k++)
+        v.interior.push_back(raw<RfaEdge::Sample>(child(points, k)));
+    } else if (name == "EdgeLoop" && t.version == 2) {
+      auto &v = add(result.loops, id, Kind::loop);
+      v.face = ref(o, "m_pFace");
+      v.next_loop = ref(o, "m_nextLoop");
+      v.first = ref(o, "m_next");
+      v.last = ref(o, "m_prev");
+      v.open = get<uint8_t>(o, "m_open") != 0;
+      v.envelope = get<std::array<double, 4>>(o, "m_Envelope");
+    } else if (t.base != none && f.classes.at(t.base).name == "Surface") {
+      using S = RfaSurface::Kind;
+      S kind;
+      if (name == "Plane" && t.version == 3)
+        kind = S::plane;
+      else if (name == "CylSurf" && t.version == 2)
+        kind = S::cylinder;
+      else if (name == "SurfRev" && t.version == 1)
+        kind = S::revolution;
+      else if (name == "RuledSurf" && t.version == 2)
+        kind = S::ruled;
+      else
+        return;
+      auto &v = add(result.surfaces, id, Kind::surface);
+      v.kind = kind;
+      v.envelope = get<std::array<double, 4>>(o, "m_Envelope");
+      v.orientation = get<uint8_t>(o, "m_orientFlag") != 0;
+      if (kind == S::ruled) {
+        v.profiles = {ref(o, "m_pProfileCurve1"), ref(o, "m_pProfileCurve2")};
+        v.points = {get<Vec>(o, "m_Point1"), get<Vec>(o, "m_Point2")};
+      } else {
+        v.origin = get<Vec>(o, kind == S::plane ? "m_origin" : "m_center");
+        v.x_axis = get<Vec>(o, "m_xVec");
+        v.y_axis = get<Vec>(o, "m_yVec");
+        if (kind != S::plane)
+          v.z_axis = get<Vec>(o, "m_zVec");
+        if (kind == S::cylinder)
+          v.radius = get<double>(o, "m_radius");
+        if (kind == S::revolution)
+          v.profiles[0] = ref(o, "m_pProfileCurve");
+      }
+    }
+  }
+  void order() {
+    b.take(result.edges.size(), sizeof(uint8_t));
+    std::vector<uint8_t> used(result.edges.size());
+    for (auto &loop : result.loops) {
+      if (loop.open || loop.face == none ||
+          result.by_object.at(loop.face).kind != Kind::face)
+        continue;
+      Id prev = loop.object, cur = loop.first;
+      while (cur != none && cur != loop.object) {
+        auto index = result.by_object.at(cur);
+        if (index.kind != Kind::edge)
+          break;
+        auto &e = result.edges[index.index];
+        const bool a = e.faces[0] == loop.face && e.previous[0] == prev;
+        const bool bside = e.faces[1] == loop.face && e.previous[1] == prev;
+        if (a == bside)
+          break;
+        unsigned side = bside ? 1 : 0;
+        auto &mask = used[index.index];
+        if (mask & (1u << side))
+          break;
+        mask |= static_cast<uint8_t>(1u << side);
+        b.take(1, sizeof(RfaLoop::Side));
+        loop.ordered.push_back({cur, side});
+        prev = cur;
+        cur = e.next[side];
+      }
+      loop.closed_chain =
+          cur == loop.object && prev == loop.last && !loop.ordered.empty();
+    }
+    std::set<Id> seen;
+    for (auto &face : result.faces)
+      if (face.surface != none &&
+          result.by_object.at(face.surface).kind != Kind::surface &&
+          seen.insert(face.surface).second) {
+        b.take(1, sizeof(Id));
+        result.unprojected_surfaces.push_back(face.surface);
+      }
+  }
+};
+} // namespace
+RfaTopology rfa_topology(const RfaData &f, const RfaElement &e,
+                         const Options &options) {
+  TopologyReader reader{
+      f, e.records[2], {}, {options.max_objects, options.max_decoded_chunk}};
+  auto &out = reader.result;
+  out.graph = rfa_graph(f, e.records[2], options);
+  reader.b.take(out.graph.objects.size(), sizeof(RfaObject));
+  reader.b.take(out.graph.values.size(), sizeof(RfaValue));
+  reader.b.take(out.graph.objects.size(), sizeof(RfaTopology::Index));
+  out.by_object.resize(out.graph.objects.size());
+  for (Id i = 0; i < out.graph.objects.size(); i++)
+    reader.project(i);
+  reader.order();
+  return std::move(out);
+}
+std::optional<RfaGuid> rfa_element_guid(const RfaData &data, Id entity) {
+  auto it = std::lower_bound(data.elements.begin(), data.elements.end(), entity,
+                             [](auto &r, Id key) { return r.id < key; });
+  if (it == data.elements.end() || it->id != entity || it->original == none ||
+      !data.history)
+    return {};
+  const auto &h = *data.history;
+  if (h.subsequence_deficit || h.next_sequence != h.episodes.size() ||
+      it->created >= h.next_sequence || !data.increment_table ||
+      !data.increment_table->permutation.empty())
+    return {};
+  auto guid = h.episodes[h.next_sequence - 1 - it->created].guid;
+  if (guid == RfaGuid{})
+    return {};
+  for (unsigned j = 0; j < 4; j++)
+    guid[15 - j] ^= static_cast<uint8_t>(it->original >> (8 * j));
+  return guid;
 }
 std::vector<RfaPathCandidate> rfa_path_candidates(const Project &p, Id owner,
                                                   Id path) {
@@ -878,6 +1395,12 @@ std::vector<RfaPathCandidate> rfa_path_candidates(const Project &p, Id owner,
     if (guid ? (file.guid != ref.reference_guid && file.guid != ref.source_guid)
              : file.name != ref.name)
       continue;
+    std::optional<bool> guid_match;
+    if (saved.guid != RfaGuid{}) {
+      if (auto candidate =
+              rfa_element_guid(*data, static_cast<Id>(saved.entity)))
+        guid_match = *candidate == saved.guid;
+    }
     for (Id j = 0; j < data->partitions.size(); j++) {
       if (data->partitions[j].documents.empty())
         continue;
@@ -887,7 +1410,7 @@ std::vector<RfaPathCandidate> rfa_path_candidates(const Project &p, Id owner,
           [&](Id k, uint64_t key) { return doc.elements[k].id < key; });
       for (; it != doc.by_id.end() && doc.elements[*it].id == saved.entity;
            ++it)
-        result.push_back({i, j, *it});
+        result.push_back({i, j, *it, guid_match});
     }
   }
   return result;
