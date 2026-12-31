@@ -8,8 +8,11 @@ std::array<double, 16> rcs_scan_matrix(const RcsScanHeader &);
 std::array<double, 16> rcp_scan_matrix(const RcpProjectVoxelTreeRuntime &);
 std::array<double, 16> rcp_global_matrix(const RcpProjectCoordinates &);
 std::array<double, 3> rcp_geo_reference(const RcpProjectCoordinates &);
+// Scan-local to RCP metres before any enclosing SceneSet placement.
+// Includes the active GeoReference and additional global transform.
+std::array<double, 16> rcp_registered_matrix(const RcpProjectReader &, Id runtime);
 // Scan-local to project metres. Supply a runtime index only for an RCP.
-// Requires matching scan identity, common CRS and zero RCP GeoReference.
+// Requires matching scan identity, common CRS and valid RCP registration fields.
 std::array<double, 16> project_scan_world_matrix(const Project &, Id occurrence,
                                                  Id runtime = none);
 // Converted VXL occurrence. file is an index into external_geometry_files.

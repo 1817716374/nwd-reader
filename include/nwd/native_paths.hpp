@@ -13,6 +13,8 @@ struct NwfNativePath {
   Id voxel = none; // sibling candidate, only when in range
   std::optional<bool> scan_guid_match, bounds_match;
   std::optional<double> max_bounds_error; // metres
+  std::optional<RcpScanMatch> rcp_scan; // RCP scan and voxel paths only
+  bool placement_unavailable = false;
   bool corroborated_voxel() const noexcept {
     return kind == Kind::rcs_voxel && file_guid && voxel != none &&
            scan_guid_match == true && bounds_match == true;

@@ -1564,28 +1564,46 @@ std::span<const RcpExternalRcsFile>
 RcpProjectReader::external_rcs_files() const noexcept {
   return impl_->external;
 }
-VxlBinding RcpProjectReader::resolve_vxl(
-    const ExternalGeometry &external,
-    std::span<const SchemaDefinition> schemas) const {
-  auto out = nwd::resolve_vxl(external, schemas, {});
-  if (out.status != VxlStatus::scan_unavailable ||
-      out.saved_guid == std::array<uint8_t, 16>{})
-    return out;
-  const auto found = impl_->runtime_by_guid.find(out.saved_guid);
+RcpScanMatch
+RcpProjectReader::find_scan(const std::array<uint8_t, 16> &guid) const {
+  if (guid == std::array<uint8_t, 16>{})
+    return {};
+  const auto found = impl_->runtime_by_guid.find(guid);
   if (found == impl_->runtime_by_guid.end())
+    return {};
+  const auto runtime = found->second;
+  using Status = RcpScanMatch::Status;
+  if (runtime == none)
+    return {Status::ambiguous, none};
+  const auto &file = impl_->external[runtime];
+  if (!file.rcs || !file.scan_guid_matches)
+    return {Status::unavailable, runtime};
+  return {*file.scan_guid_matches ? Status::matched : Status::mismatch,
+          runtime};
+}
+VxlBinding
+RcpProjectReader::resolve_vxl(const ExternalGeometry &external,
+                              std::span<const SchemaDefinition> schemas) const {
+  auto out = nwd::resolve_vxl(external, schemas, {});
+  if (out.status != VxlStatus::scan_unavailable)
     return out;
-  if (found->second == none) {
+  const auto match = find_scan(out.saved_guid);
+  using Status = RcpScanMatch::Status;
+  switch (match.status) {
+  case Status::missing:
+  case Status::unavailable:
+    return out;
+  case Status::ambiguous:
     out.status = VxlStatus::ambiguous_scan;
     return out;
-  }
-  const auto &file = impl_->external[found->second];
-  if (!file.rcs || !file.scan_guid_matches)
-    return out;
-  if (!*file.scan_guid_matches) {
+  case Status::mismatch:
     out.status = VxlStatus::guid_mismatch;
     return out;
+  case Status::matched:
+    break;
   }
-  out.scan = found->second;
+  out.scan = match.runtime;
+  const auto &file = impl_->external[out.scan];
   if (out.saved_voxel < 0 ||
       uint64_t(out.saved_voxel) >= file.rcs->index().voxels.size()) {
     out.status = VxlStatus::invalid_voxel;

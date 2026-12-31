@@ -5100,6 +5100,42 @@ ScanMatrix scan_checked(const ScanMatrix &m) {
   return m;
 }
 } // namespace
+
+ScanMatrix rcp_registered_matrix(const RcpProjectReader &rcp, Id runtime) {
+  const auto &doc = rcp.project();
+  const auto records = doc.voxel_tree_runtime();
+  const auto files = rcp.external_rcs_files();
+  detail::require(runtime < records.size() && runtime < files.size(),
+                  "invalid RCP runtime index");
+  const auto &f = files[runtime];
+  detail::require(f.runtime_index == runtime && f.rcs &&
+                      f.scan_guid_matches == true && f.runtime_guid &&
+                      *f.runtime_guid != std::array<uint8_t, 16>{},
+                  "unverified RCP scan identity");
+  const auto &c = doc.coordinates();
+  const auto &header = f.rcs->index().header;
+  const auto crs = header.coordinate_system();
+  detail::require(c.coordinate_system &&
+                      *c.coordinate_system == crs.value_or("") &&
+                      (crs || !header.coordinate_system_bytes[0]),
+                  "unverified RCP coordinate system");
+  auto m = rcp_scan_matrix(records[runtime]);
+  const auto origin = rcp_geo_reference(c);
+  // The loader starts with a zero origin and an identity additional transform.
+  // It compares the origin by length, but the global transform entry by entry.
+  const double norm2 =
+      origin[0] * origin[0] + origin[1] * origin[1] + origin[2] * origin[2];
+  if (std::sqrt(norm2) >= 1e-6)
+    for (unsigned i = 0; i < 3; ++i)
+      m[12 + i] -= origin[i];
+  const auto global = rcp_global_matrix(c);
+  const auto identity = detail::matrix4::identity();
+  for (unsigned i = 0; i < 16; ++i)
+    if (std::abs(global[i] - identity[i]) >= 1e-5)
+      return scan_checked(detail::matrix4::multiply(global, m));
+  return scan_checked(m);
+}
+
 ScanMatrix project_scan_world_matrix(const Project &p, Id occurrence,
                                      Id runtime) {
   const auto &n = p.nodes.at(occurrence);
@@ -5111,27 +5147,7 @@ ScanMatrix project_scan_world_matrix(const Project &p, Id occurrence,
     m = rcs_scan_matrix(s.rcs->index().header);
   } else {
     detail::require(s.rcp && runtime != none, "expected RCP scan runtime");
-    const auto &doc = s.rcp->project();
-    const auto records = doc.voxel_tree_runtime();
-    const auto files = s.rcp->external_rcs_files();
-    detail::require(runtime < records.size() && runtime < files.size(),
-                    "invalid RCP runtime index");
-    const auto &f = files[runtime];
-    detail::require(f.runtime_index == runtime && f.rcs &&
-                        f.scan_guid_matches == true && f.runtime_guid &&
-                        *f.runtime_guid != std::array<uint8_t, 16>{},
-                    "unverified RCP scan identity");
-    const auto &c = doc.coordinates();
-    const auto &header = f.rcs->index().header;
-    const auto crs = header.coordinate_system();
-    detail::require(c.coordinate_system &&
-                        *c.coordinate_system == crs.value_or("") &&
-                        (crs || !header.coordinate_system_bytes[0]),
-                    "unverified RCP coordinate system");
-    detail::require(rcp_geo_reference(c) == std::array<double, 3>{},
-                    "unsupported RCP georeference");
-    m = detail::matrix4::multiply(rcp_global_matrix(c),
-                                  rcp_scan_matrix(records[runtime]));
+    m = rcp_registered_matrix(*s.rcp, runtime);
   }
   for (Id id = occurrence; id != none;) {
     const auto &part = p.nodes.at(id);

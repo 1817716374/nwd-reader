@@ -1,6 +1,10 @@
 #include "nwd/native_paths.hpp"
+#include "nwd/rcs_spatial.hpp"
+#include "grid_project.hpp"
+#include "matrix4.hpp"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 
 namespace nwd {
@@ -45,8 +49,31 @@ const NwfData &context(const ProjectSource &source) {
     throw Error("native binding requires a SceneSet owner");
   return *source.nwf;
 }
+struct CloudMatrices {
+  using Matrix = detail::matrix4::Matrix;
+  Budget &budget;
+  std::map<std::pair<Id, Id>, std::optional<Matrix>> scans;
+
+  const std::optional<Matrix> &get(const ProjectSource &source, Id source_id,
+                                   Id runtime) {
+    const auto key = std::pair{source_id, runtime};
+    auto pos = scans.lower_bound(key);
+    if (pos != scans.end() && pos->first == key)
+      return pos->second;
+    budget.take(1, sizeof(Matrix) + 96);
+    pos = scans.emplace_hint(pos, key, std::nullopt);
+    try {
+      pos->second = source.rcp ? rcp_registered_matrix(*source.rcp, runtime)
+                               : rcs_scan_matrix(source.rcs->index().header);
+    } catch (const Error &) {
+      // Preserve the scan identity and cache the failed registration too.
+    }
+    return pos->second;
+  }
+};
 void cloud_path(NwfNativePath &out, const NwfData &nwf, const NwfReference &ref,
-                const RcsFileIndex &index) {
+                const ProjectNode &node, const ProjectSource &source,
+                CloudMatrices &matrices) {
   const auto &p = nwf.paths[out.path];
   const auto &parent = nwf.paths[p.parent];
   const bool voxel =
@@ -56,34 +83,84 @@ void cloud_path(NwfNativePath &out, const NwfData &nwf, const NwfReference &ref,
   const auto &scan = voxel ? parent : p;
   out.kind =
       voxel ? NwfNativePath::Kind::rcs_voxel : NwfNativePath::Kind::rcs_scan;
+  const RcsReader *reader = source.rcs.get();
+  if (source.rcp) {
+    out.rcp_scan = source.rcp->find_scan(scan.guid);
+    using Status = RcpScanMatch::Status;
+    if (out.rcp_scan->status == Status::mismatch)
+      out.scan_guid_match = false;
+    if (out.rcp_scan->status != Status::matched)
+      return;
+    reader = source.rcp->external_rcs_files()[out.rcp_scan->runtime].rcs.get();
+  }
+  const auto &index = reader->index();
   if (scan.guid != Guid{} && index.scan_guid && *index.scan_guid != Guid{})
     out.scan_guid_match = scan.guid == *index.scan_guid;
   if (!voxel || !(p.flags & 64) || p.sibling < 0 ||
       static_cast<size_t>(p.sibling) >= index.voxels.size())
     return;
   out.voxel = static_cast<Id>(p.sibling);
-  const auto &h = index.header;
-  // Direct metric scans with translation only. No inference about
-  // registration from a rotated box or a converted model's placement.
-  if (!p.bounds_bit16 || nwf.linear_units || ref.linear_units ||
-      ref.orientation_flag || ref.load_flags ||
-      ref.affine !=
-          std::array<double, 12>{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0} ||
-      h.rotation != std::array<double, 3>{} ||
-      h.scale != std::array<double, 3>{1, 1, 1})
+  if (!p.bounds_bit16)
     return;
-  const auto &box = index.voxels[out.voxel].primary_bounds;
-  const auto &saved = *p.bounds_bit16;
-  double error = 0;
-  for (size_t i = 0; i < 6; ++i) {
-    const double delta = std::abs(box[i] + h.translation[i % 3] - saved[i]);
-    if (!std::isfinite(delta) ||
-        (i < 3 && (box[i] > box[i + 3] || saved[i] > saved[i + 3])))
-      return;
-    error = std::max(error, delta);
+  if (!ref.partition.empty() || !node.placement_supported ||
+      node.status != "loaded" || (ref.load_flags & ~7u) ||
+      (!(ref.load_flags & 2) &&
+       ref.affine !=
+           std::array<double, 12>{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0})) {
+    out.placement_unavailable = true;
+    return;
   }
-  out.max_bounds_error = error;
-  out.bounds_match = error <= 1e-6;
+  const auto &v = index.voxels[out.voxel];
+  if (!v.point_count)
+    return;
+  const auto &box = v.primary_bounds;
+  const auto &saved = *p.bounds_bit16;
+  // Converted VXL stores a double origin and float side lengths.
+  std::array<double, 3> extent;
+  for (unsigned i = 0; i < 3; ++i) {
+    const double width = box[i + 3] - box[i];
+    if (!(width > 0 && width <= std::numeric_limits<float>::max()) ||
+        !(saved[i] <= saved[i + 3]))
+      return;
+    extent[i] = static_cast<float>(width);
+    if (!extent[i])
+      return;
+  }
+  const auto &local = matrices.get(source, node.source,
+                                   out.rcp_scan ? out.rcp_scan->runtime : none);
+  if (!local) {
+    out.placement_unavailable = true;
+    return;
+  }
+  // A PathMap belongs to this SceneSet. Do not include outer occurrences.
+  try {
+    const auto m = detail::matrix4::multiply(node.to_parent, *local);
+    const double scale = detail::grid_unit_meters(nwf.linear_units);
+    double error = 0;
+    for (unsigned row = 0; row < 3; ++row) {
+      double origin = m[12 + row];
+      for (unsigned axis = 0; axis < 3; ++axis)
+        origin += m[axis * 4 + row] * box[axis];
+      double lo = origin, hi = origin;
+      for (unsigned axis = 0; axis < 3; ++axis) {
+        const double d = m[axis * 4 + row] * extent[axis];
+        if (d < 0)
+          lo += d;
+        else
+          hi += d;
+      }
+      const double lower = std::abs(lo - saved[row] * scale),
+                   upper = std::abs(hi - saved[row + 3] * scale);
+      if (!std::isfinite(lower) || !std::isfinite(upper))
+        return;
+      error = std::max({error, lower, upper});
+    }
+    out.max_bounds_error = error;
+    out.bounds_match = error <= 1e-6;
+  } catch (const Error &) {
+    // Identity is still useful when the coordinate frame cannot be verified.
+    out.placement_unavailable = true;
+  }
 }
 std::span<const Id> selector(const ProductBlock &block,
                              const ProductBinding &b) {
@@ -204,6 +281,7 @@ NwfNativePaths nwf_native_paths(const Project &p, Id owner,
   NwfNativePaths out;
   out.owner = owner;
   Budget budget{opts.max_objects, opts.max_decoded_chunk};
+  CloudMatrices matrices{budget, {}};
   std::map<Guid, std::vector<Id>> guids;
   std::map<std::string_view, std::vector<Id>> names;
   if (p.nodes.size() >= none)
@@ -262,8 +340,8 @@ NwfNativePaths nwf_native_paths(const Project &p, Id owner,
       const auto &ref = nwf.references[node.reference];
       if (i == file.path)
         entry.kind = NwfNativePath::Kind::file;
-      else if (s.rcs && ref.plugin == "LcNwcLoaderPlugin:lcldrc")
-        cloud_path(entry, nwf, ref, s.rcs->index());
+      else if ((s.rcs || s.rcp) && ref.plugin == "LcNwcLoaderPlugin:lcldrc")
+        cloud_path(entry, nwf, ref, node, s, matrices);
       else if (s.rfa && ref.plugin == "LcNwcLoaderPlugin:lcldrevit" &&
                entity_path(path)) {
         entry.kind = NwfNativePath::Kind::rfa_entity;

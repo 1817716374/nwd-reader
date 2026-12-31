@@ -477,7 +477,12 @@ void inspect_native(const nwd::Project& project, nwd::Id owner) {
         for (const auto& hit : table.find(use.path)) {
             const auto& source = project.sources.at(project.nodes.at(hit.node).source);
             if (hit.corroborated_voxel()) {
-                const auto& voxel = source.rcs->index().voxels.at(hit.voxel);
+                const auto* scan = source.rcs.get();
+                if (hit.rcp_scan) {
+                    auto files = source.rcp->external_rcs_files();
+                    scan = files[hit.rcp_scan->runtime].rcs.get();
+                }
+                const auto& voxel = scan->index().voxels.at(hit.voxel);
                 // voxel.point_count, voxel.point_data_offset
             }
             for (const auto& candidate : hit.elements) {
@@ -493,9 +498,9 @@ void inspect_native(const nwd::Project& project, nwd::Id owner) {
 }
 ```
 
-`corroborated_voxel()` 仅适用于直接引用的米制 RCS、无引用变换且扫描仅平移的情况。文件和扫描 GUID、体素序号以及六个边界值必须吻合，边界容差为 0.000001 米。没有文件 GUID 时可按完整文件名匹配候选。组路径仅标识保存的分组。以上查询不生成 NWC 路径，不修改工程的 `complete` 或放置状态。
+`corroborated_voxel()` 核对文件和扫描 GUID、体素序号及六个边界值。RCP 还要求扫描记录唯一，且外部 RCS 的标识与该记录一致。查询按单精度体素边长、扫描配准和当前引用变换计算所属 NWF 的包围盒，容差为 0.000001 米。检查 `rcp_scan` 可区分缺失、重复、无法读取和标识冲突。`placement_unavailable` 表示缺少可验证的放置变换。没有文件 GUID 时可按完整文件名匹配候选。组路径仅标识保存的分组。以上查询不生成 NWC 路径，不修改工程的 `complete` 或放置状态。
 
-`corroborated_voxel()` applies only to directly referenced metric RCS files with an identity reference and translation-only scan placement. It requires matching file and scan GUIDs, an in-range voxel ordinal and agreement on all six bounds within 0.000001 m. Files without a saved GUID can yield exact name candidates. Group paths identify saved groups only. These queries leave NWC paths, project completeness and placement status unchanged.
+`corroborated_voxel()` checks file and scan GUIDs, the voxel ordinal and all six bounds. An RCP path requires a unique runtime record and a matching external RCS header. The comparison uses float voxel side lengths, scan registration and the current reference placement in the owning NWF, with a tolerance of 0.000001 m. Inspect `rcp_scan` for missing, ambiguous, unavailable or mismatched scans. `placement_unavailable` indicates a placement that could not be verified. Files without a saved GUID can yield exact name candidates. Group paths identify saved groups only. These queries leave NWC paths, project completeness and placement status unchanged.
 
 #### 族实例和路径坐标 / Family instances and path coordinates
 

@@ -1219,6 +1219,12 @@ struct RcpExternalRcsFile {
   std::optional<std::array<uint8_t, 16>> runtime_guid;
   std::optional<bool> scan_guid_matches; // empty if either ID cannot be checked
 };
+struct RcpScanMatch {
+  enum class Status { missing, ambiguous, unavailable, mismatch, matched };
+  Status status = Status::missing;
+  // A unique XML record retains its index even if RCS verification fails.
+  Id runtime = none;
+};
 // Loads one RCP project XML and resolves its external RCS paths. Explicit
 // remaps win; otherwise RelativePath is tested beside the RCP, then saved
 // absolute Path, then caller search directories. Search collisions are
@@ -1234,6 +1240,8 @@ public:
   const RcpReader &archive() const noexcept;
   const RcpProjectDocument &project() const noexcept;
   std::span<const RcpExternalRcsFile> external_rcs_files() const noexcept;
+  // Uses the same GUID index as VXL. Never selects a duplicate by order.
+  RcpScanMatch find_scan(const std::array<uint8_t, 16> &guid) const;
   // Require a unique nonzero XML runtime GUID and matching RCS header.
   // saved_scan is retained, never interpreted as an XML ordinal.
   VxlBinding resolve_vxl(const ExternalGeometry &,
