@@ -128,6 +128,10 @@ struct RcpSelectionProperties {
   Id bounds = none, limit_planes = none, tree_lists = none;
   RcpProjectVector3 offset;
   std::array<RcpField, 16> transform{}; // m11, m12, ... m44
+  RcpField limit_enabled, coordinate_system_changed, coordinate_system,
+      vertical_coordinate_system;
+  Id coordinate_node = none, global_transform = none, clip_filters = none;
+  std::vector<Id> scans, clip_sets, plane_groups;
 };
 struct RcpSelectionShape {
   enum class Kind { cylinder, plane, octree, sphere, volume, face };
@@ -162,15 +166,35 @@ struct RcpVolumePosition {
                                                       : Endpoint::unknown;
   }
 };
+struct RcpClipSet {
+  Id xml_node = none, owner_node = none, properties = none;
+  RcpField operation_flag;
+  std::vector<Id> clips;
+};
+struct RcpClipGeometryFilter {
+  Id xml_node = none, clip = none;
+  RcpField order, id;
+  std::vector<Id> selections;
+};
+struct RcpClipLimit {
+  Id xml_node = none, clip = none;
+  RcpField volume_type;
+  std::vector<Id> plane_groups;
+};
 struct RcpClipNode {
   Id xml_node = none, filters = none;
   RcpField guid, outside;
   std::vector<Id> plane_groups;
+  Id set = none;
+  std::vector<Id> scans, geometry_filters, limits;
 };
 struct RcpSelectionScan {
   Id xml_node = none, selection = none, clip = none;
   RcpField index, file_id;
   RcpScanMatch scan; // only when FileId parses as a scan GUID
+  Id properties = none, visible_node = none;
+  RcpField visible;
+  RcpProjectVector3 position, rotation, scale;
 };
 // Retains the project for all borrowed field strings. Array links use indices,
 // with none for unavailable links. XML IDs are kept separately for raw access.
@@ -186,12 +210,16 @@ struct RcpSelectionIndex {
   std::vector<RcpSelectionScan> scans;
   std::vector<RcpPlaneGroup> plane_groups;
   std::vector<RcpVolumePosition> volume_positions;
+  std::vector<RcpClipSet> clip_sets;
+  std::vector<RcpClipGeometryFilter> geometry_filters;
+  std::vector<RcpClipLimit> clip_limits;
   // Both spans use indices relative to trees[tree].first. Only leaf inputs
   // are read. Use disjoint spans or the same span for in-place reduction.
   RcpFilterResult evaluate(Id tree, std::span<const RcpFilterResult> leaves,
                            std::span<RcpFilterResult> scratch) const;
   // Evaluate nested MultiSelection results in SelectionOrder. Spans
   // start at selection and cover its subtree_count entries in XML order.
+  // Interleaved attached clip selections are skipped in both spans.
   // Use disjoint spans or the same span for in-place reduction.
   RcpFilterResult evaluate_selection(Id selection,
                                      std::span<const RcpFilterResult> leaves,

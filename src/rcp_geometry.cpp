@@ -1,4 +1,5 @@
-#include "nwd/rcp_geometry.hpp"
+#include "nwd/rcp_filters.hpp"
+#include "nwd/rcs_spatial.hpp"
 #include "rcp_geometry_internal.hpp"
 #include <limits>
 
@@ -112,6 +113,17 @@ std::pair<double, double> interval(const Plane &plane, P a, P b) noexcept {
     if (plane.normal[i] < 0)
       std::swap(a[i], b[i]);
   return {plane.signed_distance(a), plane.signed_distance(b)};
+}
+Hit planes_point(std::span<const Plane> planes, P p,
+                 std::optional<double> width) noexcept {
+  for (auto &f : planes) {
+    auto d = f.signed_distance(p);
+    if (!std::isfinite(d))
+      return Hit::unknown;
+    if (width ? std::abs(d) >= *width : d > 0)
+      return Hit::outside;
+  }
+  return Hit::inside;
 }
 Hit planes_box(std::span<const Plane> planes, P a, P b,
                std::optional<double> width) noexcept {
@@ -400,14 +412,7 @@ Hit RcpSelectionGeometry::point(P p) const noexcept {
     return cylinder_point(*t.cyl, p);
   if (!t.volumes.empty())
     return volume_point(t.volumes, p);
-  for (auto &f : t.planes) {
-    auto d = f.signed_distance(p);
-    if (!std::isfinite(d))
-      return Hit::unknown;
-    if (t.width ? std::abs(d) >= *t.width : d > 0)
-      return Hit::outside;
-  }
-  return Hit::inside;
+  return planes_point(t.planes, p, t.width);
 }
 Hit RcpSelectionGeometry::box(P a, P b) const noexcept {
   if (!valid_box(a, b))
@@ -424,5 +429,291 @@ Hit RcpSelectionGeometry::box(P a, P b) const noexcept {
   if (t.cyl)
     return cylinder_box(*t.cyl, a, b);
   return planes_box(t.planes, a, b, t.width);
+}
+std::array<double, 16> rcp_selection_scan_matrix(const RcpSelectionScan &s) {
+  RcpProjectVoxelTreeRuntime r;
+  r.translation = s.position.uppercase_xyz;
+  r.rotation = s.rotation.uppercase_xyz;
+  r.scale = s.scale.uppercase_xyz;
+  return rcp_scan_matrix(r);
+}
+std::array<double, 16>
+rcp_selection_global_matrix(const RcpSelectionProperties &p) {
+  RcpProjectCoordinates c;
+  c.global_transformation = p.transform;
+  return rcp_global_matrix(c);
+}
+namespace {
+using Op = RcpOperationNode::Operation;
+Hit intersection(Hit a, Hit b) noexcept {
+  return RcpOperationNode::apply(Op::intersect, a, b);
+}
+struct Query {
+  P a, b;
+  bool box;
+  Hit test(std::span<const Plane> ps) const noexcept {
+    return box ? planes_box(ps, a, b, {}) : planes_point(ps, a, {});
+  }
+  template <class T> Hit test_filter(const T &f) const noexcept {
+    return box ? f.box(a, b) : f.point(a);
+  }
+};
+Id unique_element(const RcpSelectionIndex &idx, Id parent, std::string_view tag,
+                  bool required = true) {
+  auto nodes = idx.project.project().xml().nodes();
+  require(parent < nodes.size(), "invalid RCP filter XML owner");
+  Id found = none;
+  for (Id i = nodes[parent].first_child; i != none; i = nodes[i].next_sibling) {
+    if (nodes[i].kind == RcpXmlNodeKind::element && nodes[i].name == tag) {
+      require(found == none, "duplicate RCP filter element");
+      found = i;
+    }
+  }
+  require(!required || found != none, "missing RCP filter element");
+  return found;
+}
+void check_list(const RcpSelectionIndex &idx, Id parent, std::string_view name,
+                size_t count) {
+  auto nodes = idx.project.project().xml().nodes();
+  require(parent < nodes.size(), "invalid RCP filter list");
+  size_t actual = 0;
+  for (Id i = nodes[parent].first_child; i != none; i = nodes[i].next_sibling)
+    if (nodes[i].kind == RcpXmlNodeKind::element) {
+      require(nodes[i].name == name, "unknown RCP filter list entry");
+      ++actual;
+    }
+  require(actual == count, "inconsistent RCP filter list");
+}
+Hit scan_match(const RcpSelectionIndex &idx, Id props, Id runtime) {
+  if (runtime == none)
+    return Hit::inside;
+  auto runs = idx.project.project().voxel_tree_runtime();
+  require(runtime < runs.size(), "invalid RCP runtime index");
+  auto id = runs[runtime].id;
+  if (!id || id->empty())
+    return Hit::unknown;
+  const auto &p = idx.properties[props];
+  if (p.tree_lists == none)
+    return Hit::unknown;
+  check_list(idx, p.tree_lists, "Tree", p.scans.size());
+  Hit result = Hit::outside;
+  for (auto i : p.scans) {
+    require(i < idx.scans.size() && idx.scans[i].properties == props,
+            "invalid RCP selection scan");
+    const auto &s = idx.scans[i];
+    unique_element(idx, s.xml_node, "FileId", false);
+    unique_element(idx, s.xml_node, "Visible", false);
+    auto visible = layer_number(s.visible);
+    if (!s.visible && s.visible_node != none)
+      visible = 1;
+    if (visible && !*visible)
+      continue;
+    if (!s.file_id || s.file_id->empty()) {
+      if (result != Hit::inside)
+        result = Hit::unknown;
+    } else if (*s.file_id == *id) {
+      if (visible)
+        result = Hit::inside;
+      else if (result != Hit::inside)
+        result = Hit::unknown;
+    }
+  }
+  return result;
+}
+} // namespace
+struct RcpClipSetFilter::Impl {
+  struct Item {
+    RcpSelectionGeometry geometry;
+    std::vector<Plane> planes;
+  };
+  struct Group {
+    size_t end;
+    bool complement;
+  };
+  std::vector<RcpClipStage> stages;
+  std::vector<Item> items;
+  std::vector<Group> groups;
+  Impl(const RcpSelectionIndex &idx, Id id) {
+    require(id < idx.clip_sets.size(), "invalid RCP clip set");
+    const auto &set = idx.clip_sets[id];
+    auto list = unique_element(idx, set.xml_node, "AllSpatialFilters");
+    check_list(idx, list, "ClipNode", set.clips.size());
+    for (Id cid : set.clips) {
+      require(cid < idx.clips.size() && idx.clips[cid].set == id,
+              "invalid RCP clip link");
+      const auto &clip = idx.clips[cid];
+      unique_element(idx, clip.xml_node, "ClipOutSide");
+      auto outside = layer_number(clip.outside);
+      require(outside.has_value(), "invalid RCP clip direction");
+      auto n = clip.geometry_filters.size();
+      require(n == clip.limits.size(),
+              "RCP clip geometry and limit counts differ");
+      check_list(idx,
+                 unique_element(idx, clip.xml_node, "AllGeometryVolumeFilters"),
+                 "GeometryVolumeFilter", n);
+      auto limits = unique_element(idx, clip.xml_node, "LimitBoxList", n != 0);
+      if (limits != none)
+        check_list(idx, limits, "MultiPlaneFilter", n);
+      std::vector<Id> order(n, none);
+      for (auto fid : clip.geometry_filters) {
+        require(fid < idx.geometry_filters.size() &&
+                    idx.geometry_filters[fid].clip == cid,
+                "invalid RCP geometry filter link");
+        auto pos = layer_number(idx.geometry_filters[fid].order);
+        require(pos && *pos < n && order[*pos] == none,
+                "invalid RCP geometry filter order");
+        order[*pos] = fid;
+      }
+      for (size_t k = 0; k < n; ++k) {
+        auto fid = order[k];
+        const auto &filter = idx.geometry_filters[fid];
+        require(filter.selections.size() == 1, "ambiguous RCP clip selection");
+        auto sid = filter.selections.front();
+        require(sid < idx.selections.size(), "invalid RCP clip selection");
+        const auto &s = idx.selections[sid];
+        require(s.clip == cid && s.geometry_filter == filter.xml_node &&
+                    s.parent == none,
+                "invalid RCP clip selection owner");
+        require(s.kind == Kind::rectangle || s.kind == Kind::lasso ||
+                    s.kind == Kind::plane || s.kind == Kind::multi_plane,
+                "unsupported RCP clip shape");
+        unique_element(idx, s.xml_node, "GeometryVolumeType");
+        auto type = layer_number(s.volume_type);
+        require(type.has_value(), "invalid RCP geometry volume type");
+        auto lid = clip.limits[k];
+        require(lid < idx.clip_limits.size(), "invalid RCP clip limit");
+        const auto &limit = idx.clip_limits[lid];
+        require(limit.clip == cid && limit.plane_groups.size() == 1,
+                "ambiguous RCP clip limit");
+        auto gid = limit.plane_groups.front();
+        require(gid < idx.plane_groups.size(), "invalid RCP clip planes");
+        const auto &g = idx.plane_groups[gid];
+        require(g.kind == RcpPlaneGroup::Kind::clip_limit && g.clip == cid &&
+                    g.owner_node == limit.xml_node,
+                "invalid RCP clip plane owner");
+        check_list(idx, g.xml_node, "Plane", g.faces.size());
+        stages.push_back(
+            {cid, fid, sid, lid, gid, *type ? Op::subtract : Op::unite});
+        items.push_back(
+            {RcpSelectionGeometry(idx, sid), rcp_selection_planes(idx, gid)});
+      }
+      groups.push_back({items.size(), !*outside});
+    }
+  }
+  Hit run(const Query &q) const noexcept {
+    Hit result = Hit::inside;
+    size_t k = 0;
+    for (auto group : groups) {
+      Hit acc = Hit::outside;
+      for (; k < group.end; ++k) {
+        const auto &item = items[k];
+        auto h = q.test(item.planes);
+        if (h != Hit::outside)
+          h = intersection(h, q.test_filter(item.geometry));
+        acc = RcpOperationNode::apply(stages[k].operation, acc, h);
+      }
+      if (group.complement)
+        acc = RcpOperationNode::apply(Op::subtract, Hit::inside, acc);
+      result = intersection(result, acc);
+      if (result == Hit::outside)
+        break;
+    }
+    return result;
+  }
+};
+RcpClipSetFilter::RcpClipSetFilter(const RcpSelectionIndex &idx, Id id)
+    : impl_(std::make_shared<Impl>(idx, id)) {}
+std::span<const RcpClipStage> RcpClipSetFilter::stages() const noexcept {
+  return impl_->stages;
+}
+Hit RcpClipSetFilter::point(P p) const noexcept {
+  return valid_point(p) ? impl_->run({p, p, false}) : Hit::unknown;
+}
+Hit RcpClipSetFilter::box(P a, P b) const noexcept {
+  return valid_box(a, b) ? impl_->run({a, b, true}) : Hit::unknown;
+}
+
+struct RcpSelectionConstraints::Impl {
+  Hit scan = Hit::inside;
+  std::vector<Plane> limits;
+  std::optional<RcpClipSetFilter> clips;
+  Impl(const RcpSelectionIndex &idx, Id id, Id runtime) {
+    require(id < idx.properties.size(), "invalid RCP selection properties");
+    const auto &p = idx.properties[id];
+    unique_element(idx, p.xml_node, "TreeLists", false);
+    scan = scan_match(idx, id, runtime);
+    unique_element(idx, p.xml_node, "LimitBoxEnabled", false);
+    auto enabled = layer_number(p.limit_enabled);
+    require(!p.limit_enabled || enabled.has_value(), "invalid RCP limit flag");
+    if (p.limit_planes != none) {
+      require(p.plane_groups.size() == 1, "ambiguous RCP selection limit");
+      auto gid = p.plane_groups.front();
+      require(gid < idx.plane_groups.size(), "invalid RCP selection limit");
+      const auto &g = idx.plane_groups[gid];
+      require(g.kind == RcpPlaneGroup::Kind::common_limit &&
+                  g.owner_node == p.xml_node && g.xml_node == p.limit_planes &&
+                  g.faces.size() == 6,
+              "expected six RCP selection limit planes");
+      check_list(idx, g.xml_node, "Plane", 6);
+      limits = rcp_selection_planes(idx, gid);
+    } else
+      require(!enabled || !*enabled, "missing RCP selection limits");
+    if (p.clip_filters != none) {
+      unique_element(idx, p.xml_node, "ClipFilters");
+      check_list(idx, p.clip_filters, "MultiSpatialFilter", p.clip_sets.size());
+      require(p.clip_sets.size() <= 1, "ambiguous RCP selection clip set");
+      if (!p.clip_sets.empty()) {
+        auto set = p.clip_sets.front();
+        require(set < idx.clip_sets.size() &&
+                    idx.clip_sets[set].properties == id,
+                "invalid RCP selection clip set");
+        clips.emplace(idx, set);
+      }
+    }
+  }
+  Hit run(const Query &q) const noexcept {
+    if (scan == Hit::outside)
+      return scan;
+    auto h = intersection(scan, q.test(limits));
+    return h != Hit::outside && clips ? intersection(h, q.test_filter(*clips))
+                                      : h;
+  }
+};
+RcpSelectionConstraints::RcpSelectionConstraints(const RcpSelectionIndex &idx,
+                                                 Id props, Id runtime)
+    : impl_(std::make_shared<Impl>(idx, props, runtime)) {}
+Hit RcpSelectionConstraints::scan_status() const noexcept {
+  return impl_->scan;
+}
+std::span<const Plane> RcpSelectionConstraints::planes() const noexcept {
+  return impl_->limits;
+}
+const RcpClipSetFilter *RcpSelectionConstraints::clips() const noexcept {
+  return impl_->clips ? &*impl_->clips : nullptr;
+}
+Hit RcpSelectionConstraints::point(P p) const noexcept {
+  return valid_point(p) ? impl_->run({p, p, false}) : Hit::unknown;
+}
+Hit RcpSelectionConstraints::box(P a, P b) const noexcept {
+  return valid_box(a, b) ? impl_->run({a, b, true}) : Hit::unknown;
+}
+RcpSelectionFilter::RcpSelectionFilter(const RcpSelectionIndex &idx, Id id,
+                                       Id runtime, RcpOctreeOptions opt)
+    : geometry_(idx, id, opt) {
+  const auto &props = idx.selections[id].properties;
+  if (props.empty() && runtime == none)
+    return;
+  require(props.size() == 1 && props.front() < idx.properties.size() &&
+              idx.properties[props.front()].selection == id,
+          "missing or ambiguous RCP selection properties");
+  constraints_.emplace(idx, props.front(), runtime);
+}
+Hit RcpSelectionFilter::point(P p) const noexcept {
+  auto h = constraints_ ? constraints_->point(p) : Hit::inside;
+  return h == Hit::outside ? h : intersection(h, geometry_.point(p));
+}
+Hit RcpSelectionFilter::box(P a, P b) const noexcept {
+  auto h = constraints_ ? constraints_->box(a, b) : Hit::inside;
+  return h == Hit::outside ? h : intersection(h, geometry_.box(a, b));
 }
 } // namespace nwd

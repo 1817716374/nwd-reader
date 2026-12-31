@@ -167,6 +167,45 @@ nwd::RcpFilterResult reduce_filter(
 
 Place the result at `node - trees[tree].first` for `evaluate()`. Inspect `order_status`, `ordered_children` and `child_operation` for diagnostics. Missing or duplicate orders and unknown children yield `unknown` for that group. Reuse a single buffer for repeated queries.
 
+## Scan constraints and clip sets / 扫描约束与裁剪组
+
+对基础选择，使用 `RcpSelectionFilter` 合并几何、扫描可见性、限制面和选区附带的裁剪。输入点和盒应处于选区的坐标空间。对同一扫描构造一次后，可在多个线程中只读复用。要单独计算公共约束，向 `RcpSelectionConstraints` 传入 `index.properties` 的下标。
+
+Use `RcpSelectionFilter` for leaf geometry with scan visibility, limit planes and attached clips. Supply points and boxes in selection coordinates. Construct once per scan and share across threads for read-only queries. Use `RcpSelectionConstraints` with an index into `index.properties` for constraints alone.
+
+```cpp
+#include <nwd/rcp_filters.hpp>
+
+std::vector<nwd::RcpFilterResult> filter_scan(
+    const nwd::RcpSelectionIndex& index, nwd::Id selection,
+    nwd::Id runtime, std::span<const nwd::RcpSelectionPoint> points) {
+    nwd::RcpSelectionFilter filter(index, selection, runtime);
+    std::vector<nwd::RcpFilterResult> results;
+    results.reserve(points.size());
+    for (auto p : points)
+        results.push_back(filter.point(p));
+    return results;
+}
+```
+
+`runtime` 对应 `project().voxel_tree_runtime()` 的下标。传 `nwd::none` 跳过扫描匹配。匹配时逐字比较 `TreeLists/Tree/FileId` 和运行时 ID，至少一条可见的同 ID 记录即可通过。空列表拒绝，缺少列表或无法确定可见性时结果可能为 `unknown`。指定扫描时需要唯一的 `CommonProperties`。公共约束使用保存的六个限制面，即使 `LimitBoxEnabled` 为零。该字段仍可供调用方单独判断。
+
+Pass an index into `project().voxel_tree_runtime()` or `nwd::none` to skip the scan test. Any visible `TreeLists/Tree` with an exact `FileId` match passes. An empty list fails. Missing lists and unresolved visibility can yield `unknown`. A scan query requires a single `CommonProperties` record. Common tests use all six stored limit planes even when `LimitBoxEnabled` is zero. That flag remains available separately.
+
+`rcp_selection_scan_matrix(scan)` 从 `CurrentPos`、`CurrentRot`、`CurrentScale` 构造保存时的扫描矩阵。`rcp_selection_global_matrix(properties)` 读取 `GlobalTransform`。两者按列存放。查询不会自动套用这些矩阵、`GlobalOffset`、坐标系换算或 `Inverted`。保存时与当前的扫描位置可能不同。
+
+`rcp_selection_scan_matrix(scan)` uses the saved `CurrentPos`, `CurrentRot` and `CurrentScale`. `rcp_selection_global_matrix(properties)` decodes `GlobalTransform`. Both return column-major matrices. Queries leave these transforms, `GlobalOffset`, coordinate conversions and `Inverted` to the caller. A saved scan pose can differ from the current one.
+
+### Clip order / 裁剪次序
+
+`RcpClipSetFilter(index, set)` 接收 `index.clip_sets` 的下标。`stages()` 按执行顺序给出裁剪节点、几何过滤器、选择、限制体、平面组的下标及运算。每个节点从空集开始，按从零起的 `GeometryVolumeFilterOrder` 取几何，与 `LimitBoxList` 中对应位置的平面组求交。几何的 `GeometryVolumeType` 为零时加入，非零时扣除。节点的 `ClipOutSide` 为零时对该节点结果取反。组内所有节点求交，空组通过。`OperationFlag` 和节点的 `TreeList` 可单独读取。组合选择的 `subtree_count` 范围内可能夹有附带裁剪的选择记录，`evaluate_selection` 会跳过这些位置。
+
+Construct `RcpClipSetFilter(index, set)` with an index into `index.clip_sets`. Its `stages()` span links clips, geometry filters, selections, limits and plane groups in execution order. Each node starts empty. Intersect each geometry with the corresponding positional entry in `LimitBoxList` using zero-based `GeometryVolumeFilterOrder`. Add for geometry `GeometryVolumeType` zero and subtract for nonzero. Complement the node result for `ClipOutSide` zero. Intersect all nodes, accepting an empty set. The set's `OperationFlag` and individual `TreeList` records remain metadata. Within a composite's `subtree_count` span, `evaluate_selection` skips interleaved clip selections.
+
+裁剪支持矩形、套索、平面与多平面。序号有歧义、配对不全或形状不支持时，构造函数抛出 `nwd::Error`。仍可通过原始索引检查记录。
+
+Clip geometry supports rectangles, lassos, planes and multi-plane selections. Ambiguous orders, incomplete pairs and unsupported shapes raise `nwd::Error` at construction. The original index remains available for inspection.
+
 ## Octree and sphere selections
 
 `<nwd/rcp_octree.hpp>` 提供两种可复用的形状查询。八叉树构造函数接收 `index.shapes` 中的八叉树形状，球组构造函数接收 `index.selections` 中球体选择的下标。两者构造完成后均可独立于原工程使用，多线程只读查询不需要共享临时缓冲区。

@@ -1946,7 +1946,8 @@ RcpSelectionIndex::RcpSelectionIndex(const RcpProjectReader &reader,
   struct Scope {
     Id at = none, tree = none, node = none, selection = none, clip = none,
        volume = none, filter = none, imp = none;
-    Id plane_group = none, clip_limit = none;
+    Id plane_group = none, clip_limit = none, properties = none,
+       clip_set = none, geometry_record = none, limit_record = none;
     RcpField filter_id, filter_order, limit_type;
   };
   std::vector<Scope> stack;
@@ -2015,22 +2016,55 @@ RcpSelectionIndex::RcpSelectionIndex(const RcpProjectReader &reader,
       take();
       nodes[c.node].filters.push_back(i);
       c.imp = i;
-    } else if (n == "ClipNode" && parent == "AllSpatialFilters" &&
-               c.tree == none && c.clip == none) {
+    } else if ((n == "MultiSpatialFilter" &&
+                (parent == "ClipManager" || parent == "ClipFilters")) ||
+               n == "ClippingBoundaries") {
       take();
+      const Id owner = parent == "ClipFilters" ? c.properties : none;
+      c = Scope{};
+      c.at = i;
+      c.clip_set = static_cast<Id>(clip_sets.size());
+      auto &set = clip_sets.emplace_back();
+      set.xml_node = i;
+      set.owner_node = e.parent;
+      set.properties = owner;
+      set.operation_flag = value("OperationFlag");
+      if (owner != none)
+        properties[owner].clip_sets.push_back(c.clip_set);
+    } else if (n == "ClipNode" && parent == "AllSpatialFilters") {
+      take();
+      const Id set = c.clip_set != none &&
+                             clip_sets[c.clip_set].xml_node == all[e.parent].parent
+                         ? c.clip_set : none;
       c = Scope{};
       c.at = i;
       c.clip = static_cast<Id>(clips.size());
-      clips.push_back({i, e.parent, attr("guid"), value("ClipOutSide"), {}});
+      auto &clip = clips.emplace_back();
+      clip.xml_node = i;
+      clip.filters = e.parent;
+      clip.guid = attr("guid");
+      clip.outside = value("ClipOutSide");
+      clip.set = set;
+      if (set != none)
+        clip_sets[set].clips.push_back(c.clip);
     } else if (n == "MultiPlaneFilter" && parent == "LimitBoxList" &&
-               c.clip != none && c.selection == none) {
+               c.clip != none && clips[c.clip].xml_node == all[e.parent].parent) {
+      take();
       c.clip_limit = i;
       c.limit_type = value("GeometryVolumeType");
+      c.limit_record = static_cast<Id>(clip_limits.size());
+      clips[c.clip].limits.push_back(c.limit_record);
+      clip_limits.push_back({i, c.clip, c.limit_type, {}});
     } else if (n == "GeometryVolumeFilter" &&
-               parent == "AllGeometryVolumeFilters" && c.clip != none) {
+               parent == "AllGeometryVolumeFilters" && c.clip != none &&
+               clips[c.clip].xml_node == all[e.parent].parent) {
+      take();
       c.filter = i;
       c.filter_id = attr("id");
       c.filter_order = attr("GeometryVolumeFilterOrder");
+      c.geometry_record = static_cast<Id>(geometry_filters.size());
+      clips[c.clip].geometry_filters.push_back(c.geometry_record);
+      geometry_filters.push_back({i, c.clip, c.filter_order, c.filter_id, {}});
     } else if ((parent == "ImpFilter" && c.imp == e.parent && c.node != none) ||
                (parent == "GeometryVolumeFilter" && c.filter == e.parent &&
                 c.filter != none) ||
@@ -2057,6 +2091,8 @@ RcpSelectionIndex::RcpSelectionIndex(const RcpProjectReader &reader,
             selections[c.selection].ordered_children.push_back(id);
           else if (c.node != none)
             nodes[c.node].selections.push_back(id);
+          else if (c.geometry_record != none)
+            geometry_filters[c.geometry_record].selections.push_back(id);
           sel.clip = c.clip;
           sel.order = attr("SelectionOrder");
           sel.volume_type = value("GeometryVolumeType");
@@ -2066,6 +2102,7 @@ RcpSelectionIndex::RcpSelectionIndex(const RcpProjectReader &reader,
             sel.filter_order = c.filter_order;
           }
           c.selection = id;
+          c.properties = none;
           c.volume = c.plane_group = c.clip_limit = none;
           break;
         }
@@ -2080,8 +2117,8 @@ RcpSelectionIndex::RcpSelectionIndex(const RcpProjectReader &reader,
     } else if (n == "CommonProperties" && c.selection != none &&
                selections[c.selection].xml_node == e.parent) {
       take();
-      selections[c.selection].properties.push_back(
-          static_cast<Id>(properties.size()));
+      c.properties = static_cast<Id>(properties.size());
+      selections[c.selection].properties.push_back(c.properties);
       auto &p = properties.emplace_back();
       p.xml_node = i;
       p.selection = c.selection;
@@ -2100,10 +2137,18 @@ RcpSelectionIndex::RcpSelectionIndex(const RcpProjectReader &reader,
       p.bounds = child("BoundingBox");
       p.limit_planes = child("LimitBoxPlanes");
       p.tree_lists = child("TreeLists");
+      p.limit_enabled = value("LimitBoxEnabled");
+      p.coordinate_system_changed = value("CoordinateSystemChanged");
+      p.coordinate_node = child("CoordinateSystem");
+      p.coordinate_system = value("CoordinateSystem");
+      p.vertical_coordinate_system =
+          rcp_child_value(xml, p.coordinate_node, "VerticalCoordinateSystem");
+      p.global_transform = child("GlobalTransform");
+      p.clip_filters = child("ClipFilters");
       p.offset = rcp_project_vector3(xml, i, "GlobalOffset");
       p.minimum = rcp_project_vector3(xml, p.bounds, "Min");
       p.maximum = rcp_project_vector3(xml, p.bounds, "Max");
-      if (auto matrix = child("GlobalTransform"); matrix != none) {
+      if (auto matrix = p.global_transform; matrix != none) {
         for (size_t j = 0; j < 16; ++j) {
           const char name[] = {'m', char('1' + j / 4), char('1' + j % 4), 0};
           p.transform[j] = xml.attribute(matrix, name);
@@ -2147,7 +2192,10 @@ RcpSelectionIndex::RcpSelectionIndex(const RcpProjectReader &reader,
         else if (parent == "MultiPlaneFilter") {
           group.kind = Group::clip_limit;
           group.volume_type = c.limit_type;
+          clip_limits[c.limit_record].plane_groups.push_back(c.plane_group);
         }
+        if (group.kind == Group::common_limit && c.properties != none)
+          properties[c.properties].plane_groups.push_back(c.plane_group);
         if (c.selection != none)
           selections[c.selection].plane_groups.push_back(c.plane_group);
         if (c.clip != none)
@@ -2169,6 +2217,20 @@ RcpSelectionIndex::RcpSelectionIndex(const RcpProjectReader &reader,
         scan.clip = c.clip;
         scan.index = attr("Index");
         scan.file_id = value("FileId");
+        scan.visible_node = child("Visible");
+        scan.visible = value("Visible");
+        scan.position = rcp_project_vector3(xml, i, "CurrentPos");
+        scan.rotation = rcp_project_vector3(xml, i, "CurrentRot");
+        scan.scale = rcp_project_vector3(xml, i, "CurrentScale");
+        const Id sid = static_cast<Id>(scans.size() - 1);
+        if (parent == "TreeLists" && c.properties != none &&
+            all[e.parent].parent == properties[c.properties].xml_node) {
+          scan.properties = c.properties;
+          properties[c.properties].scans.push_back(sid);
+        } else if (parent == "TreeList" && c.clip != none &&
+                   all[e.parent].parent == clips[c.clip].xml_node) {
+          clips[c.clip].scans.push_back(sid);
+        }
         if (auto g = layer_guid(scan.file_id))
           scan.scan = project.find_scan(*g);
       } else if (n == "Plane" &&
@@ -2229,7 +2291,9 @@ RcpSelectionIndex::RcpSelectionIndex(const RcpProjectReader &reader,
   for (size_t i = selections.size(); i-- > 0;) {
     auto &sel = selections[i];
     if (sel.parent != none) {
-      selections[sel.parent].subtree_count += sel.subtree_count;
+      // Attached clip geometry can occur between two direct children.
+      auto &span = selections[sel.parent].subtree_count;
+      span = std::max(span, static_cast<Id>(i + sel.subtree_count - sel.parent));
       if (sel.properties.size() == 1) {
         auto type = layer_number(properties[sel.properties[0]].type);
         if (type)
@@ -2282,6 +2346,8 @@ RcpFilterResult RcpSelectionIndex::evaluate_selection(
     --offset;
     const auto id = root + offset;
     const auto &sel = selections[id];
+    if (sel.clip != selections[root].clip)
+      continue;
     if (sel.kind != RcpSelection::Kind::multi) {
       scratch[offset] = sel.subtree_count == 1 ? leaves[offset] : R::unknown;
       continue;
@@ -2292,7 +2358,7 @@ RcpFilterResult RcpSelectionIndex::evaluate_selection(
     else {
       for (Id child : sel.ordered_children) {
         if (child <= id || child - root >= count ||
-            selections[child].parent != id)
+            selections[child].parent != id || selections[child].clip != sel.clip)
           return R::unknown;
         auto op = selections[child].child_operation;
         if (op != Op::unite && op != Op::subtract)
