@@ -31,6 +31,110 @@ struct PrimitiveElement {
   bool repeated_slot = false, repeated_position_index = false;
 };
 
+// Optional, caller-supplied view criteria in local geometry coordinates.
+// A zero scale selects the stored levels. No current camera is inferred.
+struct CircularViewCriteria {
+  std::array<double, 3> eye{}, direction{};
+  double scale = 0;
+};
+
+struct CircularRing {
+  std::array<float, 3> origin{};
+  Id first_slot = 0, segments = 0;
+};
+struct CircularVertex {
+  std::array<float, 3> position, normal;
+};
+
+// Self-contained representation of a disk or an uncapped cylinder.
+// Slot identities are local to this representation. Seams share slot zero
+// of each ring. A disk has one additional slot (0) at its center.
+class CircularRepresentation {
+  std::array<CircularRing, 7> rings_{};
+  std::array<float, 3> x_, y_, normal_;
+  float radius_;
+  Id ring_count_ = 0, count_ = 0;
+  bool reversed_ = false, degenerate_ = false;
+  CircularRepresentation() = default;
+  friend std::optional<CircularRepresentation>
+  circular_representation(const CircularGeometry &,
+                          const CircularViewCriteria &) noexcept;
+
+public:
+  Id size() const noexcept { return count_; }
+  Id vertex_count() const noexcept {
+    auto &r = rings_[ring_count_ - 1];
+    return r.first_slot + r.segments;
+  }
+  // From finer to coarser, in saved order for equal end levels.
+  std::span<const CircularRing> rings() const noexcept {
+    return {rings_.data(), ring_count_};
+  }
+  // Zero radius, zero section cross product or coincident end origins.
+  // Distinct slots are retained even when their positions coincide.
+  bool degenerate() const noexcept { return degenerate_; }
+  bool reversed() const noexcept { return reversed_; }
+  CircularVertex vertex(Id slot) const;
+  std::array<float, 3> position(Id slot) const { return vertex(slot).position; }
+
+  // strip identifies the band and offset the triangle within that band.
+  // Return false from the callback to stop early.
+  template <class F> bool visit_while(F &&emit) const {
+    PrimitiveElement e;
+    e.size = 3;
+    e.ordinal = 0;
+    auto triangle = [&](Id a, Id b, Id c) {
+      if (reversed_)
+        std::swap(b, c);
+      e.slots = {a, b, c};
+      if (!emit(std::as_const(e)))
+        return false;
+      ++e.ordinal;
+      ++e.offset;
+      return true;
+    };
+    auto slot = [](const CircularRing &r, Id i) {
+      return r.first_slot + (i == r.segments ? 0 : i);
+    };
+    if (ring_count_ == 1) {
+      e.strip = e.offset = 0;
+      const auto &r = rings_[0];
+      for (Id i = 0; i < r.segments; ++i)
+        if (!triangle(0, slot(r, i), slot(r, i + 1)))
+          return false;
+      return true;
+    }
+    for (Id band = 0; band + 1 < ring_count_; ++band) {
+      e.strip = band;
+      e.offset = 0;
+      auto &fine = rings_[band];
+      auto &coarse = rings_[band + 1];
+      const Id ratio = fine.segments / coarse.segments;
+      Id i = 0;
+      for (Id j = 0; j < coarse.segments; ++j) {
+        const Id base = slot(coarse, j);
+        for (Id k = 0; k < ratio; ++k, ++i)
+          if (!triangle(slot(fine, i), slot(fine, i + 1), base))
+            return false;
+        if (!triangle(base, slot(fine, i), slot(coarse, j + 1)))
+          return false;
+      }
+    }
+    return true;
+  }
+  template <class F> void visit(F &&emit) const {
+    visit_while([&](const PrimitiveElement &e) {
+      emit(e);
+      return true;
+    });
+  }
+};
+// Nonfinite inputs and unsupported signed levels have no representation.
+// The raw CircularGeometry is unchanged, including its creation count.
+std::optional<CircularRepresentation>
+circular_representation(const CircularGeometry &,
+                        const CircularViewCriteria & = {}) noexcept;
+
 // Checked, borrowed view. Construct once per shared primitive. Keep all
 // source arrays alive and unchanged while using this view.
 class PrimitiveView {

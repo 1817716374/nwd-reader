@@ -346,6 +346,7 @@ struct MembershipReader {
   std::optional<SavedItemPathIndex> zone_index;
   std::map<const Model *, ModelIndex> fragments;
   std::map<const Geometry *, PrimitiveView> primitives;
+  std::map<const Geometry *, std::optional<CircularRepresentation>> circular;
   void zones(SelectionMembership &out, const SavedItems &saved,
              SavedItemLocation source, Id target, const SavedSelection &v) {
     work(v.item_paths.size());
@@ -459,15 +460,25 @@ struct MembershipReader {
         if (geometry == none)
           return {};
         auto &g = m.geometries.at(geometry);
-        if (g.type < 94 || g.type > 96)
+        if ((g.type < 94 || g.type > 96) && g.type != 104 && g.type != 105)
           return {};
+        auto mat = project ? project_world_matrix(*context.project, node, id)
+                           : world_matrix(m, ins);
+        if (g.type == 104 || g.type == 105) {
+          auto [it, inserted] = circular.try_emplace(&g);
+          if (inserted)
+            it->second = circular_representation(*circular_geometry(g));
+          const auto &rep = it->second;
+          if (!rep || rep->degenerate())
+            return {};
+          work(rep->size() + rep->vertex_count());
+          return box.test(detail::CircularZoneView(*rep), mat, contained);
+        }
         if (!primitives.contains(&g))
           work(g.coordinate_indices.size() + g.strip_lengths.size() +
                g.strip_indices.size());
         auto &p = primitives.try_emplace(&g, g).first->second;
         work(p.size() + p.strip_lengths().size());
-        auto mat = project ? project_world_matrix(*context.project, node, id)
-                           : world_matrix(m, ins);
         return box.test(p, mat, contained);
       };
       // A single zone must accept the whole path in containment mode.

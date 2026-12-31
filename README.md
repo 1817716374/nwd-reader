@@ -149,7 +149,7 @@ auto camera_in_target = nwd::transformed_camera(saved_camera, placement);
 
 文字的 `Geometry::text_fields` 保留参数数量、字符串是否为 NULL，以及样式采用共享表索引还是图内对象引用。通过 `resolve_text_style(model, geometry)` 获取样式与状态：`resolved` 表示可用的文字样式，`null_style` 表示空样式，`unavailable` 表示表未加载或索引不可用，`wrong_type` 表示原始引用指向其他类别。返回的图视图依赖所属 Model/Geometry 的有效期；原始引用仍可检查，不能把不同索引空间混用。
 
-内部版本 103 前文字保存 8 个参数，103 起为 12 个，均按原始顺序存入 `parameters`。圆的前 9 个参数分别是原点、X 轴和 Y 轴，最后一个是半径；圆柱保存两个原点、截面的 X 轴和 Y 轴以及半径。库返回参数，不生成字形或离散曲面；负值、负零及非有限值保留，调用方自行决定处理策略。
+内部版本 103 前文字保存 8 个参数，103 起为 12 个，均按原始顺序存入 `parameters`。圆的前 9 个参数分别是原点、X 轴和 Y 轴，最后一个是半径；圆柱保存两个原点、截面的 X 轴和 Y 轴以及半径。读取时保留原始参数，包括负值、负零及非有限值。圆盘和圆柱侧面可通过 `circular_representation()` 按需遍历。字形由调用方处理。
 
 `Geometry::external` 保存 loader、format、原始路径、Schema 属性、标志和边界。`null_strings` 区分三个源字符串的 NULL 状态。`payload_decoded` 仅表示描述字段已解码；`unparsed_payload` 保留原始载荷，即使字段已解码也不丢弃。共享描述及其属性按源对象复用。
 
@@ -1235,9 +1235,9 @@ for (const auto& use : result.uses) {
 
 **旧版区域求值 / Evaluating legacy zones**
 
-`options.zone_space` 默认关闭。确认区域的坐标系后，选择 `nwd::ZoneSpace::source_model`（NWD/NWC 源模型单位）或 `project_meters`（工程世界坐标，米）。区域仿射按选定坐标系解释。对保存的点、线段和三角形执行闭合长方体测试。相交模式只需一个片段相交。完全包含要求同一路径的所有直接片段都在同一个区域内，再合并各区域的路径。查看 `zone_hit`、`stats.zones` 和组内问题。缺少引用、无效变换、旧式内联投影和无法判定的图元可能使结果不完整。产品拾取容差、运行时可见性和动态几何仍可能影响结果。
+`options.zone_space` 默认关闭。确认区域的坐标系后，选择 `nwd::ZoneSpace::source_model`（NWD/NWC 源模型单位）或 `project_meters`（工程世界坐标，米）。区域仿射按选定坐标系解释。闭合长方体测试支持保存的点、线段和三角形，以及按默认级别生成的圆盘和圆柱侧面三角形。退化圆盘和圆柱的测试结果为未知。相交模式只需一个片段相交。完全包含要求同一路径的所有直接片段都在同一个区域内，再合并各区域的路径。查看 `zone_hit`、`stats.zones` 和组内问题。缺少引用、无效变换、旧式内联投影和无法判定的图元可能使结果不完整。产品拾取容差、运行时可见性和动态几何仍可能影响结果。
 
-`options.zone_space` defaults to disabled. Once the cuboid frame is known, choose `nwd::ZoneSpace::source_model` for NWD/NWC source units or `project_meters` for project world coordinates in meters. The cuboid affine is interpreted in that frame. The closed-box test uses stored points, line segments and triangles. Intersection needs one intersecting fragment. Containment requires every direct fragment of a path to lie inside the same zone before combining paths across zones. Inspect `zone_hit`, `stats.zones` and group issues. Missing targets, invalid transforms, legacy inline projections and undecidable primitives can leave partial results. Application pick tolerances, runtime visibility and dynamic geometry may affect the result.
+`options.zone_space` defaults to disabled. Once the cuboid frame is known, choose `nwd::ZoneSpace::source_model` for NWD/NWC source units or `project_meters` for project world coordinates in meters. The cuboid affine is interpreted in that frame. The closed-box test uses stored points, segments and triangles, plus disk and cylinder wall triangles at default detail levels. Degenerate disks and cylinders give an unknown result. Intersection needs one intersecting fragment. Containment requires every direct fragment of a path to lie inside the same zone before combining paths across zones. Inspect `zone_hit`, `stats.zones` and group issues. Missing targets, invalid transforms, legacy inline projections and undecidable primitives can leave partial results. Application pick tolerances, runtime visibility and dynamic geometry may affect the result.
 
 **任务树汇总 / Task hierarchy summaries**
 
@@ -1650,6 +1650,12 @@ void inspect_geometry(const nwd::Geometry &geometry) {
     if (auto shape = nwd::circular_geometry(geometry)) {
         const auto radius = shape->radius;
         const auto segments = shape->first_segments();
+        if (auto rep = nwd::circular_representation(*shape)) {
+            rep->visit([&](const nwd::PrimitiveElement& triangle) {
+                const auto first = rep->vertex(triangle.slots[0]);
+                // first.position, first.normal
+            });
+        }
         return;
     }
     if (geometry.type < 94 || geometry.type > 96) return;
@@ -1676,6 +1682,14 @@ void inspect_geometry(const nwd::Geometry &geometry) {
 - Types 94, 95 and 96 yield triangles, line segments and points. The zero-based `ordinal` includes repeated entries. Triangle winding accounts for strip parity. `strip` identifies the strip or is `none` for points. `offset` is the starting entry within a strip or the point index. `repeated_slot` and `repeated_position_index` distinguish duplicate vertex slots from duplicate position indices. Skipping the latter reproduces the triangle filter in `triangle_indices()`. Neither flag tests collinearity or spatial tolerance.
 - `circular_geometry()` 读取圆和圆柱的截面基向量、原点及半径。圆柱另有第二原点和第二端的细节级别。级别 0 到 6 对应每圈 4 到 256 段，超出时返回空选项并保留级别。`primitive_count()` 仅对已知级别的圆和两端级别相同的圆柱返回创建时的图元数。参数未经归一化。`zero_frame()` 仅表示两组基向量均为零。
 - `circular_geometry()` reads the section axes, origin and radius of a circle or cylinder. A cylinder has a second origin and a level of detail at each end. Saved levels 0 through 6 correspond to 4 through 256 segments per circumference. Other levels remain available with no segment count. `primitive_count()` reports the creation count for supported circle levels and cylinders with matching supported end levels. Axes retain their original lengths. `zero_frame()` checks only whether both axes are zero.
+
+`circular_representation(*shape)` 按保存的级别返回圆盘或无端盖圆柱的局部三角形。圆心占槽 0。圆柱按从密到疏的顺序排列截面环，`reversed()` 表示从第二端开始，三角形绕序已相应调整。两端级别相差超过一级时逐级过渡。用 `rings()` 查看每环的起始槽、段数和原点，用 `size()` 获取实际三角形数。`strip` 表示环带编号，`offset` 表示带内三角形序号。接缝共享槽。可按 `vertex_count()` 一次性读取各槽，跨实例复用。`vertex()` 返回位置和未经归一化的法线。`visit_while()` 支持提前停止。
+
+`circular_representation(*shape)` exposes local triangles for a disk or an uncapped cylinder at the saved levels. Disk slot 0 is the center. Cylinder rings run from fine to coarse. If `reversed()` is true, traversal starts at the second end and winding is already adjusted. Levels change one step per band. Use `rings()` for slot starts, segment counts and origins, and `size()` for the triangle count. Each triangle carries a band index in `strip` and an index within the band in `offset`. Seams share slots. Read `vertex_count()` slots once for reuse across instances. Each `vertex()` has a position and an unnormalized normal. Use `visit_while()` to stop early.
+
+只在生成表示时将非负级别限制到 6。负半径、无法解释的有符号级别或不安全的数值范围会返回空选项。零半径、截面叉积为零或两端重合时保留槽并标记 `degenerate()`。如需按视图选级，可传入 `CircularViewCriteria`，在几何局部坐标中给定视点、观察方向和投影比例。比例为零时使用保存的级别。正比例时按每端的半径乘比例再除以沿观察方向的深度选级，深度非正时用最高级。
+
+Representation generation caps nonnegative levels at 6. A negative radius, unsupported signed level or unsafe numeric range returns an empty optional. Zero radius, a zero section cross product or coincident ends preserve the slots and set `degenerate()`. For view-dependent levels pass `CircularViewCriteria` with a local eye, direction and projection scale. Zero scale selects the stored levels. Positive scale selects each end by radius times scale divided by depth along the view direction. Nonpositive depth selects the finest level.
 
 ### JSON 材质图 / JSON material graphs
 

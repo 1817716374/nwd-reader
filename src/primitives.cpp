@@ -1,5 +1,8 @@
 #include "nwd/primitives.hpp"
 #include "internal.hpp"
+#include <cmath>
+#include <numbers>
+#include <limits>
 namespace nwd {
 using detail::require;
 std::optional<uint32_t> CircularGeometry::first_segments() const noexcept {
@@ -48,10 +51,162 @@ std::optional<CircularGeometry> circular_geometry(const Geometry &g) noexcept {
   }
   return result;
 }
+namespace {
+using Triple = std::array<float, 3>;
+bool finite_vector(const auto &v) {
+  return std::all_of(v.begin(), v.end(),
+                     [](auto x) { return std::isfinite(x); });
+}
+std::array<float, 2> circle_sample(Id index) {
+  // Reflect one quadrant. Keep the four cardinal points exact.
+  static const auto quadrant = [] {
+    std::array<std::array<float, 2>, 65> table{};
+    table[0] = {1, 0};
+    table[64] = {0, 1};
+    constexpr double step = std::numbers::pi / 128;
+    double angle = step;
+    for (Id i = 1; i < 64; ++i, angle += step)
+      table[i] = {float(std::cos(angle)), float(std::sin(angle))};
+    return table;
+  }();
+  const Id t = index % 128;
+  auto pair = quadrant[t > 64 ? 128 - t : t];
+  if (index > 64 && index <= 192)
+    pair[0] = -pair[0];
+  if (index > 128)
+    pair[1] = -pair[1];
+  return pair;
+}
+} // namespace
+std::optional<CircularRepresentation>
+circular_representation(const CircularGeometry &g,
+                        const CircularViewCriteria &view) noexcept {
+  const bool cylinder = g.second_origin.has_value();
+  if (cylinder != g.second_level.has_value() || !finite_vector(g.origin) ||
+      (cylinder && !finite_vector(*g.second_origin)) ||
+      !finite_vector(g.x_axis) || !finite_vector(g.y_axis) ||
+      !std::isfinite(g.radius) || g.radius < 0 || !std::isfinite(view.scale) ||
+      view.scale < 0)
+    return {};
+  CircularRepresentation r;
+  r.radius_ = g.radius;
+  r.x_ = g.x_axis;
+  r.y_ = g.y_axis;
+  for (unsigned i = 0; i < 3; ++i) {
+    unsigned a = (i + 1) % 3, b = (i + 2) % 3;
+    r.normal_[i] = r.x_[a] * r.y_[b] - r.x_[b] * r.y_[a];
+  }
+  r.degenerate_ = g.radius == 0 || r.normal_ == Triple{};
+  if (!finite_vector(r.normal_))
+    return {};
+  // Reject unsafe float ranges before traversal, including either
+  // intermediate radial sum and the final translated coordinate.
+  for (unsigned i = 0; i < 3; ++i) {
+    const double extent = std::abs(double(r.x_[i])) + std::abs(double(r.y_[i]));
+    const double center =
+        std::max(std::abs(g.origin[i]),
+                 cylinder ? std::abs((*g.second_origin)[i]) : 0.f);
+    if ((cylinder && extent > std::numeric_limits<float>::max()) ||
+        center + double(g.radius) * extent > std::numeric_limits<float>::max())
+      return {};
+  }
+  uint32_t first = g.first_level, last = g.second_level.value_or(0);
+  if (view.scale != 0) {
+    if (!finite_vector(view.eye) || !finite_vector(view.direction) ||
+        view.direction == std::array<double, 3>{})
+      return {};
+    auto dot = [&](const auto &p) {
+      return view.direction[0] * p[0] + view.direction[1] * p[1] +
+             view.direction[2] * p[2];
+    };
+    const double eye = dot(view.eye);
+    const double projected = view.scale * g.radius;
+    if (!std::isfinite(eye) || !std::isfinite(projected))
+      return {};
+    auto level = [&](const Triple &p) -> uint32_t {
+      const double depth = dot(p) - eye;
+      if (!std::isfinite(depth))
+        return 7;
+      if (depth <= 0)
+        return 6;
+      constexpr std::array<double, 6> thresholds{3, 13, 52, 207, 830, 3320};
+      return uint32_t(std::upper_bound(thresholds.begin(), thresholds.end(),
+                                       projected / depth) -
+                      thresholds.begin());
+    };
+    first = level(g.origin);
+    if (cylinder)
+      last = level(*g.second_origin);
+    if (first > 6 || last > 6)
+      return {};
+  } else {
+    if (first > (cylinder ? 0xffffu : 0x7fffffffu) || last > 0x7fff)
+      return {};
+    first = std::min(first, 6u);
+    last = std::min(last, 6u);
+  }
+  if (!cylinder) {
+    for (unsigned i = 0; i < 3; ++i) {
+      r.x_[i] *= g.radius;
+      r.y_[i] *= g.radius;
+    }
+    if (!finite_vector(r.x_) || !finite_vector(r.y_))
+      return {};
+    r.count_ = 4u << first;
+    r.ring_count_ = 1;
+    r.rings_[0] = {g.origin, 1, r.count_};
+    return r;
+  }
+  Triple start = g.origin, end = *g.second_origin;
+  r.degenerate_ |= start == end;
+  if (first < last) {
+    std::swap(first, last);
+    std::swap(start, end);
+    r.reversed_ = true;
+  }
+  const Id bands = std::max(1u, first - last);
+  r.ring_count_ = bands + 1;
+  r.rings_[0] = {start, 0, 4u << first};
+  Triple step{};
+  if (bands > 1)
+    for (unsigned i = 0; i < 3; ++i)
+      step[i] = (end[i] - start[i]) / float(bands);
+  for (Id i = 1; i <= bands; ++i) {
+    const auto &prev = r.rings_[i - 1];
+    Triple center = end;
+    if (i < bands) {
+      for (unsigned k = 0; k < 3; ++k)
+        center[k] = prev.origin[k] + step[k];
+      if (!finite_vector(center))
+        return {};
+    }
+    const Id n = i == bands ? 4u << last : prev.segments / 2;
+    r.rings_[i] = {center, prev.first_slot + prev.segments, n};
+    r.count_ += prev.segments + n;
+  }
+  return r;
+}
+CircularVertex CircularRepresentation::vertex(Id slot) const {
+  require(slot < vertex_count(), "circular vertex outside representation");
+  if (ring_count_ == 1 && slot == 0)
+    return {rings_[0].origin, normal_};
+  Id i = ring_count_ - 1;
+  while (slot < rings_[i].first_slot)
+    --i;
+  const auto &ring = rings_[i];
+  auto [c, s] = circle_sample((slot - ring.first_slot) * (256 / ring.segments));
+  CircularVertex result;
+  for (unsigned k = 0; k < 3; ++k) {
+    float v = x_[k] * c + y_[k] * s;
+    result.normal[k] = ring_count_ == 1 ? normal_[k] : v;
+    result.position[k] = ring.origin[k] + (ring_count_ == 1 ? v : radius_ * v);
+  }
+  return result;
+}
 PrimitiveView::PrimitiveView(const Geometry &g)
     : type_(g.type), encoding_(g.strip_encoding), xyz_(g.coordinates),
-      positions_(g.coordinate_indices),
-      lengths_(g.strip_lengths), indices_(g.strip_indices) {
+      positions_(g.coordinate_indices), lengths_(g.strip_lengths),
+      indices_(g.strip_indices) {
   validate(indices_.empty() && encoding_.implicit(), false);
   for (const auto &a : g.attributes)
     attach(a);

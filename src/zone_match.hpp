@@ -1,9 +1,30 @@
 #pragma once
 #include <nwd/primitives.hpp>
+#include <bitset>
 #include <cmath>
 #include <limits>
 
 namespace nwd::detail {
+// At most two 256-slot rings or a descending sequence 256..4.
+// Keep only the slots touched by this test, with no per-instance heap data.
+struct CircularZoneView {
+  const CircularRepresentation &source;
+  mutable std::array<std::array<float, 3>, 512> positions;
+  mutable std::bitset<512> ready;
+  explicit CircularZoneView(const CircularRepresentation &r) : source(r) {}
+  Id size() const noexcept { return source.size(); }
+  std::array<float, 3> position(Id slot) const {
+    if (!ready[slot]) {
+      positions[slot] = source.position(slot);
+      ready.set(slot);
+    }
+    return positions[slot];
+  }
+  template <class F> bool visit_while(F &&emit) const {
+    return source.visit_while(std::forward<F>(emit));
+  }
+};
+
 // Closed cuboid in its local coordinates. The three rows below are the
 // inverse of the basis stored in the zone, without its translation.
 struct ZoneFrame {
@@ -96,8 +117,8 @@ struct ZoneFrame {
     return true;
   }
 
-  std::optional<bool> test(const PrimitiveView &view,
-                           const std::array<double, 16> &mat,
+  template <class View>
+  std::optional<bool> test(const View &view, const std::array<double, 16> &mat,
                            bool contained) const {
     if (view.size() == 0 || mat[3] != 0 || mat[7] != 0 || mat[11] != 0 ||
         mat[15] != 1)
