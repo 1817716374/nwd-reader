@@ -326,6 +326,9 @@ void read_presenter(PresenterData &, Cursor &, uint32_t, bool, const Options &);
 void read_presenter_lights(PresenterLights &, Cursor &, uint32_t,
                            const Options &);
 void read_render_style(RenderStyleData &, Cursor &, uint32_t, const Options &);
+void read_foreground(PresenterForeground &, Cursor &, uint32_t, const Options &);
+void read_environment(PresenterEnvironment &, Cursor &, const Options &);
+void read_rpc(PresenterRpcData &, Cursor &, const Options &);
 void read_path_identity(Cursor &, NwfPath &, uint32_t flags, uint64_t &budget);
 void read_path_bounds(Cursor &, NwfPath &, uint32_t flags);
 void read_inline_path(Cursor &, LegacyClashPath &, uint64_t &budget);
@@ -387,6 +390,21 @@ read_texture_spaces(Cursor &, std::vector<NwfTextureSpace> &, uint32_t,
 void read_dictionary_map(Cursor &, LegacyPathDictionary &, uint64_t &budget);
 std::vector<Id> embedded_targets(const Model &, uint32_t kind,
                                  std::span<const NwfPath> paths);
+inline std::vector<Id> read_legacy_node_list(Cursor &r, Id &terminator,
+                                             uint64_t &budget) {
+  std::vector<Id> ids;
+  for (;;) {
+    const auto id = r.u32();
+    if (id > uint32_t(INT32_MAX)) {
+      terminator = id;
+      break;
+    }
+    require(budget > 0, "legacy dictionary selector limit");
+    --budget;
+    ids.push_back(id);
+  }
+  return ids;
+}
 // Protocol values follow each selector, including null or missing ones.
 template <class Read>
 std::shared_ptr<const LegacyPathDictionary>
@@ -414,16 +432,7 @@ read_path_dictionary(Cursor &r, uint32_t version, bool implicit, uint64_t &budge
     key.node_scope = scope != 0;
     std::vector<Id> ids;
     if (key.node_scope) {
-      for (;;) {
-        const auto id = r.u32();
-        if (id > uint32_t(INT32_MAX)) {
-          key.terminator = id;
-          break;
-        }
-        require(budget > 0, "legacy dictionary selector limit");
-        --budget;
-        ids.push_back(id);
-      }
+      ids = read_legacy_node_list(r, key.terminator, budget);
     } else
       ids.push_back(r.u32());
     key.record = read(key.node_scope, std::move(ids));

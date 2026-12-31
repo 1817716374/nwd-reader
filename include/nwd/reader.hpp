@@ -4761,17 +4761,21 @@ struct PresenterEntity {
   std::string legacy_material_name;
   std::optional<LegacyShader> legacy_shader;
   std::array<std::optional<LegacyShader>, 5> legacy_material_shaders;
+  bool mode_saved = false; // no mode before version 67 or in archive-only records
 };
 struct PresenterBinding {
   bool node_scope = false;
   std::vector<uint32_t> paths; // exact link or node candidate IDs, file-local
   Id material = none;          // index in PresenterData.materials
+  std::optional<uint32_t> legacy_scope; // v2 material dictionary only
+  Id terminator = none; // raw signed-negative end of a local node list
 };
 struct PresenterTextureBinding {
   bool node_scope = false;
   std::vector<uint32_t> paths;
   uint32_t mapping = 0;
   std::optional<PresenterEntity> entity;
+  Id terminator = none;
 };
 struct PresenterData {
   std::optional<bool> enabled;
@@ -4783,6 +4787,13 @@ struct PresenterData {
   std::vector<LightWorksArchive> archives;
   Id model = none; // Scene.models index, assigned by read_scene()
   bool associations_verified = false; // selectors checked against Model.paths
+  // Before stream version 39. A nested v1 dictionary owns a second map.
+  // The map paths are retained once. Selectors live in the bindings above.
+  std::optional<uint32_t> legacy_version, material_version, texture_version;
+  std::optional<double> legacy_scale;
+  std::shared_ptr<const LegacyPathDictionary> material_map, texture_map;
+  // Model-local path IDs parallel to each list after scene association.
+  std::vector<Id> material_targets, texture_targets;
 };
 struct PresenterLights {
   std::vector<PresenterEntity> lights;
@@ -4794,6 +4805,23 @@ struct RenderStyleData {
   std::optional<uint32_t> saved_style; // raw enum value; not normalized
   std::optional<LightWorksArchive> entity;
   std::optional<bool> auto_exposure;
+  std::optional<LegacyShader> legacy_shader;
+};
+struct PresenterForeground {
+  PresenterEntity foreground;
+  std::vector<LightWorksArchive> archives;
+};
+struct PresenterEnvironment {
+  LightWorksArchive archive;
+};
+struct PresenterRpcEntity {
+  Id archive = none;
+  // Saved local XYZ in file order. Instances share the archive.
+  std::vector<std::array<double, 3>> positions;
+};
+struct PresenterRpcData {
+  std::vector<PresenterRpcEntity> entities;
+  std::vector<LightWorksArchive> archives;
 };
 struct ProductThumbnail {
   std::vector<uint8_t> raw_payload; // wrapper bytes and PNG are retained verbatim
@@ -4831,7 +4859,8 @@ using ProductValue = std::variant<
     GeometryCompression, FileSerial, NodeOverrides, PublishInformation,
     CacheMetadata, CacheDocumentName, TextureSpaceOverrides, SpatialHierarchy,
     PresenterData, PresenterLights, RenderStyleData, ProductThumbnail,
-    PropertyOverrides>;
+    PropertyOverrides, PresenterForeground, PresenterEnvironment,
+    PresenterRpcData>;
 struct ProductBlock {
   ProductStatus status = ProductStatus::not_handled;
   uint64_t decoded_bytes = 0, consumed_bytes = 0;
@@ -5164,7 +5193,11 @@ struct NwfPathMatch {
   bool guid_difference = false; // different GUID on this structural prefix
   NwfPartitionName partition_name = NwfPartitionName::untested;
 };
-enum class NwfPathDomain : uint8_t { global, product, appearance };
+enum class NwfPathDomain : uint8_t {
+  global, product, appearance,
+  // Only if a Presenter block has a second, distinct texture table.
+  presenter_texture
+};
 struct NwfPathTable {
   Id owner = none;
   std::vector<NwfPathMatch> links; // indices in the selected map or set
@@ -5557,7 +5590,11 @@ enum class PresenterResourceOwnerKind : uint8_t {
   background,
   material,
   texture_binding,
-  light
+  light,
+  foreground,
+  environment,
+  rpc,
+  render_style
 };
 // A serialized LightWorks parameter named "file name". This preserves the
 // source object/field identity and does not assign a shader role to the file.

@@ -323,7 +323,9 @@ cmake --build build-examples --config Release --parallel
 | `FileDatabase` | SQLite 普通表、列、行、动态单元格类型、DDL 与外键 |
 | `SpatialHierarchy` | 紧凑空间树及源分片槽引用；`read_scene()` 可校验模型关联 |
 | `PresenterData` / `PresenterLights` | 旧式背景、材质、灯光与纹理映射；归档内对象树和引用 |
-| `RenderStyleData` | 保存的原始渲染样式值、自动曝光开关和 `RenderStyleEntity` LightWorks 归档；目前以 Freedom 2013 容器版本 103 实样验证 |
+| `RenderStyleData` | 原始渲染样式、自动曝光、LightWorks 归档或旧式着色器 |
+| `PresenterForeground` / `PresenterEnvironment` | 前景实体、环境归档与贴图文件名 |
+| `PresenterRpcData` | RPC 对象与各自的实例位置 |
 | `LightWorksArchive` | 引擎版本、类型定义、字段语义及保留身份的实体记录 |
 | `PublishInformation` / `CacheMetadata` | 发布属性与源文件缓存配置 |
 | `HyperlinkOverrides` / `NodeOverrides` | 保存的超链接、位置及路径/节点级覆盖记录 |
@@ -797,6 +799,35 @@ For type 71 (wire version 23 onwards), `metadata_geometry_result(object)` return
 内联分区中的类型 62、80、81 分别将三角带、点集、折线与引用字段保存为一个对象。原始类型保留在 `Object::type`。`geometry_arena->references` 和 `geometry_arena->primitives` 使用同一 `owner`。内部图元没有单独的对象号，因此 `inline_geometry` 为 `nwd::none`。通过 `model.geometry_references[instance.geometry_reference].geometry` 取得复用的几何索引。类型 87 是空载荷的缓存节点，只保留对象身份。
 
 In inline partitions, types 62, 80 and 81 combine a reference and an anonymous triangle strip, point set or line strip. `Object::type` retains the original type. The reference and primitive entries in the geometry arena have the same `owner`. The primitive has no separate object ID, so `inline_geometry` is `nwd::none`. Use `model.geometry_references[instance.geometry_reference].geometry` to find the shared geometry. Its projected type is 94, 96 or 95 respectively. Cache node 87 retains its identity with an empty body.
+
+**Presenter 场景数据 / Presenter scene data**
+
+用 `Document::read_products()` 按块读取。先检查 `ProductBlock::status`，再对 `value` 使用 `std::get_if`。前景的 `PresenterForeground::foreground` 和灯光、背景共用实体结构。`mode_saved` 区分已保存的模式和省略的模式。模式 2 省略实体内容。渲染样式 `RenderStyleData` 可带归档或 `legacy_shader`。环境归档在 `PresenterEnvironment::archive`。RPC 的每个实体有一个归档索引和一组原始 XYZ 坐标，位置按文件顺序保存。
+
+Read blocks with `Document::read_products()`. Check `ProductBlock::status` before inspecting `value` with `std::get_if`. The foreground, lights and background use the same entity structure. Check `mode_saved` for a recorded mode. Mode 2 omits the entity payload. A render style may carry an archive or a `legacy_shader`. The environment archive is in `PresenterEnvironment::archive`. Each RPC entity has one archive index and an ordered list of saved XYZ positions.
+
+```cpp
+auto products = nwd::Document(file).read_products();
+for (const auto& block : products.blocks) {
+    if (block.status != nwd::ProductStatus::decoded)
+        continue;
+    if (auto rpc = std::get_if<nwd::PresenterRpcData>(&block.value)) {
+        for (const auto& entity : rpc->entities) {
+            const auto& archive = rpc->archives.at(entity.archive);
+            for (const auto& xyz : entity.positions)
+                visit_instance(archive, xyz);  // caller callback
+        }
+    }
+}
+```
+
+格式版本低于 39 时，`PresenterData::legacy_version` 标识 NW3 布局。材质和纹理选择器的编号属于各自的 `material_map` 和 `texture_map`，两者可能共享同一张表。读取 NWD 场景后检查 `associations_verified`，用 `material_targets` 和 `texture_targets` 按绑定顺序取模型路径。`nwd::none` 表示没有目标。NWF 可在 `ProjectOptions` 中启用 `reader.products` 和 `index_nwf_paths`，按引用出现位置查询 `NwfPathDomain::product`。仅当纹理表独立时，另查 `NwfPathDomain::presenter_texture`。
+
+Before file version 39, `PresenterData::legacy_version` identifies the NW3 layout. Material and texture selectors index their own `material_map` and `texture_map`, which may share storage. For an NWD scene, check `associations_verified` and read model paths from `material_targets` and `texture_targets` in binding order. A missing target is `nwd::none`. For NWF, enable `reader.products` and `index_nwf_paths` in `ProjectOptions`. Query `NwfPathDomain::product` per occurrence and use `NwfPathDomain::presenter_texture` only for a distinct texture map.
+
+文件自带的类定义优先。`LightWorksArchive::definitions` 按需附加用到的内置定义，`stored` 标识文件内的定义。类型 42、43 返回三个双精度分量。环境贴图的 `filename` 可通过 `Project::presenter_resources` 追溯，直接保存的文件名没有配对名称字段，`name_field` 为 `nwd::none`。遇到未知值类型时，检查归档的 `complete`、`diagnostic` 和 `unparsed_object_stream`。早期 NW3、前景、环境和 RPC 的跨版本兼容性仍需更多实际文件确认。
+
+File definitions take precedence. `LightWorksArchive::definitions` adds built-in definitions on demand and marks file definitions with `stored`. Types 42 and 43 return three double components. Environment map filenames appear in `Project::presenter_resources` with `name_field == nwd::none` for a direct filename. For unknown value types inspect `complete`, `diagnostic` and `unparsed_object_stream` on the archive. Cross-version coverage of early NW3, foreground, environment and RPC records still needs more real files.
 
 **顶点颜色和几何记录 / Vertex colors and geometry records**
 
@@ -2310,7 +2341,7 @@ for (const auto& path : locator.paths) {
 
 对已解析、非引用的 `LtImage` 对象，可按需调用 `decode_lightworks_image(object, max_bytes)`，取得宽高、位深和源像素字节。支持原始数据和 zlib 两种内置 codec，默认输出上限为 256 MiB；不做颜色转换。压缩字节及其他图像字段仍保留在源对象中。未知插件 codec 抛出异常，不猜测其图片格式。
 
-通过 `read_scene()` 读取并且 `PresenterData.associations_verified` 为true时，`model` 指向所属模型，NWD分配记录中的 `paths` 对应该模型的路径索引。`node_scope=true` 表示覆盖共享节点：用 `path_reference()` 取得节点身份，处理它的各次出现；路径范围则保持特定出现位置。NWF 通过 `load_project()` 并设置 `ProjectOptions.reader.products = true` 时，用 `Project.product_bindings` 返回 Presenter、TextureSpace、Hyperlink 和 NodeOverride 的候选关联。`owner` 是 NWF 的引用出现节点，`block/record` 指向该 source 的产品块和记录；`kind` 区分列表，`node_scope` 区分路径或节点范围。仅 `status == ProductBindingStatus::resolved` 时使用 `node/path` 访问联合模型目标。`empty` 表示空选择器，`unresolved` 表示缺少路径上下文或匹配不唯一，并使项目报告不完整。不同引用位置保持独立，源记录和共享几何不复制。单独 `read_products()` 不绑定模型。
+通过 `read_scene()` 读取并且 `PresenterData.associations_verified` 为true时，`model` 指向所属模型，格式版本 39 起 NWD 分配记录中的 `paths` 对应该模型的路径索引。更早版本使用独立的材质与纹理路径表。`node_scope=true` 表示覆盖共享节点：用 `path_reference()` 取得节点身份，处理它的各次出现；路径范围则保持特定出现位置。NWF 通过 `load_project()` 并设置 `ProjectOptions.reader.products = true` 时，用 `Project.product_bindings` 返回 Presenter、TextureSpace、Hyperlink 和 NodeOverride 的候选关联。`owner` 是 NWF 的引用出现节点，`block/record` 指向该 source 的产品块和记录；`kind` 区分列表，`node_scope` 区分路径或节点范围。仅 `status == ProductBindingStatus::resolved` 时使用 `node/path` 访问联合模型目标。`empty` 表示空选择器，`unresolved` 表示缺少路径上下文或匹配不唯一，并使项目报告不完整。不同引用位置保持独立，源记录和共享几何不复制。单独 `read_products()` 不绑定模型。
 
 `Document::read_scene()` 按模型范围读取几何压缩配置，分别选择坐标、法线、颜色、UV、带长度和带索引的编码；存在配置时按该配置单次解码。不同模型使用各自的配置，重复或损坏的配置会报错。`Options::normal_bits` 非零时显式覆盖法线精度；模型没有配置块时按零配置读取。
 

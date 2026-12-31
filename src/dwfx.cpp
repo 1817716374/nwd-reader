@@ -1436,7 +1436,7 @@ std::span<const Id> drawing_paths(const ProductBinding &binding,
       return data->records.at(record).paths;
   }
   if (auto *data = std::get_if<PresenterData>(&block.value);
-      data && data->implicit_node_map) {
+      data && data->implicit_node_map && !data->legacy_version) {
     if (binding.kind == Kind::presenter_texture)
       return data->texture_bindings.at(record).paths;
     if (binding.kind == Kind::presenter_material)

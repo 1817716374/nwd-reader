@@ -1115,8 +1115,13 @@ ProductThumbnail read_product_thumbnail(Cursor &r) {
   r.pos = bytes.size();
   return out;
 }
-bool supported(std::string_view kind) {
+bool presenter_kind(std::string_view kind) {
   return kind == "LcOwPresenterElement" || kind == "LcOwLightsElement" ||
+         kind == "LcOwForegroundElement" || kind == "LcOwEnvironmentElement" ||
+         kind == "LcOwRPCElement" || kind == "LcOwRenderStyleElement";
+}
+bool supported(std::string_view kind) {
+  return presenter_kind(kind) ||
          kind == "LcOpNwdSpatialHierarchy" ||
          kind == "LcOpTextureSpaceElement" || kind == "LcOpDBCache" ||
          kind == "LcOpNwdPublish" || kind == "LcOpShadOverridesElement" ||
@@ -1144,7 +1149,6 @@ bool supported(std::string_view kind) {
          kind == "LcOpNextCommentIdElement" ||
          kind == "LcOpSavedViewsElement" ||
          kind == "LcOpSelectionSetsElement" ||
-         kind == "LcOwRenderStyleElement" ||
          kind == "LcAnSavedAnimationsElement" || kind == "LcAnScriptElement" ||
          kind == "LcTlTimelinerElement" || kind == "LcTlGUISettingsElement" ||
          kind == "LcOpZoneElement" || kind == "LcOpThumb:png";
@@ -1171,7 +1175,7 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
       kind == "LcOpBackgroundElement" || kind == "LcOpHeadlightElement" ||
       kind == "LcOpCullingElement" || kind == "LcOpSpeedElement" ||
       kind == "LcOpToolElement" || kind == "LcOpGraphicsSystemElement";
-  if (version < 82 && version != 72 && !early_view &&
+  if (version < 82 && version != 72 && !early_view && !presenter_kind(kind) &&
       kind != "LcOpNwdPublish" &&
       !(kind == "LcOpDBCache" && version >= 72) &&
       kind != "LcOpShadOverridesElement" &&
@@ -1188,11 +1192,16 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
                    implicit_node_map, options);
     return;
   } else if (kind == "LcOwLightsElement") {
-    auto &lights = b.value.emplace<PresenterLights>();
-    read_presenter_lights(lights, r, version, options);
-    for (const auto &a : lights.archives)
-      if (!a.complete)
-        throw Unsupported(a.diagnostic);
+    read_presenter_lights(b.value.emplace<PresenterLights>(), r, version, options);
+    return;
+  } else if (kind == "LcOwForegroundElement") {
+    read_foreground(b.value.emplace<PresenterForeground>(), r, version, options);
+    return;
+  } else if (kind == "LcOwEnvironmentElement") {
+    read_environment(b.value.emplace<PresenterEnvironment>(), r, options);
+    return;
+  } else if (kind == "LcOwRPCElement") {
+    read_rpc(b.value.emplace<PresenterRpcData>(), r, options);
     return;
   } else if (kind == "LcOwRenderStyleElement") {
     read_render_style(b.value.emplace<RenderStyleData>(), r, version, options);
@@ -1869,6 +1878,62 @@ void detail::read_guid_store(GuidStore &v, Cursor &r, const Options &options) {
   }
 }
 namespace {
+Id select_local(const Model &m, const LegacyPathDictionary &map,
+                std::span<const Id> targets, std::span<const Id> ids,
+                bool node_scope, bool signed_nulls, bool &complete) {
+  using namespace detail;
+  // ReadPathsBetween votes on object identity, not on path numbers.
+  std::map<std::pair<Id, Id>, std::pair<Id, size_t>> votes;
+  Id selected = none;
+  size_t best = 0, first = ids.size();
+  for (size_t i = 0; i < ids.size(); ++i) {
+    const auto id = ids[i];
+    if (id == none || (signed_nulls && id > uint32_t(INT32_MAX)) || (!id && !map.kind))
+      continue;
+    if (id >= targets.size() || targets[id] == none) {
+      complete = false;
+      continue;
+    }
+    const auto path = targets[id];
+    if (!node_scope) {
+      selected = path;
+      break;
+    }
+    const auto ref = path_reference(m, path);
+    auto &vote = votes.try_emplace({ref.graph, ref.object}, Id(i), 0).first->second;
+    if (++vote.second > best || (vote.second == best && vote.first < first)) {
+      first = vote.first;
+      best = vote.second;
+      selected = targets[ids[first]];
+    }
+  }
+  return selected;
+}
+bool bind_presenter(PresenterData &v, const Model &m) {
+  if (m.paths.empty() || !v.material_map)
+    return false;
+  bool complete = true;
+  auto bind = [&](const auto &records, const LegacyPathDictionary &map,
+                  const std::vector<Id> &targets, std::vector<Id> &result,
+                  bool signed_nulls) {
+    result.reserve(records.size());
+    for (const auto &b : records)
+      result.push_back(select_local(m, map, targets, b.paths, b.node_scope,
+                                    signed_nulls, complete));
+  };
+  auto resolve = [&](const auto &map) {
+    return detail::embedded_targets(m, map.kind, map.paths);
+  };
+  const auto materials = resolve(*v.material_map);
+  bind(v.material_bindings, *v.material_map, materials, v.material_targets,
+       v.material_version == 1);
+  if (v.texture_map == v.material_map)
+    bind(v.texture_bindings, *v.texture_map, materials, v.texture_targets, false);
+  else if (v.texture_map)
+    bind(v.texture_bindings, *v.texture_map, resolve(*v.texture_map),
+         v.texture_targets, false);
+  return complete;
+}
 template <class T> bool bind_dictionary(T &v, const Model &m) {
   using namespace detail;
   const auto &map = *v.embedded_map;
@@ -1887,39 +1952,17 @@ template <class T> bool bind_dictionary(T &v, const Model &m) {
     } else {
       ids = v.records.at(key.record).paths;
     }
-    // ReadPathsBetween votes on object identity, not on path numbers.
-    std::map<std::pair<Id, Id>, std::pair<Id, size_t>> votes;
-    Id selected = none;
-    size_t best = 0, first = ids.size();
-    for (size_t i = 0; i < ids.size(); ++i) {
-      const auto id = ids[i];
-      if (id == none || (!id && !map.kind))
-        continue;
-      if (id >= targets.size() || targets[id] == none) {
-        complete = false;
-        continue;
-      }
-      const auto path = targets[id];
-      if (!key.node_scope) {
-        selected = path;
-        break;
-      }
-      const auto ref = path_reference(m, path);
-      auto &vote = votes.try_emplace({ref.graph, ref.object}, Id(i), 0).first->second;
-      if (++vote.second > best || (vote.second == best && vote.first < first)) {
-        first = vote.first;
-        best = vote.second;
-        selected = targets[ids[first]];
-      }
-    }
-    v.embedded_targets.push_back(selected);
+    v.embedded_targets.push_back(select_local(m, map, targets, ids, key.node_scope,
+                                               false, complete));
   }
   return complete;
 }
 } // namespace
 void detail::bind_product_paths(ProductBlock &block, std::string_view chunk,
                                 const std::vector<Model> &models) {
-  if (block.status != ProductStatus::decoded)
+  if (block.status != ProductStatus::decoded &&
+      !(block.status == ProductStatus::partial && block.unparsed_tail.empty() &&
+        std::holds_alternative<PresenterData>(block.value)))
     return;
   std::visit(
       [&](auto &v) {
@@ -1932,6 +1975,10 @@ void detail::bind_product_paths(ProductBlock &block, std::string_view chunk,
                       std::is_same_v<T, SavedItems>) {
           v.model = none;
           v.associations_verified = false;
+          if constexpr (std::is_same_v<T, PresenterData>) {
+            v.material_targets.clear();
+            v.texture_targets.clear();
+          }
           if constexpr (std::is_same_v<T, SavedItems>) {
             v.legacy_clash_targets.clear();
             v.legacy_selection_targets.clear();
@@ -1969,6 +2016,18 @@ void detail::bind_product_paths(ProductBlock &block, std::string_view chunk,
                 block.diagnostic = v.legacy_selection_map
                     ? "unresolved embedded selection path"
                     : "unresolved embedded clash path";
+              }
+              return;
+            }
+          }
+          if constexpr (std::is_same_v<T, PresenterData>) {
+            if (v.legacy_version) {
+              if (v.model != none && !v.implicit_node_map)
+                v.associations_verified = bind_presenter(v, models[v.model]);
+              if (!v.associations_verified) {
+                block.status = ProductStatus::partial;
+                if (block.diagnostic.empty())
+                  block.diagnostic = "unresolved embedded Presenter path";
               }
               return;
             }
@@ -2125,6 +2184,28 @@ ProductData Document::read_products_impl(
         saved->implicit_node_map = implicit_node_map;
       r.exact();
       b.status = ProductStatus::decoded;
+      if (presenter_kind(kind)) {
+        auto check = [&](const LightWorksArchive &a) {
+          if (!a.complete && b.status == ProductStatus::decoded) {
+            b.status = ProductStatus::partial;
+            b.diagnostic = a.diagnostic;
+          }
+        };
+        std::visit([&](const auto &value) {
+          using T = std::decay_t<decltype(value)>;
+          if constexpr (std::is_same_v<T, PresenterEnvironment>)
+            check(value.archive);
+          else if constexpr (std::is_same_v<T, RenderStyleData>) {
+            if (value.entity)
+              check(*value.entity);
+          } else if constexpr (std::is_same_v<T, PresenterData> ||
+                               std::is_same_v<T, PresenterLights> ||
+                               std::is_same_v<T, PresenterForeground> ||
+                               std::is_same_v<T, PresenterRpcData>)
+            for (const auto &a : value.archives)
+              check(a);
+        }, b.value);
+      }
       if (auto *v = std::get_if<CurrentView>(&b.value))
         v->chunk_name = c.name;
     } catch (const Unsupported &e) {

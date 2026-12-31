@@ -115,11 +115,22 @@ static int run(const std::filesystem::path &path) {
       }
       if (const auto *lights = std::get_if<nwd::PresenterLights>(&block.value))
         std::cout << "  Presenter lights=" << lights->lights.size() << '\n';
+      if (const auto *fg = std::get_if<nwd::PresenterForeground>(&block.value))
+        std::cout << "  foreground archives=" << fg->archives.size() << '\n';
+      if (const auto *env = std::get_if<nwd::PresenterEnvironment>(&block.value))
+        std::cout << "  environment objects=" << env->archive.objects.size() << '\n';
+      if (const auto *rpc = std::get_if<nwd::PresenterRpcData>(&block.value)) {
+        for (const auto &entity : rpc->entities)
+          std::cout << "  RPC archive=" << entity.archive
+                    << " instances=" << entity.positions.size() << '\n';
+      }
       if (const auto *style = std::get_if<nwd::RenderStyleData>(&block.value)) {
         if (style->saved_style)
           std::cout << "  saved render style=" << *style->saved_style << '\n';
         if (style->auto_exposure)
           std::cout << "  auto exposure=" << *style->auto_exposure << '\n';
+        if (style->legacy_shader)
+          std::cout << "  render shader=" << style->legacy_shader->name << '\n';
         if (style->entity)
           std::cout << "  render-style entity objects="
                     << style->entity->objects.size()

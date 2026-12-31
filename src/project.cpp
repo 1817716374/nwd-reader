@@ -2757,10 +2757,14 @@ class Loader {
     };
     const auto texture_block = data->texture_space_chunks.empty()
                                    ? none : data->texture_space_chunks.back();
-    auto dictionary = [&](Id block) -> const LegacyPathDictionary * {
+    auto dictionary = [&](Id block, ProductBindingKind kind)
+        -> const LegacyPathDictionary * {
       if (block == texture_block && data->texture_space_map)
         return data->texture_space_map.get();
       const auto &value = products->blocks[block].value;
+      if (auto *v = std::get_if<PresenterData>(&value))
+        return kind == ProductBindingKind::presenter_texture
+                   ? v->texture_map.get() : v->material_map.get();
       if (auto *v = std::get_if<PropertyOverrides>(&value))
         return v->embedded_map.get();
       if (auto *v = std::get_if<HyperlinkOverrides>(&value))
@@ -2774,9 +2778,19 @@ class Loader {
         return id == none || (!id && !map.kind);
       });
     };
-    auto empty_product = [&](Id block, std::span<const Id> paths) {
-      if (const auto *map = dictionary(block))
+    auto signed_material = [&](Id block) {
+      const auto *p = std::get_if<PresenterData>(&products->blocks[block].value);
+      return p && p->material_version == 1;
+    };
+    auto empty_product = [&](Id block, ProductBindingKind kind,
+                             std::span<const Id> paths) {
+      if (const auto *map = dictionary(block, kind)) {
+        if (kind == ProductBindingKind::presenter_material &&
+            signed_material(block) && paths.size() == 1 &&
+            paths.front() > uint32_t(INT32_MAX))
+          return true;
         return empty_dict(*map, paths);
+      }
       if (auto map = embedded(block))
         return paths.front() == none || (!paths.front() && !map->kind);
       if (null_root && product_namespace(products->chunks[block].name) !=
@@ -2787,11 +2801,11 @@ class Loader {
     };
     bool have_product_selectors = false, have_embedded = false;
     if (products)
-      product_selectors(*products, inactive, [&](Id block, Id, auto, bool, auto paths) {
-        if (embedded(block) || dictionary(block))
-          have_embedded |= !empty_product(block, paths);
+      product_selectors(*products, inactive, [&](Id block, Id, auto kind, bool, auto paths) {
+        if (embedded(block) || dictionary(block, kind))
+          have_embedded |= !empty_product(block, kind, paths);
         else
-          have_product_selectors |= !empty_product(block, paths);
+          have_product_selectors |= !empty_product(block, kind, paths);
       });
     bool have_saved_paths = false;
     if (products)
@@ -2827,7 +2841,7 @@ class Loader {
                             b.record = record;
                             b.kind = kind;
                             b.node_scope = node_scope;
-                            if (empty_product(block, paths))
+                            if (empty_product(block, kind, paths))
                               b.status = ProductBindingStatus::empty;
                             out.product_bindings.push_back(b);
                           });
@@ -3088,9 +3102,14 @@ class Loader {
             continue;
           if (texture_map && block == texture_block)
             continue;
-          if (const auto *map = dictionary(block))
+          if (const auto *map = dictionary(block, ProductBindingKind::presenter_material)) {
             queue(Domain::product, block, map->kind, map->flags, map->paths, false);
-          else if (const auto *map = embedded(block))
+            if (auto *p = std::get_if<PresenterData>(&b.value);
+                p && p->texture_map && p->texture_map.get() != map) {
+              const auto &t = *p->texture_map;
+              queue(Domain::presenter_texture, block, t.kind, t.flags, t.paths, false);
+            }
+          } else if (const auto *map = embedded(block))
             queue(Domain::product, block, map->kind, map->flags, map->paths, true);
           else if (const auto *items = std::get_if<SavedItems>(&b.value))
             if (const auto *map = items->embedded_path_map())
@@ -3110,7 +3129,8 @@ class Loader {
         table.domain = request.domain;
         table.record = request.record;
         table.signed_nulls = request.domain == Domain::product && products &&
-            std::holds_alternative<SavedItems>(products->blocks[request.record].value);
+            (std::holds_alternative<SavedItems>(products->blocks[request.record].value) ||
+             signed_material(request.record));
         project_paths(table, request.paths, request.kind, request.flags,
                       request.scope, path_unit_scale, lookups, request.suppress_competing,
                       indices, path_bounds_cache, first_paths);
@@ -3277,6 +3297,7 @@ class Loader {
     const auto candidates = recover_appearances(
         owner, *data, mapping, path_unit_scale, indices, path_bounds_cache);
     Id local_block = none;
+    const LegacyPathDictionary *local_dictionary = nullptr;
     Mapping local_mapping;
     for (Id record = 0; record < data->appearance_overrides.size(); ++record) {
       const auto &selection = data->appearance_overrides[record];
@@ -3434,7 +3455,7 @@ class Loader {
         binding.record = record;
         binding.kind = kind;
         binding.node_scope = node_scope;
-        if (empty_product(block, paths)) {
+        if (empty_product(block, kind, paths)) {
           binding.status = ProductBindingStatus::empty;
           return;
         }
@@ -3442,11 +3463,12 @@ class Loader {
         auto prefix = product_namespace(name);
         std::optional<Location> selected;
         if (prefix == data->path_map_namespace) {
-          if (const auto *map = dictionary(block)) {
+          if (const auto *map = dictionary(block, kind)) {
             if (map == texture_map)
               selected = select_node(paths, texture_targets, map, node_scope);
             else {
-              if (local_block != block) {
+              if (local_block != block || local_dictionary != map) {
+                local_dictionary = map;
                 local_mapping = resolve_table(map->paths, map->flags, !map->kind, true);
                 local_block = block;
               }
@@ -3845,7 +3867,7 @@ class Loader {
   }
   void presenter_resources() {
     auto collect = [&](Id sid, Id block, Id model_id,
-                       const std::vector<LightWorksArchive> &archives,
+                       std::span<const LightWorksArchive> archives,
                        PresenterResourceOwnerKind owner_kind, Id entity_id,
                        Id archive_id, std::vector<Id> binding_records) {
       if (archive_id == none)
@@ -3855,56 +3877,58 @@ class Loader {
       const auto &archive = archives[archive_id];
       for (Id object_id = 0; object_id < archive.objects.size(); ++object_id) {
         const auto &object = archive.objects[object_id];
-        for (Id name_index = 0; name_index < object.fields.size();
-             ++name_index) {
-          const auto &name_field = object.fields[name_index];
-          const auto *property_name =
-              std::get_if<std::string>(&name_field.value);
-          if (name_field.name != "name" || !property_name ||
-              *property_name != "file name")
-            continue;
-          for (Id value_index = 0; value_index < object.fields.size();
-               ++value_index) {
-            const auto &value_field = object.fields[value_index];
-            const auto *raw_path =
-                std::get_if<std::string>(&value_field.value);
-            if (value_field.name != "value" || !raw_path)
-              continue;
-            require(out.presenter_resources.size() < options.reader.max_objects,
-                    "Presenter resource record limit");
-            PresenterResourceReference result;
-            result.source = sid;
-            result.model = model_id;
-            result.block = block;
-            result.entity = entity_id;
-            result.archive = archive_id;
-            result.object = object_id;
-            result.owner_kind = owner_kind;
-            result.binding_records = binding_records;
-            result.object_type = object.type;
-            result.name_field = name_field.id;
-            result.value_field = value_field.id;
-            result.property_name = *property_name;
-            result.raw_path = *raw_path;
-            result.lookup_path = result.raw_path;
-            // This exact legacy spelling is present in the 2014 Presenter
-            // sample; its resource-directory identity omits the ".#" marker.
-            if (result.lookup_path.starts_with("nwd:.#"))
-              result.lookup_path.replace(0, 6, "nwd:");
-            result.reference = file_reference(sid, result.lookup_path, 2);
-            result.status = result.reference->status;
-            if (options.load_textures) {
-              try {
-                result.bytes = reference_bytes(*result.reference);
-              } catch (const std::exception &e) {
-                result.status = "resource_read_error";
-                out.warnings.push_back(
-                    "Presenter resource read failed: " + result.raw_path +
-                    ": " + e.what());
-              }
+        auto add = [&](Id name_id, std::string_view property_name,
+                       const LightWorksField &value_field, const std::string &raw_path) {
+          require(out.presenter_resources.size() < options.reader.max_objects,
+                  "Presenter resource record limit");
+          PresenterResourceReference result;
+          result.source = sid;
+          result.model = model_id;
+          result.block = block;
+          result.entity = entity_id;
+          result.archive = archive_id;
+          result.object = object_id;
+          result.owner_kind = owner_kind;
+          result.binding_records = binding_records;
+          result.object_type = object.type;
+          result.name_field = name_id;
+          result.value_field = value_field.id;
+          result.property_name = property_name;
+          result.raw_path = raw_path;
+          result.lookup_path = result.raw_path;
+          // This exact legacy spelling is present in the 2014 Presenter
+          // sample; its resource-directory identity omits the ".#" marker.
+          if (result.lookup_path.starts_with("nwd:.#"))
+            result.lookup_path.replace(0, 6, "nwd:");
+          result.reference = file_reference(sid, result.lookup_path, 2);
+          result.status = result.reference->status;
+          if (options.load_textures) {
+            try {
+              result.bytes = reference_bytes(*result.reference);
+            } catch (const std::exception &e) {
+              result.status = "resource_read_error";
+              out.warnings.push_back(
+                  "Presenter resource read failed: " + result.raw_path +
+                  ": " + e.what());
             }
-            out.presenter_resources.push_back(std::move(result));
           }
+          out.presenter_resources.push_back(std::move(result));
+        };
+        for (const auto &field : object.fields) {
+          const auto *name = std::get_if<std::string>(&field.value);
+          if (!name)
+            continue;
+          if (object.type == 1507431 && field.id == 2 &&
+              field.type == 10 && field.name == "filename") {
+            add(none, field.name, field, *name);
+            continue;
+          }
+          if (field.name != "name" || *name != "file name")
+            continue;
+          for (const auto &value : object.fields)
+            if (value.name == "value")
+              if (const auto *path = std::get_if<std::string>(&value.value))
+                add(field.id, *name, value, *path);
         }
       }
     };
@@ -3957,6 +3981,20 @@ class Loader {
                     PresenterResourceOwnerKind::light, light_id, light.archive,
                     {});
           }
+        } else if (const auto *fg = std::get_if<PresenterForeground>(&block.value)) {
+          collect(sid, block_id, none, fg->archives, PresenterResourceOwnerKind::foreground,
+                  none, fg->foreground.archive, {});
+        } else if (const auto *env = std::get_if<PresenterEnvironment>(&block.value)) {
+          collect(sid, block_id, none, {&env->archive, 1},
+                  PresenterResourceOwnerKind::environment, none, 0, {});
+        } else if (const auto *rpc = std::get_if<PresenterRpcData>(&block.value)) {
+          for (Id i = 0; i < rpc->entities.size(); ++i)
+            collect(sid, block_id, none, rpc->archives, PresenterResourceOwnerKind::rpc,
+                    i, rpc->entities[i].archive, {});
+        } else if (const auto *style = std::get_if<RenderStyleData>(&block.value);
+                   style && style->entity) {
+          collect(sid, block_id, none, {&*style->entity, 1},
+                  PresenterResourceOwnerKind::render_style, none, 0, {});
         }
       }
     }

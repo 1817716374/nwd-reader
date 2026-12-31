@@ -166,12 +166,14 @@ LightWorksValue value(BE &r, uint32_t type, Budget &budget) {
   case 42:
   case 43:
   case 44: {
-    unsigned n = type == 31 ? 4 : type == 44 ? 6 : type >= 42 ? 2 : 3;
+    const unsigned n = type == 31 ? 4 : type == 44 ? 6 : 3;
+    const bool wide = type == 42 || type == 43;
     budget.items(n);
     std::vector<double> out;
     out.reserve(n);
     for (unsigned i = 0; i < n; ++i)
-      out.push_back(double(std::bit_cast<float>(r.u())));
+      out.push_back(wide ? std::bit_cast<double>(r.wide())
+                         : double(std::bit_cast<float>(r.u())));
     return out;
   }
   case 23:
@@ -261,6 +263,13 @@ void objects(LightWorksArchive &out, BE &r, Budget &budget) {
     }
     auto it = definitions.find(o.type);
     if (it == definitions.end()) {
+      if (const auto *d = known_definition(o.type)) {
+        budget.items();
+        it = definitions.emplace(o.type, out.definitions.size()).first;
+        out.definitions.push_back(*d);
+      }
+    }
+    if (it == definitions.end()) {
       std::string message = "LightWorks object class " +
                             std::to_string(o.type) +
                             " at object-stream offset " +
@@ -288,14 +297,38 @@ void objects(LightWorksArchive &out, BE &r, Budget &budget) {
       if (id == (out.stream_flags & 4 ? 255u : none))
         break;
       budget.items();
-      auto field =
-          std::find_if(definition.fields.begin(), definition.fields.end(),
-                       [&](const auto &f) { return f.id == id; });
-      require(field != definition.fields.end(), "LightWorks undefined field");
-      auto type = field->type;
-      if (!type)
-        type = out.stream_flags & 2 ? uint32_t(r.byte()) : r.u();
-      o.fields.push_back({id, type, field->name, value(r, type, budget)});
+      try {
+        auto field =
+            std::find_if(definition.fields.begin(), definition.fields.end(),
+                         [&](const auto &f) { return f.id == id; });
+        uint32_t type = 0;
+        std::string name;
+        if (field == definition.fields.end()) {
+          if (!(out.stream_flags & 2))
+            throw UnsupportedLayout("LightWorks undefined field " +
+                                    std::to_string(id) +
+                                    " without an inline value type");
+          type = r.byte();
+        } else {
+          type = field->type;
+          name = field->name;
+          if (!type)
+            type = out.stream_flags & 2 ? uint32_t(r.byte()) : r.u();
+        }
+        o.fields.push_back({id, type, std::move(name), value(r, type, budget)});
+      } catch (const UnsupportedLayout &e) {
+        const std::string_view message = e.what();
+        if (!message.starts_with("LightWorks value type ") &&
+            !message.starts_with("LightWorks undefined field "))
+          throw;
+        out.complete = false;
+        out.diagnostic = std::string(message) + " in class " +
+                         std::to_string(o.type) + " at object offset " +
+                         std::to_string(object_offset);
+        out.unparsed_object_stream.assign(r.data.begin() + object_offset,
+                                          r.data.end());
+        return;
+      }
     }
     require(stack.size() < 128, "LightWorks object depth limit");
     stack.push_back(index);
@@ -534,20 +567,26 @@ LegacyShader shader(Cursor &r, Budget &budget) {
   }
   return out;
 }
+Id append_archive(Cursor &r, std::vector<LightWorksArchive> &archives,
+                  Budget &budget) {
+  require(archives.size() < none, "Presenter archive ID overflow");
+  auto id = static_cast<Id>(archives.size());
+  archives.push_back(archive(r, budget));
+  return id;
+}
 PresenterEntity entity(Cursor &r, std::vector<LightWorksArchive> &archives,
-                       Budget &budget, bool material = false) {
+                       Budget &budget, uint32_t version, bool material = false) {
   budget.items();
   PresenterEntity out;
-  out.mode = r.u32();
-  if (out.mode == 2)
-    return out;
-  if (boolean(r)) {
-    require(archives.size() < none, "Presenter archive ID overflow");
-    auto a = archive(r, budget);
-    out.archive = static_cast<Id>(archives.size());
-    archives.push_back(std::move(a));
-  } else if (material) {
-    // WideString uses the common UTF-8 stream string encoding.
+  if (version >= 67) {
+    out.mode_saved = true;
+    out.mode = r.u32();
+    if (out.mode == 2)
+      return out;
+  }
+  if (version < 15 || boolean(r))
+    out.archive = append_archive(r, archives, budget);
+  else if (material) {
     out.legacy_material_name = r.string();
     for (auto &s : out.legacy_material_shaders)
       if (boolean(r))
@@ -556,59 +595,145 @@ PresenterEntity entity(Cursor &r, std::vector<LightWorksArchive> &archives,
     out.legacy_shader = shader(r, budget);
   return out;
 }
-std::vector<uint32_t> selector(Cursor &r, bool implicit, bool node, Budget &b) {
-  return read_path_selector(r, implicit, node, b.objects);
+void texture_payload(PresenterTextureBinding &binding, PresenterData &out,
+                     Cursor &r, Budget &budget, uint32_t version) {
+  binding.mapping = r.u32();
+  if (binding.mapping != 0 && binding.mapping != 4 && binding.mapping != 5)
+    binding.entity = entity(r, out.archives, budget, version);
+}
+std::shared_ptr<const LegacyPathDictionary> local_map(Cursor &r, Budget &budget) {
+  auto map = std::make_shared<LegacyPathDictionary>();
+  read_dictionary_map(r, *map, budget.objects);
+  return map;
+}
+void legacy_presenter(PresenterData &out, Cursor &r, Budget &budget,
+                      uint32_t version) {
+  const auto format = r.read<int32_t>();
+  if (format < 1)
+    throw UnsupportedLayout("invalid NW3 Presenter version");
+  out.legacy_version = static_cast<uint32_t>(format);
+  if (format == 2)
+    out.legacy_scale = r.read<double>();
+  if (format != 1) {
+    out.background = entity(r, out.archives, budget, version);
+    out.texture_map = local_map(r, budget);
+    out.material_version = r.u32();
+  } else
+    out.material_version = 1;
+  const bool first = *out.material_version == 1;
+  if (!first && *out.material_version != 2)
+    throw UnsupportedLayout("unknown NW3 Presenter material dictionary");
+  for (auto n = count(r, budget); n; --n) {
+    if (first) {
+      auto &m = out.materials.emplace_back();
+      m.archive = append_archive(r, out.archives, budget);
+    } else
+      out.materials.push_back(entity(r, out.archives, budget, version, true));
+  }
+  out.material_map = first ? local_map(r, budget) : out.texture_map;
+  for (auto n = count(r, budget); n; --n) {
+    auto &b = out.material_bindings.emplace_back();
+    if (!first) {
+      b.legacy_scope = r.u32();
+      b.node_scope = *b.legacy_scope != 0;
+    }
+    if (b.node_scope)
+      b.paths = read_legacy_node_list(r, b.terminator, budget.objects);
+    else
+      b.paths.push_back(r.u32());
+    b.material = r.u32();
+    require(b.material < out.materials.size(), "NW3 Presenter material slot");
+  }
+  if (format == 1)
+    return;
+  out.texture_version = r.u32();
+  if (*out.texture_version != 1)
+    throw UnsupportedLayout("unknown NW3 Presenter texture dictionary");
+  for (auto n = count(r, budget); n; --n) {
+    auto &b = out.texture_bindings.emplace_back();
+    b.node_scope = true;
+    b.paths = read_legacy_node_list(r, b.terminator, budget.objects);
+    texture_payload(b, out, r, budget, version);
+  }
 }
 } // namespace
 void read_presenter(PresenterData &out, Cursor &r, uint32_t version,
                     bool implicit, const Options &options) {
-  if (version < 82 && version != 72)
-    throw UnsupportedLayout("Presenter version not validated below 82");
   Budget budget(options);
   out.implicit_node_map = implicit;
+  if (version < 39) {
+    legacy_presenter(out, r, budget, version);
+    return;
+  }
   if (version >= 101)
     out.enabled = boolean(r);
-  out.background = entity(r, out.archives, budget);
+  out.background = entity(r, out.archives, budget, version);
   for (auto n = count(r, budget); n; --n)
-    out.materials.push_back(entity(r, out.archives, budget, true));
-  for (unsigned scope = 0; scope < 2; ++scope)
+    out.materials.push_back(entity(r, out.archives, budget, version, true));
+  for (bool node : {false, true})
     for (auto n = count(r, budget); n; --n) {
-      auto &binding = out.material_bindings.emplace_back();
-      binding.node_scope = scope != 0;
-      binding.paths = selector(r, implicit, scope != 0, budget);
-      binding.material = r.u32();
-      require(binding.material == none ||
-                  binding.material < out.materials.size(),
+      auto &b = out.material_bindings.emplace_back();
+      b.node_scope = node;
+      b.paths = read_path_selector(r, implicit, node, budget.objects);
+      b.material = r.u32();
+      require(b.material == none || b.material < out.materials.size(),
               "Presenter material slot out of range");
     }
-  for (unsigned scope = 0; scope < 2; ++scope)
+  for (bool node : {false, true})
     for (auto n = count(r, budget); n; --n) {
-      auto &binding = out.texture_bindings.emplace_back();
-      binding.node_scope = scope != 0;
-      binding.paths = selector(r, implicit, scope != 0, budget);
-      binding.mapping = r.u32();
-      if (binding.mapping != 0 && binding.mapping != 4 && binding.mapping != 5)
-        binding.entity = entity(r, out.archives, budget);
+      auto &b = out.texture_bindings.emplace_back();
+      b.node_scope = node;
+      b.paths = read_path_selector(r, implicit, node, budget.objects);
+      texture_payload(b, out, r, budget, version);
     }
 }
 void read_presenter_lights(PresenterLights &out, Cursor &r, uint32_t version,
                            const Options &options) {
-  if (version < 82 && version != 72)
-    throw UnsupportedLayout("Presenter lights version not validated below 82");
   Budget budget(options);
   for (auto n = count(r, budget); n; --n)
-    out.lights.push_back(entity(r, out.archives, budget));
+    out.lights.push_back(entity(r, out.archives, budget, version));
+}
+void read_foreground(PresenterForeground &out, Cursor &r, uint32_t version,
+                     const Options &options) {
+  Budget budget(options);
+  out.foreground = entity(r, out.archives, budget, version);
+}
+void read_environment(PresenterEnvironment &out, Cursor &r,
+                      const Options &options) {
+  Budget budget(options);
+  out.archive = archive(r, budget);
+}
+void read_rpc(PresenterRpcData &out, Cursor &r, const Options &options) {
+  Budget budget(options);
+  // The entity table is complete before the first instance count.
+  for (auto n = count(r, budget); n; --n) {
+    auto &item = out.entities.emplace_back();
+    item.archive = append_archive(r, out.archives, budget);
+  }
+  for (auto &item : out.entities) {
+    const auto n = count(r, budget);
+    if (!n)
+      continue;
+    r.align(8);
+    const uint64_t bytes = uint64_t(n) * 3 * sizeof(double);
+    budget.decoded(bytes);
+    require(bytes <= r.data.size() - r.pos, "truncated RPC positions");
+    item.positions.resize(n);
+    for (auto &xyz : item.positions)
+      for (auto &v : xyz)
+        v = r.read<double>();
+  }
 }
 void read_render_style(RenderStyleData &out, Cursor &r, uint32_t version,
                        const Options &options) {
   Budget budget(options);
   if (version >= 67)
     out.saved_style = r.u32();
-  if (version >= 15 && boolean(r)) {
-    auto saved = archive(r, budget);
-    if (!saved.complete)
-      throw UnsupportedLayout(saved.diagnostic);
-    out.entity = std::move(saved);
+  if (out.saved_style != 2) {
+    if (version < 15 || boolean(r))
+      out.entity = archive(r, budget);
+    else
+      out.legacy_shader = shader(r, budget);
   }
   if (version >= 66)
     out.auto_exposure = boolean(r);
