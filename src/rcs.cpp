@@ -2,7 +2,7 @@
 #include "guid_text.hpp"
 #include "matrix4.hpp"
 #include <bit>
-#include <charconv>
+#include "rcp_number.hpp"
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -1232,25 +1232,10 @@ namespace {
 using ScanMatrix = std::array<double, 16>;
 using ScanVector = std::array<double, 3>;
 
-double scan_number(const std::optional<std::string_view> &v) {
-  detail::require(v && !v->empty(), "missing scan transform field");
-  auto text = *v;
-  if (text.front() == '+') {
-    text.remove_prefix(1);
-    detail::require(!text.empty() && text.front() != '-',
-                    "invalid scan transform sign");
-  }
-  double x{};
-  const auto end = text.data() + text.size();
-  const auto result = std::from_chars(text.data(), end, x);
-  detail::require(result.ec == std::errc{} && result.ptr == end &&
-                      std::isfinite(x),
-                  "invalid scan transform field");
-  return x;
-}
 ScanVector
 scan_vector(const std::array<std::optional<std::string_view>, 3> &v) {
-  return {scan_number(v[0]), scan_number(v[1]), scan_number(v[2])};
+  return {detail::rcp_number(v[0]), detail::rcp_number(v[1]),
+          detail::rcp_number(v[2])};
 }
 ScanMatrix scan_checked(const ScanMatrix &m) {
   for (double x : m)
@@ -1291,7 +1276,7 @@ ScanMatrix rcp_scan_matrix(const RcpProjectVoxelTreeRuntime &r) {
 ScanMatrix rcp_global_matrix(const RcpProjectCoordinates &c) {
   ScanMatrix m{};
   for (unsigned i = 0; i < 16; ++i)
-    m[(i % 4) * 4 + i / 4] = scan_number(c.global_transformation[i]);
+    m[(i % 4) * 4 + i / 4] = detail::rcp_number(c.global_transformation[i]);
   detail::require(m[3] == 0 && m[7] == 0 && m[11] == 0 && m[15] == 1,
                   "non-affine RCP global transform");
   return m;

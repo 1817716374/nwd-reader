@@ -205,6 +205,10 @@ For a VXL v1 link to an RCP, check for `ContentStatus::loaded` before reading `r
 
 Use [`<nwd/rcp_layers.hpp>`](include/nwd/rcp_layers.hpp) to inspect region and deletion trees, selection shapes and clips. For projects with `.vch` files, verify the cache against the scan and project checksum, then decode point layers and validity bits per voxel. See [regions and point layers](docs/RCP.md#regions-and-point-layers).
 
+使用 [`<nwd/rcp_octree.hpp>`](include/nwd/rcp_octree.hpp) 可解码八叉树选区，遍历分支，并在形状坐标系中对八叉树和球组进行点与包围盒查询。详见[选区查询](docs/RCP.md#octree-and-sphere-selections)。
+
+Use [`<nwd/rcp_octree.hpp>`](include/nwd/rcp_octree.hpp) to decode selection octrees, traverse branches and test points or boxes against octrees and sphere unions in shape coordinates. See [selection queries](docs/RCP.md#octree-and-sphere-selections).
+
 `RcsReader::index().header` 提供文件头的平移、旋转、缩放、包围盒、点属性标记和坐标系原始字节。声明点数 `declared_points` 可能与体素点数之和 `indexed_points` 不同。读取点时以各体素的 `point_count` 为界。`RcpProjectDocument::coordinates()` 保留工程坐标系、原点、单位字段和全局变换的源值，库不会自动将这些变换叠加到点坐标。
 
 `RcsReader::index().header` exposes stored transforms, bounds, channel flags and coordinate system bytes. The header's `declared_points` can differ from the voxel sum `indexed_points`. Use each voxel's `point_count` for iteration. `RcpProjectDocument::coordinates()` retains project coordinate system, origins, units and global transformation fields. Point reads do not compose these transforms.

@@ -72,7 +72,7 @@ for (const auto &link : project.external_geometry_files) {
 
 ## Regions and point layers
 
-`RcpSelectionIndex` 按 XML 顺序保留区域和删除操作树、左右分支、裁剪节点、扫描引用和嵌套选择。可读取矩形、套索、圆柱、平面、多平面、八叉树、球体和组合选择。坐标、距离和变换保留原始字符串。八叉树的 `Data` 仍为原文。检查 `xml_node` 可回到原始节点，查看其他字段和重复值。
+`RcpSelectionIndex` 按 XML 顺序保留区域和删除操作树、左右分支、裁剪节点、扫描引用和嵌套选择。可读取矩形、套索、圆柱、平面、多平面、八叉树、球体和组合选择。坐标、距离和变换保留原始字符串。八叉树的 `Data` 可另行解码。检查 `xml_node` 可回到原始节点，查看其他字段和重复值。
 
 `RcpSelectionIndex` preserves region and deletion trees, left and right branches, clips, scan references and nested selections in XML order. It covers rectangle, lasso, cylinder, plane, multi-plane, octree, sphere and composite selections. Coordinates, distances, transforms and octree `Data` retain their XML text. Use `xml_node` to inspect additional fields or repeated values.
 
@@ -104,6 +104,44 @@ Cache reading is optional. Keep the project alive for strings in `rcp_layer_cach
 `layer(point)` 仅返回有效的七位图层编号。用该编号查询 `index.layers`，关联唯一时再读 `project.project().region_layers()` 中的记录，包括已移除标记。逐点缓存不能直接代替扫描或体素的区域标志。
 
 `layer(point)` returns a seven-bit index only for a valid cached point. Inspect `index.layers[value]` before following a unique link into `project.project().region_layers()`, including its removal flag. Raw bytes remain available in `layers` and `validity`. Point layers alone do not establish a scan or voxel region flag.
+
+## Octree and sphere selections
+
+`<nwd/rcp_octree.hpp>` 提供两种可复用的形状查询。八叉树构造函数接收 `index.shapes` 中的八叉树形状，球组构造函数接收 `index.selections` 中球体选择的下标。两者构造完成后均可独立于原工程使用，多线程只读查询不需要共享临时缓冲区。
+
+Use `<nwd/rcp_octree.hpp>` for reusable shape queries. Construct an octree from an octree entry in `index.shapes` and a sphere union from the index of a sphere selection in `index.selections`. Both own their decoded data and support concurrent read-only queries after the project closes.
+
+```cpp
+#include <nwd/rcp_octree.hpp>
+
+std::vector<nwd::RcpFilterResult> classify_points(
+    const nwd::RcpSelectionIndex& index, nwd::Id shape,
+    std::span<const nwd::RcpSelectionPoint> points) {
+    nwd::RcpSelectionOctree tree(index.shapes.at(shape));
+    std::vector<nwd::RcpFilterResult> results;
+    results.reserve(points.size());
+    for (auto p : points)
+        results.push_back(tree.point(p));
+    return results;
+}
+
+nwd::RcpFilterResult classify_box(
+    const nwd::RcpSelectionIndex& index, nwd::Id selection,
+    nwd::RcpSelectionPoint lo, nwd::RcpSelectionPoint hi) {
+    nwd::RcpSelectionSpheres spheres(index, selection);
+    return spheres.box(lo, hi);
+}
+```
+
+- `point(p)` 和 `box(lo, hi)` 使用形状自身的坐标系。调用方需要单独处理扫描约束、坐标变换、限制平面和反选。输入坐标非有限或包围盒上下界颠倒时返回 `unknown`。
+- 三轴跨度都小于 `1e-5` 时，按最小角点判断。八叉树包含根立方体上界上的点。普通包围盒仅接触根边界时视为在外部，有重叠时只合并树内触及的八分区。球面上的点算命中。球组对包围盒采取保守判断，`partial` 可能仅表示与球的外接立方体重叠。
+- `words()` 保留解压后的全部 32 位字。`node(0)` 为根节点，`occupied` 和 `full` 分别标记有内容及完全填充的八分区。八分区编号按 X、Y、Z 高半区分别加 1、2、4。`branch(k)` 只为非终端分支返回字下标，其余情况返回 `nwd::none`。`unused_words()` 统计没有作为节点或间接偏移读取的字。
+- `RcpOctreeOptions` 默认限制为 16,777,216 个字和 64 MiB 编码文本。当前支持深度 1 至 30、连续标准 Base64 和单个 zlib 数据流。字段无效、超限或树结构冲突会抛出 `nwd::Error`，原始 XML 仍可独立读取。
+
+- Supply shape-local coordinates to `point(p)` and `box(lo, hi)`. Handle scan constraints, transforms, limit planes and inversion separately. Nonfinite coordinates and reversed boxes return `unknown`.
+- Boxes narrower than `1e-5` along all three axes use the minimum corner as a point. Octree points include the root maximum. Larger boxes touching only the root boundary are outside. For overlapping boxes, only octants touched within the root contribute. Sphere points include the surface. A sphere union can return `partial` for overlap with a bounding cube alone.
+- `words()` retains all decompressed 32-bit words. Start at `node(0)`. The `occupied` and `full` masks indicate occupied and completely filled octants. Add 1, 2 and 4 for the upper halves of X, Y and Z. Only nonterminal octants have a word index from `branch(k)`. Others return `nwd::none`. `unused_words()` counts words used by neither nodes nor indirect offsets.
+- `RcpOctreeOptions` defaults to 16,777,216 words and 64 MiB of encoded text. Supported inputs use depths 1 through 30, continuous standard Base64 and a single zlib stream. Invalid fields, limit violations and conflicting tree layouts throw `nwd::Error`. The raw XML remains accessible independently.
 
 ## Voxel order and point segments
 

@@ -1,7 +1,9 @@
 #include "internal.hpp"
 #include "utf8.hpp"
 #include "guid_text.hpp"
-#include "nwd/rcp_layers.hpp"
+#include "nwd/rcp_octree.hpp"
+#include "rcp_number.hpp"
+#include <numeric>
 #include <charconv>
 #include "expat/nwd_expat_prefix.h"
 #define XML_STATIC 1
@@ -674,7 +676,7 @@ void rcp_inflate(std::span<const uint8_t> input, std::span<uint8_t> output,
   detail::require(status == Z_STREAM_END && stream.total_in == input.size() &&
                       stream.total_out == output.size(),
                   window < 0 ? "invalid RCP ZIP DEFLATE stream"
-                             : "invalid RCP layer zlib stream");
+                             : "invalid RCP zlib stream");
 }
 } // namespace
 std::vector<uint8_t> RcpReader::read_entry(uint32_t entry_index) const {
@@ -2164,5 +2166,316 @@ RcpSelectionIndex::RcpSelectionIndex(const RcpProjectReader &reader,
     }
     stack.push_back(c);
   }
+}
+
+namespace {
+using SelectionPoint = RcpSelectionPoint;
+using Hit = RcpFilterResult;
+SelectionPoint shape_position(const RcpSelectionShape &s) {
+  return {detail::rcp_number(s.xyz[0]), detail::rcp_number(s.xyz[1]),
+          detail::rcp_number(s.xyz[2])};
+}
+bool valid_point(const SelectionPoint &p) noexcept {
+  return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
+}
+bool valid_box(const SelectionPoint &a, const SelectionPoint &b) noexcept {
+  return valid_point(a) && valid_point(b) && a[0] <= b[0] && a[1] <= b[1] &&
+         a[2] <= b[2];
+}
+bool tiny_box(const SelectionPoint &a, const SelectionPoint &b) noexcept {
+  return b[0] - a[0] < 1e-5 && b[1] - a[1] < 1e-5 && b[2] - a[2] < 1e-5;
+}
+std::vector<uint8_t> octree_payload(std::string_view text, uint64_t limit) {
+  detail::require(!text.empty() && text.size() <= limit &&
+                      text.size() <= UINT_MAX && text.size() % 4 == 0,
+                  "invalid RCP octree Base64 length");
+  static constexpr auto table = [] {
+    std::array<uint8_t, 256> t{};
+    t.fill(255);
+    constexpr std::string_view alphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (unsigned i = 0; i < 64; ++i)
+      t[static_cast<unsigned char>(alphabet[i])] = static_cast<uint8_t>(i);
+    return t;
+  }();
+  std::vector<uint8_t> out;
+  out.reserve(text.size() / 4 * 3);
+  uint32_t buffer = 0;
+  unsigned bits = 0;
+  const size_t padding = text.ends_with("==") ? 2 : text.ends_with("=") ? 1 : 0;
+  for (char ch : text.substr(0, text.size() - padding)) {
+    const auto value = table[static_cast<unsigned char>(ch)];
+    detail::require(value < 64, "invalid RCP octree Base64 character");
+    buffer = (buffer << 6) | value;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push_back(static_cast<uint8_t>(buffer >> bits));
+    }
+  }
+  detail::require((buffer & ((1u << bits) - 1)) == 0,
+                  "invalid RCP octree Base64 padding");
+  return out;
+}
+constexpr uint8_t displacement_role = 255;
+} // namespace
+Id RcpOctreeNode::branch(unsigned octant) const noexcept {
+  if (octant >= 8 || first_branch == none)
+    return none;
+  const unsigned bit = 1u << octant, branches = occupied & ~full;
+  if (!(branches & bit))
+    return none;
+  return first_branch + std::popcount(branches & (bit - 1));
+}
+struct RcpSelectionOctree::Impl {
+  SelectionPoint lo, hi;
+  unsigned depth;
+  double step;
+  std::vector<uint32_t> words;
+  // Zero for unused words, depth+1 for a node, 255 for a far offset.
+  std::vector<uint8_t> roles;
+  size_t unused = 0;
+  RcpOctreeNode unpack(Id slot) const noexcept {
+    auto w = words[slot];
+    RcpOctreeNode n;
+    n.slot = slot;
+    n.depth = static_cast<uint8_t>(roles[slot] - 1);
+    n.occupied = static_cast<uint8_t>(w >> 16);
+    n.full = static_cast<uint8_t>(w >> 24);
+    if (n.occupied != n.full) {
+      n.first_branch = slot + (w & 0x7fffu);
+      if (w & 0x8000u) {
+        n.displacement_slot = n.first_branch;
+        n.first_branch += words[n.displacement_slot];
+      }
+    }
+    return n;
+  }
+  Impl(const RcpSelectionShape &shape, RcpOctreeOptions opt) {
+    detail::require(shape.kind == RcpSelectionShape::Kind::octree,
+                    "expected RCP octree shape");
+    const auto count = layer_number(shape.element_count).value_or(0);
+    depth = layer_number(shape.max_depth).value_or(0);
+    detail::require(count && count <= opt.max_elements &&
+                        count <= UINT_MAX / 4 && depth >= 1 && depth <= 30,
+                    "invalid or excessive RCP octree dimensions");
+    lo = shape_position(shape);
+    const double size = detail::rcp_number(shape.size);
+    step = std::ldexp(size, -static_cast<int>(depth));
+    for (unsigned i = 0; i < 3; ++i) {
+      hi[i] = lo[i] + size;
+      detail::require(std::isfinite(hi[i]) && step > 0 &&
+                          lo[i] + step > lo[i] && hi[i] - step < hi[i],
+                      "invalid RCP octree bounds");
+    }
+    {
+      auto bytes =
+          octree_payload(shape.data.value_or(""), opt.max_encoded_bytes);
+      words.resize(count);
+      rcp_inflate(bytes,
+                  {reinterpret_cast<uint8_t *>(words.data()), words.size() * 4},
+                  MAX_WBITS);
+      if constexpr (std::endian::native != std::endian::little) {
+        for (auto &w : words) {
+          const auto *p = reinterpret_cast<const uint8_t *>(&w);
+          w = uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) |
+              (uint32_t(p[3]) << 24);
+        }
+      }
+    }
+    roles.resize(count);
+    roles[0] = 1;
+    // Forward offsets allow a single pass. Leaf-only words may carry unused
+    // offsets.
+    for (Id i = 0; i < count; ++i) {
+      if (!roles[i]) {
+        ++unused;
+        continue;
+      }
+      if (roles[i] == displacement_role)
+        continue;
+      uint32_t word = words[i], valid = (word >> 16) & 255, full = word >> 24;
+      detail::require(!(full & ~valid),
+                      "RCP octree full mask outside occupancy");
+      unsigned branches = std::popcount(valid & ~full);
+      if (!branches)
+        continue;
+      detail::require(roles[i] < depth, "RCP octree exceeds declared depth");
+      uint64_t first = uint64_t(i) + (word & 0x7fff);
+      detail::require(first > i && first < count,
+                      "invalid RCP octree child offset");
+      if (word & 0x8000) {
+        detail::require(!roles[first] && words[first],
+                        "invalid RCP octree displacement");
+        roles[first] = displacement_role;
+        first += words[first];
+      }
+      detail::require(first + branches <= count,
+                      "truncated RCP octree child run");
+      for (unsigned j = 0; j < branches; ++j) {
+        auto &role = roles[first + j];
+        detail::require(!role, "overlapping RCP octree slots");
+        role = static_cast<uint8_t>(roles[i] + 1);
+      }
+    }
+  }
+  Hit visit(Id slot, const SelectionPoint &a, const SelectionPoint &b,
+            SelectionPoint lower, SelectionPoint upper) const noexcept {
+    SelectionPoint mid;
+    unsigned start = 0, end = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+      mid[i] = std::midpoint(lower[i], upper[i]);
+      if (a[i] >= mid[i])
+        start |= 1u << i;
+      if (b[i] >= mid[i])
+        end |= 1u << i;
+    }
+    const auto n = unpack(slot);
+    auto result = Hit::unknown;
+    for (unsigned k = start; k <= end; ++k) {
+      if ((k & start) != start || (k & end) != k)
+        continue;
+      Hit one = Hit::outside;
+      if (n.full & (1u << k))
+        one = Hit::inside;
+      else if (auto child = n.branch(k); child != none) {
+        auto l = lower, h = upper;
+        for (unsigned i = 0; i < 3; ++i)
+          ((k & (1u << i)) ? l[i] : h[i]) = mid[i];
+        one = visit(child, a, b, l, h);
+      }
+      if (one == Hit::partial || (result != Hit::unknown && result != one))
+        return Hit::partial;
+      result = one;
+    }
+    return result;
+  }
+};
+RcpSelectionOctree::RcpSelectionOctree(const RcpSelectionShape &s,
+                                       RcpOctreeOptions o)
+    : impl_(std::make_shared<Impl>(s, o)) {}
+SelectionPoint RcpSelectionOctree::minimum() const noexcept {
+  return impl_->lo;
+}
+SelectionPoint RcpSelectionOctree::maximum() const noexcept {
+  return impl_->hi;
+}
+double RcpSelectionOctree::resolution() const noexcept { return impl_->step; }
+unsigned RcpSelectionOctree::max_depth() const noexcept { return impl_->depth; }
+size_t RcpSelectionOctree::unused_words() const noexcept {
+  return impl_->unused;
+}
+std::span<const uint32_t> RcpSelectionOctree::words() const noexcept {
+  return impl_->words;
+}
+std::optional<RcpOctreeNode> RcpSelectionOctree::node(Id slot) const noexcept {
+  if (slot >= impl_->roles.size() || !impl_->roles[slot] ||
+      impl_->roles[slot] == displacement_role)
+    return {};
+  return impl_->unpack(slot);
+}
+Hit RcpSelectionOctree::point(SelectionPoint p) const noexcept {
+  if (!valid_point(p))
+    return Hit::unknown;
+  const auto &t = *impl_;
+  std::array<unsigned, 3> grid;
+  const auto last = (1u << t.depth) - 1;
+  for (unsigned i = 0; i < 3; ++i) {
+    if (p[i] < t.lo[i] || p[i] > t.hi[i])
+      return Hit::outside;
+    grid[i] = static_cast<unsigned>(
+        std::min(double(last), (p[i] - t.lo[i]) / t.step));
+  }
+  Id slot = 0;
+  for (unsigned level = t.depth; level; --level) {
+    const unsigned shift = level - 1;
+    unsigned k = ((grid[0] >> shift) & 1) | (((grid[1] >> shift) & 1) << 1) |
+                 (((grid[2] >> shift) & 1) << 2);
+    auto n = t.unpack(slot);
+    if (n.full & (1u << k))
+      return Hit::inside;
+    slot = n.branch(k);
+    if (slot == none)
+      return Hit::outside;
+  }
+  return Hit::unknown;
+}
+Hit RcpSelectionOctree::box(SelectionPoint a, SelectionPoint b) const noexcept {
+  if (!valid_box(a, b))
+    return Hit::unknown;
+  if (tiny_box(a, b))
+    return point(a);
+  const auto &t = *impl_;
+  for (unsigned i = 0; i < 3; ++i)
+    if (b[i] <= t.lo[i] || a[i] >= t.hi[i])
+      return Hit::outside;
+  return t.visit(0, a, b, t.lo, t.hi);
+}
+
+RcpSelectionSpheres::RcpSelectionSpheres(const RcpSelectionIndex &index,
+                                         Id id) {
+  detail::require(id < index.selections.size() &&
+                      index.selections[id].kind == RcpSelection::Kind::sphere,
+                  "expected RCP sphere selection");
+  const auto &sel = index.selections[id];
+  for (auto shape : sel.shapes) {
+    detail::require(shape < index.shapes.size(),
+                    "invalid RCP sphere shape index");
+    const auto &s = index.shapes[shape];
+    if (s.kind == RcpSelectionShape::Kind::face)
+      continue; // Common limit planes
+    detail::require(s.kind == RcpSelectionShape::Kind::sphere &&
+                        s.selection == id,
+                    "invalid RCP sphere identity");
+    auto r = detail::rcp_number(s.radius);
+    detail::require(r >= 0 && std::isfinite(r * r) && (!r || r * r > 0),
+                    "invalid RCP sphere radius");
+    spheres_.push_back({shape_position(s), r, s.xml_node});
+  }
+  detail::require(!spheres_.empty() &&
+                      (!sel.num_spheres ||
+                       layer_number(sel.num_spheres) == spheres_.size()),
+                  "invalid RCP sphere count");
+}
+namespace {
+double selection_distance2(SelectionPoint a, SelectionPoint b) noexcept {
+  const double x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+  return x * x + y * y + z * z;
+}
+} // namespace
+Hit RcpSelectionSpheres::point(SelectionPoint p) const noexcept {
+  if (!valid_point(p))
+    return Hit::unknown;
+  for (const auto &s : spheres_)
+    if (selection_distance2(s.center, p) <= s.radius * s.radius)
+      return Hit::inside;
+  return Hit::outside;
+}
+Hit RcpSelectionSpheres::box(SelectionPoint a,
+                             SelectionPoint b) const noexcept {
+  if (!valid_box(a, b))
+    return Hit::unknown;
+  if (tiny_box(a, b))
+    return point(a);
+  auto result = Hit::outside;
+  for (const auto &s : spheres_) {
+    unsigned corners = 0;
+    for (unsigned k = 0; k < 8; ++k) {
+      SelectionPoint p{(k & 1) ? b[0] : a[0], (k & 2) ? b[1] : a[1],
+                       (k & 4) ? b[2] : a[2]};
+      if (selection_distance2(s.center, p) < s.radius * s.radius)
+        ++corners;
+    }
+    if (corners == 8)
+      return Hit::inside;
+    // With no corner inside, the sphere's bounding cube is a conservative test.
+    bool overlap = true;
+    for (unsigned i = 0; i < 3; ++i)
+      if (a[i] >= s.center[i] + s.radius || b[i] <= s.center[i] - s.radius)
+        overlap = false;
+    if (corners || overlap)
+      result = Hit::partial;
+  }
+  return result;
 }
 } // namespace nwd
