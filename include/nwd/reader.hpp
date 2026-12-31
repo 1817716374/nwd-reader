@@ -3420,6 +3420,7 @@ struct Background {
 };
 struct Headlight {
   double ambient = 0, secondary_value = 0;
+  constexpr double intensity() const noexcept { return secondary_value; }
 };
 struct Culling {
   double area_cull_threshold = 0, near_distance = 0, far_distance = 0;
@@ -5347,6 +5348,7 @@ struct SheetScope {
   std::vector<Id> scene_sets, geometry, partitions;
   std::vector<Id> scene_properties, backgrounds, thumbnails, current_views;
   std::vector<Id> models; // populated by sheet_catalog(Scene)
+  std::vector<Id> lights, headlights; // directory order, including duplicates
 };
 enum class SheetDefaultStatus {
   absent, incomplete, ambiguous, unmatched, matched
@@ -5405,7 +5407,8 @@ public:
   Scene read_scene_sheet(std::string_view id) const;
   NwfData read_nwf_sheet(std::string_view id) const;
   // Catalog reads only FileInfo and schema dependencies. Sheet products
-  // also include scene properties, backgrounds, current views and thumbnails.
+  // also include scene properties, backgrounds, lights, headlights,
+  // current views and thumbnails.
   SheetCatalog read_sheet_catalog() const;
   ProductData read_sheet_products() const;
   NwfData read_nwf() const;

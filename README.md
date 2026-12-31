@@ -790,9 +790,9 @@ For a standalone page root, pass `*geometry.plot->record_graph` and `geometry.pl
 
 **图纸目录与选择 / Sheet catalog and selection**
 
-`Document::read_sheet_catalog()` 扫描块目录，读取公共模式和文件信息，无需展开模型。要查看图纸条目、纸张、缩略图、场景属性和当前视图，可用 `read_sheet_products()`，再用 `sheet_catalog(products)` 按完整 ID 关联块索引。若场景启用了 `Options::products`，`sheet_catalog(scene)` 还列出已加载的模型索引。
+`Document::read_sheet_catalog()` 扫描块目录，读取公共模式和文件信息，无需展开模型。要查看图纸条目、纸张、缩略图、灯光、头灯、场景属性和当前视图，可用 `read_sheet_products()`，再用 `sheet_catalog(products)` 按完整 ID 关联块索引。若场景启用了 `Options::products`，`sheet_catalog(scene)` 还列出已加载的模型索引。
 
-`Document::read_sheet_catalog()` indexes the directory and reads common schemas and file information without expanding models. For saved items, paper, thumbnails, scene properties and current views, use `read_sheet_products()` and group the block indices by exact ID with `sheet_catalog(products)`. With `Options::products` enabled, `sheet_catalog(scene)` also lists loaded model indices.
+`Document::read_sheet_catalog()` indexes the directory and reads common schemas and file information without expanding models. For saved items, paper, thumbnails, lights, headlights, scene properties and current views, use `read_sheet_products()` and group the block indices by exact ID with `sheet_catalog(products)`. With `Options::products` enabled, `sheet_catalog(scene)` also lists loaded model indices.
 
 ```cpp
 nwd::Document doc(path);
@@ -2709,6 +2709,44 @@ for (const auto& field : simulation.ordered_fields) {
 `SavedItem.sheet_info` 返回图纸 ID、初始文件和图纸、属性类别及来源 GUID。内部版本 222–430 在 `legacy_file_and_sheet` 中保留原字符串，按首个 `?` 分出 `initial_file` 与 `initial_sheet`。没有分隔符时后者未设置，末尾分隔符对应空字符串。431 起两个字段独立读取。
 
 文件根的 `file_info.default_sheet_matches` 按原始图纸ID列出所有直接子项匹配，不擅自消除重复。`light` 的 `object` 与 `material_asset` 索引属于同一 `SavedItems.objects`，现代灯光另提供 `position` 和 `target`。
+
+### 分区与光源归属 / Partitions and light ownership
+
+在 [nwd/partition.hpp](include/nwd/partition.hpp) 中，`partition_fields(object, version)` 读取类型 32 分区的用途、模型类型、创建程序、源文件名、单位、方向、环境光、二维离散化边界和模式引用。字符串索引属于分区所在的对象图。可选字段缺值表示该版本没有写入，字符串值 `none` 表示文件明确写入空引用。`angular_units` 保留存档值。即使缺少逻辑层级，读取器也会尝试独立读取分页模型的分区，保留警告和原始路径编号。此时 `Model::paths` 为空。
+
+Use `partition_fields(object, version)` from [nwd/partition.hpp](include/nwd/partition.hpp) for type 32 usage, model type, creator, source filename, units, orientation, ambient color, 2D tessellation box and schema slots. Resolve string IDs in the partition's own graph. An unset optional indicates an omitted field. A string ID of `none` indicates a serialized null. `angular_units` preserves the saved code. If a paged model lacks a logical hierarchy, the reader attempts to recover its partition independently. It reports the missing hierarchy, keeps raw path IDs and leaves `Model::paths` empty.
+
+```cpp
+#include <nwd/partition.hpp>
+
+void inspect_project_lights(const nwd::Project& project) {
+    for (const auto& scope : nwd::project_light_scopes(project)) {
+        const auto& source = project.sources.at(scope.source);
+        for (auto block : scope.headlights) {
+            const auto& record = source.products->blocks.at(block);
+            if (record.status != nwd::ProductStatus::decoded) continue;
+            if (auto h = std::get_if<nwd::Headlight>(&record.value)) {
+                const double intensity = h->intensity();
+            }
+        }
+        if (!scope.partitions) continue;
+        const auto& model = source.scene->models.at(scope.model);
+        for (const auto& part : scope.partitions->partitions()) {
+            const auto& object = nwd::resolve_object(model, part.object);
+            const auto fields = nwd::partition_fields(object, source.version);
+            for (auto ref : fields.lights) {
+                if (ref.object == nwd::none) continue;
+                const auto& light = nwd::resolve_object(model, ref);
+                const auto state = nwd::metadata_light_state_fields(light);
+            }
+        }
+    }
+}
+```
+
+加载工程时启用元数据和 `ProjectOptions::reader.products`。`scope.nodes` 保留同一来源的每次放置，`part.paths` 保留该分区在模型中的路径。NWF 的 `scope.model` 为 `none`，其保存灯光属于所选场景集。模型重名时 `ambiguous_model` 标明无法分配光源块。`PartitionLightIndex::find(ref)` 返回该光源在各分区中的确切槽位，可用来追溯 `SavedLightIndex` 的候选。槽位引用和保存项匹配是两种独立关系。
+
+Enable metadata and `ProjectOptions::reader.products` when loading a project. `scope.nodes` retains repeated placements of a source, and `part.paths` retains partition paths within the model. NWF scopes have `model == none` and list the selected scene set's saved lights. Duplicate model names set `ambiguous_model` and leave block assignments empty. Use `PartitionLightIndex::find(ref)` to locate exact partition slots for a candidate returned by `SavedLightIndex`. A slot establishes the partition reference only. The saved item can still have multiple candidates.
 
 ### 保存的光源与光度参数 / Saved lights and photometric parameters
 

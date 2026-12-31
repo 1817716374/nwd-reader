@@ -770,6 +770,37 @@ Scene Document::read_scene_impl(std::optional<std::string_view> selected) const 
             require(instance.path < m.paths.size(),
                     "instance path outside logical hierarchy");
         } else {
+          // The partition has its own object table. Keep usable geometry
+          // even if this independently recoverable block is malformed.
+          bool recovered = false;
+          if (has_partition) {
+            try {
+              const auto name = prefix + "LcOpNwdPartition";
+              size_t index = SIZE_MAX;
+              for (size_t i = 0; i < out.chunks.size(); ++i)
+                if (out.chunks[i].name == name) {
+                  require(index == SIZE_MAX, "ambiguous partition block");
+                  index = i;
+                }
+              require(index != SIZE_MAX && out.chunks[index].flags == 1,
+                      "unsupported partition encoding");
+              Model part;
+              read_partition(part, read_chunk(index), version(), impl_->options,
+                             &*geometry_context, out.schemas);
+              for (Id schema : part.schema_references)
+                require(schema == none || schema < out.schemas.size(),
+                        "partition schema reference outside global table");
+              m.graphs = std::move(part.graphs);
+              m.schema_references = std::move(part.schema_references);
+              m.linear_units = part.linear_units;
+              m.meters_per_unit = part.meters_per_unit;
+              out.parsed_chunks[index] = true;
+              recovered = true;
+            } catch (const Error &error) {
+              out.warnings.push_back(m.name + ": partition unavailable: " +
+                                     error.what());
+            }
+          }
           std::string missing;
           if (!has_partition)
             missing = "LcOpNwdPartition";
@@ -779,7 +810,9 @@ Scene Document::read_scene_impl(std::optional<std::string_view> selected) const 
             missing += "LcOpNwdLogicalHierarchy";
           }
           out.warnings.push_back(
-              m.name + ": metadata graph unavailable; missing " + missing +
+              m.name + (recovered ? ": partition loaded separately; missing "
+                                  : ": metadata graph unavailable; missing ") +
+              missing +
               "; raw instance path IDs are retained without hierarchy "
               "association");
         }

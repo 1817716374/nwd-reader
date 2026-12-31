@@ -10,7 +10,8 @@ sheet_parts(std::string_view name) {
 bool sheet_product(std::string_view kind) {
   return kind == "LcOpOdyFileInfoChunk" || kind == "LcOpOdyScenePropsChunk" ||
          kind == "LcOpBackgroundElement" || kind == "LcOpThumb:png" ||
-         kind == "LcOpCurrentViewElement";
+         kind == "LcOpCurrentViewElement" || kind == "LcOpLightsElement" ||
+         kind == "LcOpHeadlightElement";
 }
 template <typename T>
 const T *sheet_value(const ProductData &data, Id block,
@@ -54,6 +55,10 @@ SheetCatalog build_sheets(const ProductData &data, std::span<const Model> models
       scope(prefix).thumbnails.push_back(i);
     else if (leaf == "LcOpCurrentViewElement")
       scope(prefix).current_views.push_back(i);
+    else if (leaf == "LcOpLightsElement")
+      scope(prefix).lights.push_back(i);
+    else if (leaf == "LcOpHeadlightElement")
+      scope(prefix).headlights.push_back(i);
   }
   for (Id i = 0; i < models.size(); ++i)
     scope(models[i].name).models.push_back(i);
