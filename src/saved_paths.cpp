@@ -561,9 +561,9 @@ legacy_timeliner_appearance_links(const ProductData &data, Id definition_block,
   }
   return out;
 }
-std::vector<LegacyTimeLinerTaskLinks>
-legacy_timeliner_links(const ProductData &data, Id task_block,
-                       uint64_t max_tasks) {
+static std::vector<LegacyTimeLinerTaskLinks>
+tl_legacy_links(const ProductData &data, Id task_block, uint64_t max_tasks,
+                bool resolve_selections) {
   using Status = LegacyTimeLinerLinkStatus;
   using detail::require;
   require(data.chunks.size() == data.blocks.size() &&
@@ -606,7 +606,7 @@ legacy_timeliner_links(const ProductData &data, Id task_block,
   std::vector<Id> levels;
   for (Id i = 0; i < tasks.size(); ++i) {
     const auto &t = tasks[i];
-    if (t.selection_set && !t.selection_set->empty() &&
+    if (resolve_selections && t.selection_set && !t.selection_set->empty() &&
         !t.selection_set_is_null) {
       if (!selections)
         selections.emplace(data);
@@ -682,6 +682,11 @@ legacy_timeliner_links(const ProductData &data, Id task_block,
   }
   return out;
 }
+std::vector<LegacyTimeLinerTaskLinks>
+legacy_timeliner_links(const ProductData &data, Id task_block,
+                       uint64_t max_tasks) {
+  return tl_legacy_links(data, task_block, max_tasks, true);
+}
 namespace {
 constexpr std::string_view tl_root_id = "ROOT-375208E7-EBD5-4FDD-A620-982BA3C05030";
 
@@ -713,7 +718,7 @@ TaskRows task_rows(const ProductData &data, Id task_block, const SavedItems &sav
   require(items.size() < none && items.size() <= max_items,
           "TimeLiner task item limit");
   if (legacy)
-    links = legacy_timeliner_links(data, task_block, max_items);
+    links = tl_legacy_links(data, task_block, max_items, false);
 
   // Keep compact task rows even when definitions and folders dominate.
   row.resize(items.size(), none);
@@ -1603,11 +1608,38 @@ struct TlDefinitions {
   const SavedItems &saved;
   std::map<std::string_view, std::pair<Id, bool>, std::less<>> types;
   TlNames appearances;
+  TimeLinerEventReport &out;
+  uint64_t &left;
+  uint64_t max_items;
+  std::optional<SelectionSetIndex> index;
+  std::map<std::pair<bool, std::string_view>, Id> locators;
+  bool complete_palette = false;
   LegacyTableTarget legacy_types, legacy_appearances;
   Link model_default{LinkStatus::missing};
 
-  TlDefinitions(const ProductData &d, Id b, const SavedItems &s)
-      : data(d), block(b), saved(s) {
+  void add_type(std::string_view name, Id slot) {
+    auto [it, fresh] = types.try_emplace(name, slot, false);
+    if (!fresh)
+      it->second.second = true;
+  }
+  void add_color(Link source, std::string_view name, TimeLinerAppearance value) {
+    detail::require(left && out.palette.size() < none - 1,
+                    "TimeLiner palette limit");
+    --left;
+    Id slot = static_cast<Id>(out.palette.size());
+    auto &entry = out.palette.emplace_back();
+    entry.source = source;
+    entry.value = value;
+    if (!name.empty()) {
+      auto [it, fresh] = appearances.try_emplace(name, slot);
+      entry.first = it->second;
+      if (!fresh)
+        entry.duplicate_name = out.palette[entry.first].duplicate_name = true;
+    }
+  }
+  TlDefinitions(const ProductData &d, Id b, const SavedItems &s,
+                TimeLinerEventReport &report, uint64_t &budget, uint64_t limit)
+      : data(d), block(b), saved(s), out(report), left(budget), max_items(limit) {
     if (saved.legacy_timeliner) {
       const auto scope = namespace_of(data.chunks[b].name);
       for (Id i = 0; i < data.blocks.size(); ++i) {
@@ -1618,6 +1650,14 @@ struct TlDefinitions {
           legacy_types.add(data, i, kind);
         if (kind == "LcTlAppearanceDefinitionsElement")
           legacy_appearances.add(data, i, kind);
+      }
+      if (legacy_appearances.status == LinkStatus::resolved) {
+        detail::require(legacy_appearances.size < none && legacy_appearances.size <= limit,
+                        "TimeLiner appearance limit");
+        const auto owner = legacy_appearances.block;
+        const auto &rows = definitions({LinkStatus::resolved, owner}).appearances;
+        for (Id i = 0; i < rows.size(); ++i)
+          add_color({LinkStatus::resolved, owner, i}, rows[i].name, rows[i].normalized());
       }
       model_default = tl_block<LegacyTimeLinerDefinitions>(
           data, b, "LcTlDefaultStatusElement");
@@ -1637,57 +1677,113 @@ struct TlDefinitions {
           folders[root] = i;
         if (root == 4 && v.type == 64)
           model_default = {LinkStatus::resolved, b, i};
+        if (root == 0)
+          complete_palette = v.type == 4;
         ++root;
-      } else if (!v.name_is_null) {
-        if (v.parent == folders[0] && v.type == 63)
-          tl_add_name(appearances, v.name, i);
-        if (v.parent == folders[1] && v.type == 62) {
-          auto [it, fresh] = types.try_emplace(v.name, i, false);
-          if (!fresh)
-            it->second.second = true;
+      } else if (v.parent == folders[0]) {
+        auto *color = std::get_if<TimeLinerAppearance>(&v.timeliner);
+        if (v.type != 63 || !color) {
+          // A mixed folder cannot be compacted into reliable viewer slots.
+          complete_palette = false;
+          continue;
         }
-      }
+        add_color({LinkStatus::resolved, b, i},
+                  v.name_is_null ? std::string_view{} : std::string_view(v.name),
+                  *color);
+      } else if (v.parent == folders[1] && v.type == 62 && !v.name_is_null)
+        add_type(v.name, i);
     }
   }
 
   const LegacyTimeLinerDefinitions &definitions(Link link) const {
     return std::get<LegacyTimeLinerDefinitions>(data.blocks[link.block].value);
   }
-  Link named(const TlNames &table, std::string_view name) const {
-    if (name.empty())
-      return {};
-    auto it = table.find(name);
-    if (it == table.end())
-      return {LinkStatus::missing, block};
-    return it->second == none ? Link{LinkStatus::ambiguous, block}
-                              : Link{LinkStatus::resolved, block, it->second};
+  Id locate(std::string_view text, bool literal) {
+    auto key = std::pair{literal, text};
+    if (auto it = locators.find(key); it != locators.end())
+      return it->second;
+    detail::require(left && out.selections.size() < none,
+                    "TimeLiner locator limit");
+    --left;
+    SelectionLocator locator;
+    if (literal) {
+      // Pre-81 names are one component, even if they contain separators.
+      locator.paths.push_back({"lcop_selection_set_tree", {std::string(text)}});
+    } else {
+      locator = parse_selection_locator(text, left);
+    }
+    for (const auto &path : locator.paths) {
+      detail::require(left > path.parts.size(), "TimeLiner locator part limit");
+      left -= 1 + path.parts.size();
+    }
+    Id id = static_cast<Id>(out.selections.size());
+    if (locator.select_all)
+      out.selections.push_back({true, {}});
+    else {
+      if (!index)
+        index.emplace(data, max_items);
+      out.selections.push_back(index->resolve(data.chunks[block].name, locator));
+    }
+    locators.emplace(key, id);
+    return id;
   }
-  TimeLinerEventTask task(Id item) const {
-    TimeLinerEventTask out;
-    if (item == none)
-      return out;
-    const auto &t = std::get<TimeLinerTask>(saved.items[item].timeliner);
+  void selection(TimeLinerEventTask &row, Id item, const TimeLinerTask &t) {
     using K = TimeLinerSelectionKind;
-    out.selection = t.implicit_selection ? K::implicit :
-                    t.find_selection ? K::find : K::absent;
-    if (const auto &legacy = saved.legacy_timeliner) {
-      const auto &row = legacy->tasks[item];
-      out.task_type = legacy_types.at(row.task_type_index);
-      if (out.selection == K::absent && row.selection_set &&
-          !row.selection_set_is_null && !row.selection_set->empty())
-        out.selection = K::legacy_name;
-    } else if (!t.task_type_is_null && !t.task_type.empty()) {
-      out.task_type = {LinkStatus::missing, block};
-      if (auto it = types.find(t.task_type); it != types.end()) {
-        out.task_type = {LinkStatus::resolved, block, it->second.first};
-        out.duplicate_type = it->second.second;
+    using F = TimeLinerSelectionForm;
+    if (t.implicit_selection) {
+      row.selection = K::implicit;
+      const auto &v = *t.implicit_selection;
+      if (saved.items[item].legacy_selection)
+        row.form = F::nw3;
+      else if (v.kind == 0)
+        row.form = F::explicit_paths;
+      else if (saved.legacy_timeliner && v.conditions.empty())
+        row.form = F::legacy_cache;
+      else if (v.kind == 2)
+        row.form = F::zones;
+      else if (v.kind == 1) {
+        row.form = F::search;
+        if (!v.locator.empty())
+          row.locator = locate(v.locator, false);
+      }
+    } else if (t.find_selection) {
+      row.selection = K::find;
+      const auto &v = *t.find_selection;
+      row.form = v.locator.empty() ? F::explicit_paths : F::locator;
+      if (!v.locator.empty())
+        row.locator = locate(v.locator, false);
+    } else if (saved.legacy_timeliner) {
+      const auto &v = saved.legacy_timeliner->tasks[item];
+      if (v.selection_set && !v.selection_set_is_null && !v.selection_set->empty()) {
+        row.selection = K::legacy_name;
+        row.form = F::locator;
+        row.locator = locate(*v.selection_set, true);
       }
     }
-    return out;
+  }
+  TimeLinerEventTask task(Id item) {
+    TimeLinerEventTask row;
+    if (item == none)
+      return row;
+    const auto &t = std::get<TimeLinerTask>(saved.items[item].timeliner);
+    selection(row, item, t);
+    if (saved.legacy_timeliner) {
+      // Conversion makes child names unique before translating saved slots.
+      const auto &v = saved.legacy_timeliner->tasks[item];
+      row.task_type = legacy_types.at(v.task_type_index);
+    } else if (!t.task_type_is_null && !t.task_type.empty()) {
+      row.task_type = {LinkStatus::missing, block};
+      if (auto it = types.find(t.task_type); it != types.end()) {
+        row.task_type = {LinkStatus::resolved, block, it->second.first};
+        row.duplicate_type = it->second.second;
+      }
+    }
+    return row;
   }
 
   TimeLinerEventState state(Link link, Slot slot) const {
-    TimeLinerEventState row{slot, slot, {}, {}};
+    TimeLinerEventState row;
+    row.requested = row.effective = slot;
     if (slot != Slot::model_default &&
         (link.status == LinkStatus::absent || link.status == LinkStatus::missing)) {
       row.default_type = true;
@@ -1710,8 +1806,12 @@ struct TlDefinitions {
           v = &states[i];
         }
         row.mode = v->appearance_mode();
-        if (row.mode == 3)
+        if (row.mode == 3) {
           row.appearance = legacy_appearances.at(v->parameters[2]);
+          // Legacy conversion assigns unique names in original slot order.
+          if (row.appearance.status == LinkStatus::resolved)
+            row.viewer_index = row.appearance.index + 1;
+        }
       } else {
         const auto &raw = saved.items[link.index].timeliner;
         detail::require(which == Slot::model_default
@@ -1722,8 +1822,20 @@ struct TlDefinitions {
             ? std::get<TimeLinerStatus>(raw)
             : std::get<TimeLinerTaskType>(raw).states[i];
         row.mode = v.mode;
-        if (v.mode == 3 && !v.appearance_is_null)
-          row.appearance = named(appearances, v.appearance);
+        if (v.mode == 3 && !v.appearance_is_null && !v.appearance.empty()) {
+          auto it = appearances.find(v.appearance);
+          if (it == appearances.end()) {
+            row.appearance = {LinkStatus::missing, block};
+            if (complete_palette)
+              row.viewer_index = 0;
+          } else {
+            const auto &entry = out.palette[it->second];
+            row.appearance = entry.duplicate_name
+                ? Link{LinkStatus::ambiguous, block} : entry.source;
+            if (complete_palette)
+              row.viewer_index = it->second + 1;
+          }
+        }
       }
     };
     read(slot);
@@ -1731,6 +1843,8 @@ struct TlDefinitions {
       row.effective = slot == Slot::underrun ? Slot::start : Slot::end;
       read(row.effective);
     }
+    if (row.mode == 1)
+      row.viewer_index = 0;
     return row;
   }
 };
@@ -1931,14 +2045,13 @@ TimeLinerEventReport timeliner_events(const ProductData &data, Id block,
   const auto &saved = std::get<SavedItems>(data.blocks[block].value);
   const auto &tree = run.source.tree;
   const auto &nodes = tree.nodes;
-  TlDefinitions defs(data, block, saved);
+  TlEvents build{data, options, out, options.max_records, {}, {}, {}};
+  TlDefinitions defs(data, block, saved, out, build.left, options.playback.max_items);
   out.model_default = defs.model_default;
   out.tasks.resize(nodes.size());
-  TlEvents build{data, options, out, options.max_records, {}, {}, {}};
   bool has_initial = false;
   auto initial = [&](const TimeLinerEventTask &task) {
-    if (!task.active || task.selection == TimeLinerSelectionKind::absent ||
-        task.selection == TimeLinerSelectionKind::legacy_name)
+    if (!task.active || task.selection == TimeLinerSelectionKind::absent)
       return false;
     return defs.state(task.task_type, Slot::simulation_start).mode.value_or(0) != 0;
   };

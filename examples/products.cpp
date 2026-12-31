@@ -216,7 +216,9 @@ static int run(const std::filesystem::path &path) {
                       << " milestones=" << playback.milestones.size()
                       << " events=" << timeline.events.size()
                       << " task paths=" << timeline.bindings.size()
-                      << " script actions=" << timeline.actions.size();
+                      << " script actions=" << timeline.actions.size()
+                      << " palette=" << timeline.palette.size()
+                      << " selection groups=" << timeline.selections.size();
             if (playback.step_seconds)
               std::cout << " step=" << *playback.step_seconds;
             std::cout << '\n';

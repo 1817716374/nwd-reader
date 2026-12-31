@@ -157,21 +157,45 @@ TimeLinerPlayback timeliner_playback(const ProductData &, Id task_block,
 enum class TimeLinerStateSlot : uint8_t {
   start, end, underrun, overrun, simulation_start, model_default
 };
+struct TimeLinerPaletteEntry {
+  LegacyTimeLinerLink source; // raw definition, including duplicate names
+  TimeLinerAppearance value;
+  Id first = none; // first raw name match, if known
+  bool duplicate_name = false;
+  std::array<double, 3> emissive() const noexcept {
+    return {value.color[0] * 0.25, value.color[1] * 0.25, value.color[2] * 0.25};
+  }
+};
 struct TimeLinerEventState {
   TimeLinerStateSlot requested{}, effective{};
   // Unset for missing definitions and unknown legacy encodings.
   std::optional<uint32_t> mode;
   LegacyTimeLinerLink appearance;
   bool default_type = false; // no task type assigned or found
+  // One-based palette slot, zero clears the override. Unset means no
+  // assignment or insufficient information. Check mode and appearance.
+  std::optional<Id> viewer_index;
+  std::optional<bool> hide_render() const noexcept {
+    if (mode == 2)
+      return true;
+    if (mode == 1 || mode == 3)
+      return false;
+    return {};
+  }
 };
 enum class TimeLinerSelectionKind : uint8_t {
   absent, implicit, find, legacy_name
+};
+enum class TimeLinerSelectionForm : uint8_t {
+  absent, explicit_paths, search, zones, locator, nw3, legacy_cache
 };
 struct TimeLinerEventTask {
   // Modern links index SavedItems.items. Legacy links index definition arrays.
   LegacyTimeLinerLink task_type;
   TimeLinerSelectionKind selection{};
   bool active = false, duplicate_type = false;
+  TimeLinerSelectionForm form{};
+  Id locator = none; // report.selections, also used for search scopes
 };
 enum class TimeLinerBindingStatus : uint8_t {
   unresolved, unsupported_target, missing_scene, unknown_behavior,
@@ -209,7 +233,7 @@ struct TimeLinerEvent {
 struct TimeLinerEventOptions {
   TimeLinerPlaybackOptions playback;
   SavedItemPathSemantics paths = SavedItemPathSemantics::require_context;
-  // Combined budget for events, path occurrences and expanded script actions.
+  // Combined budget for events, bindings, actions, palette rows and locator parts.
   uint64_t max_records = 20000000;
 };
 struct TimeLinerEventReport {
@@ -221,6 +245,8 @@ struct TimeLinerEventReport {
   std::vector<TimeLinerEvent> events;
   uint64_t outside_range = 0; // animator events outside the closed range
   bool initial_only_range = false; // no dated tasks, selection defaults present
+  std::vector<TimeLinerPaletteEntry> palette;
+  std::vector<SelectionLocatorResult> selections; // shared within the task block
 };
 TimeLinerEventReport timeliner_events(const ProductData &, Id task_block,
                                       TimeLinerEventOptions = {});
