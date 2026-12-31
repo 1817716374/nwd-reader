@@ -152,4 +152,76 @@ struct TimeLinerPlayback {
 };
 TimeLinerPlayback timeliner_playback(const ProductData &, Id task_block,
                                      TimeLinerPlaybackOptions = {});
+
+// Event projection is opt-in. All IDs belong to this report or its ProductData.
+enum class TimeLinerStateSlot : uint8_t {
+  start, end, underrun, overrun, simulation_start, model_default
+};
+struct TimeLinerEventState {
+  TimeLinerStateSlot requested{}, effective{};
+  // Unset for missing definitions and unknown legacy encodings.
+  std::optional<uint32_t> mode;
+  LegacyTimeLinerLink appearance;
+  bool default_type = false; // no task type assigned or found
+};
+enum class TimeLinerSelectionKind : uint8_t {
+  absent, implicit, find, legacy_name
+};
+struct TimeLinerEventTask {
+  // Modern links index SavedItems.items. Legacy links index definition arrays.
+  LegacyTimeLinerLink task_type;
+  TimeLinerSelectionKind selection{};
+  bool active = false, duplicate_type = false;
+};
+enum class TimeLinerBindingStatus : uint8_t {
+  unresolved, unsupported_target, missing_scene, unknown_behavior,
+  missing_duration, invalid_time, animation, script
+};
+struct TimeLinerEventBinding {
+  Id window = none; // playback.windows
+  SavedReferenceRole role{}; // serialized path slot, independent of target type
+  SavedItemPathResult target;
+  TimeLinerBindingStatus status{};
+  Id scene = none; // item in target.block
+  std::optional<double> duration; // source seconds before any scale adjustment
+  std::optional<double> offset_seconds; // animation start before clipping
+};
+enum class TimeLinerActionStatus : uint8_t {
+  event, pause, no_event, missing_target, invalid_time, unavailable
+};
+struct TimeLinerEventAction {
+  Id binding = none, slot = none, object = none; // script action slot and graph ID
+  TimeLinerActionStatus status = TimeLinerActionStatus::unavailable;
+  SavedItemPathResult target; // secondary play, stop or viewpoint path
+  std::optional<double> offset_seconds; // before applying a pause
+};
+enum class TimeLinerEventKind : uint8_t {
+  start, end, extra_start, extra_end, initial, animator
+};
+struct TimeLinerEvent {
+  TimeLinerEventKind kind{};
+  Id node = none; // none for the model default, otherwise playback.source.tree
+  double offset_seconds = 0;
+  Id milestone = none, binding = none, action = none;
+  // Initial and task date events only. A task initial is selection-dependent.
+  std::optional<TimeLinerEventState> state;
+};
+struct TimeLinerEventOptions {
+  TimeLinerPlaybackOptions playback;
+  SavedItemPathSemantics paths = SavedItemPathSemantics::require_context;
+  // Combined budget for events, path occurrences and expanded script actions.
+  uint64_t max_records = 20000000;
+};
+struct TimeLinerEventReport {
+  TimeLinerPlayback playback;
+  LegacyTimeLinerLink model_default;
+  std::vector<TimeLinerEventTask> tasks; // one per projected node
+  std::vector<TimeLinerEventBinding> bindings;
+  std::vector<TimeLinerEventAction> actions;
+  std::vector<TimeLinerEvent> events;
+  uint64_t outside_range = 0; // animator events outside the closed range
+  bool initial_only_range = false; // no dated tasks, selection defaults present
+};
+TimeLinerEventReport timeliner_events(const ProductData &, Id task_block,
+                                      TimeLinerEventOptions = {});
 } // namespace nwd

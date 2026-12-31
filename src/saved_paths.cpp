@@ -1304,6 +1304,35 @@ TimeLinerSourceReport timeliner_source_report(const ProductData &data, Id block,
 }
 
 namespace {
+template <class Visit>
+void tl_visit(const TimeLinerSourceTree &tree, const SavedItems &saved, Visit visit) {
+  const auto &nodes = tree.nodes;
+  // Iterate projected siblings, since a generated root may follow its children
+  // in storage. The first disabled ancestor suppresses the entire subtree.
+  Id disabled = none;
+  for (Id i = tree.first_root; i != none;) {
+    const auto &n = nodes[i];
+    const auto *task = n.item == none ? nullptr :
+        &std::get<TimeLinerTask>(saved.items[n.item].timeliner);
+    if (disabled == none && task && !task->enabled)
+      disabled = i;
+    visit(i, task, disabled == none);
+    if (n.first_child != none) {
+      i = n.first_child;
+      continue;
+    }
+    while (i != none) {
+      if (disabled == i)
+        disabled = none;
+      if (nodes[i].next_sibling != none) {
+        i = nodes[i].next_sibling;
+        break;
+      }
+      i = nodes[i].parent;
+    }
+  }
+}
+
 using Endpoint = TimeLinerEndpoint;
 using Milestone = TimeLinerMilestoneKind;
 
@@ -1393,8 +1422,10 @@ bool task_milestones(const TimeLinerSchedule &s, TimeLinerView view,
 }
 } // namespace
 
-TimeLinerPlayback timeliner_playback(const ProductData &data, Id block,
-                                     TimeLinerPlaybackOptions options) {
+namespace {
+TimeLinerPlayback tl_playback(const ProductData &data, Id block,
+                             TimeLinerPlaybackOptions options,
+                             bool keep_undated_windows) {
   using detail::require;
   using L = LegacyTimeLinerLinkStatus;
   using State = TimeLinerPlaybackStatus;
@@ -1426,7 +1457,6 @@ TimeLinerPlayback timeliner_playback(const ProductData &data, Id block,
   if (options.mode == Mode::clash)
     out.view = planned ? V::planned : V::actual;
   const auto &tree = out.source.tree;
-  const auto &nodes = tree.nodes;
   auto &events = out.milestones;
   auto emit = [&](Id node, Milestone kind, Endpoint endpoint, int64_t time) {
     require(events.size() < options.max_milestones && events.size() < none,
@@ -1438,17 +1468,9 @@ TimeLinerPlayback timeliner_playback(const ProductData &data, Id block,
       out.end = time;
   };
 
-  // Iterate projected siblings, since a generated root may follow its children
-  // in storage. The first disabled ancestor suppresses the entire subtree.
-  Id disabled = none;
-  for (Id i = tree.first_root; i != none;) {
-    const auto &n = nodes[i];
+  tl_visit(tree, saved, [&](Id i, const TimeLinerTask *task, bool active) {
     const auto &summary = out.source.summaries[i];
-    const auto *task = n.item == none ? nullptr :
-        &std::get<TimeLinerTask>(saved.items[n.item].timeliner);
-    if (disabled == none && task && !task->enabled)
-      disabled = i;
-    if (disabled != none) {
+    if (!active) {
       ++out.inactive_nodes;
     } else {
       const auto &s = summary.schedule;
@@ -1467,36 +1489,30 @@ TimeLinerPlayback timeliner_playback(const ProductData &data, Id block,
           out.windows.push_back({i, planned, animation, script, *dates.start, *dates.end});
       }
     }
-    if (n.first_child != none) {
-      i = n.first_child;
-      continue;
-    }
-    while (i != none) {
-      if (disabled == i)
-        disabled = none;
-      if (nodes[i].next_sibling != none) {
-        i = nodes[i].next_sibling;
-        break;
-      }
-      i = nodes[i].parent;
-    }
-  }
+  });
   if (events.empty()) {
     out.status = State::no_dated_tasks;
-    out.windows.clear();
+    if (!keep_undated_windows)
+      out.windows.clear();
     return out;
   }
   if (out.date_override) {
     out.start = settings.start_time;
     out.end = settings.end_time;
   }
+  return out;
+}
+
+void tl_clip(TimeLinerPlayback &out, const TimeLinerSimulationSettings &settings) {
+  using State = TimeLinerPlaybackStatus;
+  auto &events = out.milestones;
   out.span_seconds = tl_delta(*out.end, *out.start);
   if (*out.start > *out.end || !out.span_seconds) {
     out.status = *out.start > *out.end ? State::inverted_dates : State::span_overflow;
     out.span_seconds.reset();
     events.clear();
     out.windows.clear();
-    return out;
+    return;
   }
   out.status = State::ready;
   out.step_seconds = settings.step_seconds(out.span_seconds);
@@ -1528,9 +1544,465 @@ TimeLinerPlayback timeliner_playback(const ProductData &data, Id block,
   }
   out.window_overflows = static_cast<Id>(windows.end() - end);
   windows.erase(end, windows.end());
+}
+
+void tl_finish(const ProductData &data, TimeLinerPlayback &out) {
+  if (!out.start)
+    return;
+  const auto &record = std::get<TimeLinerSimulation>(data.blocks[out.settings.block].value);
+  tl_clip(out, record.settings());
+}
+} // namespace
+
+TimeLinerPlayback timeliner_playback(const ProductData &data, Id block,
+                                     TimeLinerPlaybackOptions options) {
+  auto out = tl_playback(data, block, options, false);
+  tl_finish(data, out);
   return out;
 }
 
+namespace {
+using Slot = TimeLinerStateSlot;
+using EventKind = TimeLinerEventKind;
+using Link = LegacyTimeLinerLink;
+using LinkStatus = LegacyTimeLinerLinkStatus;
+
+// Indexed by TimeLinerTaskStatus (0..12). The first slot is the start,
+// followed by the two possible changes. End always uses the end state.
+Slot tl_slot(TimeLinerView view, TimeLinerTaskStatus status, Milestone kind,
+             TimeLinerPlaybackMode mode) {
+  using V = TimeLinerView;
+  constexpr auto S = Slot::start, U = Slot::underrun, O = Slot::overrun;
+  if (kind == Milestone::end)
+    return Slot::end;
+  if (view == V::actual || view == V::planned)
+    return S;
+  if (view == V::actual_vs_planned && mode == TimeLinerPlaybackMode::simple_comparison)
+    return status == TimeLinerTaskStatus::on_schedule ? S : U;
+  struct States {
+    Slot start, extra = S, last = S;
+  };
+  static constexpr States actual[] = {
+      {S}, {U}, {O}, {U,S,O}, {S}, {U}, {S,O}, {U}, {S,O}, {U}, {S}, {S}, {S}};
+  static constexpr States planned[] = {
+      {S}, {U}, {O}, {S}, {O,S,U}, {S}, {S}, {S,U}, {O}, {S}, {O}, {S,U}, {O}};
+  static constexpr States both[] = {
+      {S}, {U}, {O}, {U,S,O}, {O,S,U}, {U}, {S,O}, {U,S,U}, {O,S,O},
+      {U}, {O}, {S,U}, {O}};
+  auto index = static_cast<uint32_t>(status);
+  detail::require(index < std::size(both), "invalid dated task status");
+  const auto &row = (view == V::actual_difference ? actual :
+                     view == V::planned_difference ? planned : both)[index];
+  return kind == Milestone::start ? row.start :
+         kind == Milestone::extra_start ? row.extra : row.last;
+}
+
+struct TlDefinitions {
+  const ProductData &data;
+  Id block;
+  const SavedItems &saved;
+  std::map<std::string_view, std::pair<Id, bool>, std::less<>> types;
+  TlNames appearances;
+  LegacyTableTarget legacy_types, legacy_appearances;
+  Link model_default{LinkStatus::missing};
+
+  TlDefinitions(const ProductData &d, Id b, const SavedItems &s)
+      : data(d), block(b), saved(s) {
+    if (saved.legacy_timeliner) {
+      const auto scope = namespace_of(data.chunks[b].name);
+      for (Id i = 0; i < data.blocks.size(); ++i) {
+        if (namespace_of(data.chunks[i].name) != scope)
+          continue;
+        auto kind = tl_element(data, i);
+        if (kind == "LcTlTaskTypeDefinitionsElement")
+          legacy_types.add(data, i, kind);
+        if (kind == "LcTlAppearanceDefinitionsElement")
+          legacy_appearances.add(data, i, kind);
+      }
+      model_default = tl_block<LegacyTimeLinerDefinitions>(
+          data, b, "LcTlDefaultStatusElement");
+      if (model_default.status == LinkStatus::resolved &&
+          !definitions(model_default).default_status)
+        model_default.status = LinkStatus::unavailable;
+      return;
+    }
+    // The first two top-level folders hold appearances and task types.
+    Id folders[2] = {none, none}, root = 0;
+    for (Id i = 0; i < s.items.size(); ++i) {
+      const auto &v = s.items[i];
+      if (!s.in_loaded_list(v))
+        continue;
+      if (v.parent == none) {
+        if (root < 2 && v.type == 4)
+          folders[root] = i;
+        if (root == 4 && v.type == 64)
+          model_default = {LinkStatus::resolved, b, i};
+        ++root;
+      } else if (!v.name_is_null) {
+        if (v.parent == folders[0] && v.type == 63)
+          tl_add_name(appearances, v.name, i);
+        if (v.parent == folders[1] && v.type == 62) {
+          auto [it, fresh] = types.try_emplace(v.name, i, false);
+          if (!fresh)
+            it->second.second = true;
+        }
+      }
+    }
+  }
+
+  const LegacyTimeLinerDefinitions &definitions(Link link) const {
+    return std::get<LegacyTimeLinerDefinitions>(data.blocks[link.block].value);
+  }
+  Link named(const TlNames &table, std::string_view name) const {
+    if (name.empty())
+      return {};
+    auto it = table.find(name);
+    if (it == table.end())
+      return {LinkStatus::missing, block};
+    return it->second == none ? Link{LinkStatus::ambiguous, block}
+                              : Link{LinkStatus::resolved, block, it->second};
+  }
+  TimeLinerEventTask task(Id item) const {
+    TimeLinerEventTask out;
+    if (item == none)
+      return out;
+    const auto &t = std::get<TimeLinerTask>(saved.items[item].timeliner);
+    using K = TimeLinerSelectionKind;
+    out.selection = t.implicit_selection ? K::implicit :
+                    t.find_selection ? K::find : K::absent;
+    if (const auto &legacy = saved.legacy_timeliner) {
+      const auto &row = legacy->tasks[item];
+      out.task_type = legacy_types.at(row.task_type_index);
+      if (out.selection == K::absent && row.selection_set &&
+          !row.selection_set_is_null && !row.selection_set->empty())
+        out.selection = K::legacy_name;
+    } else if (!t.task_type_is_null && !t.task_type.empty()) {
+      out.task_type = {LinkStatus::missing, block};
+      if (auto it = types.find(t.task_type); it != types.end()) {
+        out.task_type = {LinkStatus::resolved, block, it->second.first};
+        out.duplicate_type = it->second.second;
+      }
+    }
+    return out;
+  }
+
+  TimeLinerEventState state(Link link, Slot slot) const {
+    TimeLinerEventState row{slot, slot, {}, {}};
+    if (slot != Slot::model_default &&
+        (link.status == LinkStatus::absent || link.status == LinkStatus::missing)) {
+      row.default_type = true;
+      row.mode = 0;
+    } else if (link.status != LinkStatus::resolved)
+      return row;
+    auto read = [&](Slot which) {
+      if (row.default_type)
+        return;
+      auto i = static_cast<size_t>(which);
+      if (saved.legacy_timeliner) {
+        const auto &defs = definitions(link);
+        const LegacyTimeLinerState *v;
+        if (which == Slot::model_default)
+          v = &*defs.default_status;
+        else {
+          const auto &states = defs.task_types[link.index].states;
+          if (i >= states.size())
+            return;
+          v = &states[i];
+        }
+        row.mode = v->appearance_mode();
+        if (row.mode == 3)
+          row.appearance = legacy_appearances.at(v->parameters[2]);
+      } else {
+        const auto &raw = saved.items[link.index].timeliner;
+        detail::require(which == Slot::model_default
+                            ? std::holds_alternative<TimeLinerStatus>(raw)
+                            : std::holds_alternative<TimeLinerTaskType>(raw),
+                        "invalid TimeLiner state definition");
+        const auto &v = which == Slot::model_default
+            ? std::get<TimeLinerStatus>(raw)
+            : std::get<TimeLinerTaskType>(raw).states[i];
+        row.mode = v.mode;
+        if (v.mode == 3 && !v.appearance_is_null)
+          row.appearance = named(appearances, v.appearance);
+      }
+    };
+    read(slot);
+    if (row.mode == 0 && (slot == Slot::underrun || slot == Slot::overrun)) {
+      row.effective = slot == Slot::underrun ? Slot::start : Slot::end;
+      read(row.effective);
+    }
+    return row;
+  }
+};
+
+// Keep occurrence identity even when multiple task slots share one target.
+struct TlEvents {
+  const ProductData &data;
+  const TimeLinerEventOptions &options;
+  TimeLinerEventReport &out;
+  uint64_t left;
+  std::optional<SavedItemPathIndex> paths;
+  std::map<Id, std::vector<AnimationItemInfo>> animations;
+  std::map<std::pair<Id, Id>, SavedItemPathResult> action_paths;
+
+  void consume(size_t size) {
+    detail::require(left && size < none, "TimeLiner event record limit");
+    --left;
+  }
+  TimeLinerEvent &append(EventKind kind, Id node, double offset) {
+    consume(out.events.size());
+    auto &e = out.events.emplace_back();
+    e.kind = kind;
+    e.node = node;
+    e.offset_seconds = offset;
+    return e;
+  }
+  void animator(Id binding, Id action, double offset) {
+    if (offset < 0 || offset > static_cast<double>(*out.playback.span_seconds)) {
+      ++out.outside_range;
+      return;
+    }
+    auto window = out.bindings[binding].window;
+    auto &e = append(EventKind::animator, out.playback.windows[window].node, offset);
+    e.binding = binding;
+    e.action = action;
+  }
+  SavedItemPathResult resolve(Id block, const std::pair<std::string, std::string> &path,
+                              std::array<bool, 2> nulls) {
+    if (nulls[0] || nulls[1] || path.first.empty())
+      return {};
+    if (!paths)
+      paths.emplace(data, options.playback.max_items);
+    return paths->resolve(data.chunks[block].name, path.first, path.second, options.paths);
+  }
+
+  // Play and stop use the script engine's animation element directly.
+  // Only play rejects a null second component before the group lookup.
+  SavedItemPathResult animation_path(Id block, const std::string &path,
+                                     bool null_path, bool play) {
+    if (play && null_path)
+      return {};
+    if (!paths)
+      paths.emplace(data, options.playback.max_items);
+    return paths->resolve(data.chunks[block].name, "LcAnSavedAnimationsElement",
+                          null_path ? std::string_view{} : std::string_view(path),
+                          options.paths);
+  }
+
+  void script(Id binding, const SavedItems &saved, const SavedScript &script,
+              double time) {
+    using A = TimeLinerActionStatus;
+    using K = AnimationObjectKind;
+    auto block = out.bindings[binding].target.block;
+    detail::require(script.actions.size() < none && script.actions.size() <= left,
+                    "TimeLiner script action limit");
+    for (Id i = 0; i < script.actions.size(); ++i) {
+      auto id = script.actions[i];
+      consume(out.actions.size());
+      auto &row = out.actions.emplace_back();
+      row.binding = binding;
+      row.slot = i;
+      row.object = id;
+      if (std::isfinite(time))
+        row.offset_seconds = time;
+      if (id == none || id >= saved.objects.objects.size())
+        continue;
+      const auto *a = animation_object(saved.objects, id);
+      if (!a)
+        continue;
+      switch (a->kind) {
+      case K::pause: {
+        const auto *delay = std::get_if<AnimationTimeRecord>(&a->value);
+        if (!delay)
+          continue;
+        time += delay->delay;
+        row.status = std::isfinite(time) ? A::pause : A::invalid_time;
+        continue;
+      }
+      case K::set_variable:
+      case K::store_property:
+      case K::load_model:
+        row.status = A::no_event;
+        continue;
+      case K::play_animation:
+      case K::stop_animation:
+      case K::show_viewpoint: {
+        auto [it, inserted] = action_paths.try_emplace(std::pair{block, id});
+        if (inserted) {
+          if (auto p = std::get_if<AnimationPlayRecord>(&a->value))
+            it->second = animation_path(block, p->animation_path.second,
+                                        p->animation_path_nulls[1], true);
+          else if (auto p = std::get_if<AnimationPathRecord>(&a->value))
+            it->second = a->kind == K::stop_animation
+                ? animation_path(block, p->item_path.second, p->item_path_nulls[1], false)
+                : resolve(block, p->item_path, p->item_path_nulls);
+        }
+        row.target = it->second;
+        if (a->kind == K::play_animation &&
+            row.target.status != SavedItemPathStatus::resolved &&
+            row.target.status != SavedItemPathStatus::element_root) {
+          row.status = A::missing_target;
+          continue;
+        }
+        break;
+      }
+      case K::message:
+        break;
+      default:
+        continue;
+      }
+      row.status = row.offset_seconds ? A::event : A::invalid_time;
+      if (row.offset_seconds)
+        animator(binding, static_cast<Id>(out.actions.size() - 1), time);
+    }
+  }
+
+  void bind(Id block, Id window, const TimeLinerTask &task, bool animation) {
+    using B = TimeLinerBindingStatus;
+    using Behavior = TimeLinerAnimationBehavior;
+    const auto &w = out.playback.windows[window];
+    consume(out.bindings.size());
+    auto id = static_cast<Id>(out.bindings.size());
+    auto &b = out.bindings.emplace_back();
+    b.window = window;
+    b.role = animation ? SavedReferenceRole::task_animation : SavedReferenceRole::task_script;
+    b.target = animation ? resolve(block, task.animation_path, task.animation_path_nulls)
+                         : resolve(block, task.script_path, task.script_path_nulls);
+    if (b.target.status != SavedItemPathStatus::resolved)
+      return;
+    const auto &saved = std::get<SavedItems>(data.blocks[b.target.block].value);
+    const auto &item = saved.items[b.target.item];
+    b.status = B::unsupported_target;
+    const double start = static_cast<double>(w.start_offset);
+    const double end = static_cast<double>(w.end_offset);
+    if (item.type == 48 && item.script) {
+      b.status = B::script;
+      script(id, saved, *item.script, start);
+      return;
+    }
+    // Both interface slots use the same dispatch. Section tracks (38) and
+    // folders are valid saved paths but have no direct task event.
+    if (item.type != 32 && item.type != 36 && item.type != 37)
+      return;
+    auto [it, inserted] = animations.try_emplace(b.target.block);
+    if (inserted)
+      it->second = analyze_animation(saved, data.version, options.playback.max_items);
+    const auto &info = it->second[b.target.item];
+    b.scene = info.scene;
+    b.duration = info.duration;
+    if (b.scene == none) {
+      b.status = B::missing_scene;
+      return;
+    }
+    auto behavior = out.playback.source.summaries[w.node].animation_behavior();
+    if (!behavior) {
+      b.status = B::unknown_behavior;
+      return;
+    }
+    if (!b.duration) {
+      b.status = B::missing_duration;
+      return;
+    }
+    double offset = *behavior == Behavior::end ? end - *b.duration : start;
+    if (!std::isfinite(offset)) {
+      b.status = B::invalid_time;
+      return;
+    }
+    b.offset_seconds = offset;
+    b.status = B::animation;
+    animator(id, none, offset);
+  }
+};
+
+bool tl_starts(EventKind kind) {
+  return kind == EventKind::start || kind == EventKind::extra_start;
+}
+} // namespace
+
+TimeLinerEventReport timeliner_events(const ProductData &data, Id block,
+                                      TimeLinerEventOptions options) {
+  using P = SavedItemPathSemantics;
+  detail::require(options.paths == P::require_context || options.paths == P::modern ||
+                      options.paths == P::legacy_stop_at_empty,
+                  "invalid TimeLiner path semantics");
+  TimeLinerEventReport out;
+  auto &run = out.playback;
+  run = tl_playback(data, block, options.playback, true);
+  const auto &saved = std::get<SavedItems>(data.blocks[block].value);
+  const auto &tree = run.source.tree;
+  const auto &nodes = tree.nodes;
+  TlDefinitions defs(data, block, saved);
+  out.model_default = defs.model_default;
+  out.tasks.resize(nodes.size());
+  TlEvents build{data, options, out, options.max_records, {}, {}, {}};
+  bool has_initial = false;
+  auto initial = [&](const TimeLinerEventTask &task) {
+    if (!task.active || task.selection == TimeLinerSelectionKind::absent ||
+        task.selection == TimeLinerSelectionKind::legacy_name)
+      return false;
+    return defs.state(task.task_type, Slot::simulation_start).mode.value_or(0) != 0;
+  };
+  tl_visit(tree, saved, [&](Id i, const TimeLinerTask *, bool active) {
+    auto &task = out.tasks[i];
+    task = defs.task(nodes[i].item);
+    task.active = active;
+    has_initial = has_initial || initial(task);
+  });
+  if (run.status == TimeLinerPlaybackStatus::no_dated_tasks && has_initial) {
+    // Nonempty input consisting entirely of task defaults has zero extrema.
+    const auto &record = std::get<TimeLinerSimulation>(data.blocks[run.settings.block].value);
+    const auto settings = record.settings();
+    run.start = run.date_override ? *settings.start_time : 0;
+    run.end = run.date_override ? *settings.end_time : 0;
+    out.initial_only_range = true;
+  }
+  tl_finish(data, run);
+  if (run.status != TimeLinerPlaybackStatus::ready) {
+    run.windows.clear();
+    return out;
+  }
+  build.append(EventKind::initial, none, 0).state =
+      defs.state(out.model_default, Slot::model_default);
+  if (has_initial && *run.end >= 0) {
+    // The task default is stamped at Unix zero before clipping.
+    auto offset = *run.start < 0 ? -static_cast<double>(*run.start) : 0.0;
+    tl_visit(tree, saved, [&](Id i, const TimeLinerTask *, bool) {
+      const auto &task = out.tasks[i];
+      if (initial(task))
+        build.append(EventKind::initial, i, offset).state =
+            defs.state(task.task_type, Slot::simulation_start);
+    });
+  }
+  const auto defaults = out.events.size();
+  for (Id i = 0; i < run.milestones.size(); ++i) {
+    const auto &m = run.milestones[i];
+    auto &e = build.append(static_cast<EventKind>(m.kind), m.node,
+                           static_cast<double>(m.offset_seconds));
+    e.milestone = i;
+    auto status = run.source.summaries[m.node].schedule.status();
+    auto slot = tl_slot(*run.view, status, m.kind, options.playback.mode);
+    e.state = defs.state(out.tasks[m.node].task_type, slot);
+  }
+  for (Id i = 0; i < run.windows.size(); ++i) {
+    const auto &w = run.windows[i];
+    const auto &task = std::get<TimeLinerTask>(saved.items[nodes[w.node].item].timeliner);
+    if (w.animation)
+      build.bind(block, i, task, true);
+    if (w.script)
+      build.bind(block, i, task, false);
+  }
+  // Native equal-time tests favor either start kind over non-starts, but
+  // comparing the two start kinds in both directions is not a strict order.
+  // Keep emission order within each class, including repeated script actions.
+  auto first = out.events.begin();
+  auto by_time = [](const TimeLinerEvent &a, const TimeLinerEvent &b) {
+    if (a.offset_seconds != b.offset_seconds)
+      return a.offset_seconds < b.offset_seconds;
+    return tl_starts(a.kind) && !tl_starts(b.kind);
+  };
+  std::stable_sort(first + defaults, out.events.end(), by_time);
+  return out;
+}
 
 struct SavedReferenceIndex::Impl {
   std::vector<SavedReference> rows;

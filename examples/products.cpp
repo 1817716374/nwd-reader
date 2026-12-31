@@ -206,13 +206,17 @@ static int run(const std::filesystem::path &path) {
           }
         }
         if (kind == "LcTlTimelinerElement" || kind == "LcTlTasksElement") {
-          const auto playback =
-              nwd::timeliner_playback(data, static_cast<nwd::Id>(i));
+          const auto timeline =
+              nwd::timeliner_events(data, static_cast<nwd::Id>(i));
+          const auto &playback = timeline.playback;
           const auto &report = playback.source;
           if (playback.status == nwd::TimeLinerPlaybackStatus::ready) {
             std::cout << "  playback start=" << *playback.start
                       << " end=" << *playback.end
-                      << " milestones=" << playback.milestones.size();
+                      << " milestones=" << playback.milestones.size()
+                      << " events=" << timeline.events.size()
+                      << " task paths=" << timeline.bindings.size()
+                      << " script actions=" << timeline.actions.size();
             if (playback.step_seconds)
               std::cout << " step=" << *playback.step_seconds;
             std::cout << '\n';

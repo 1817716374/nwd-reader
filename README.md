@@ -897,6 +897,33 @@ All five views are supported. `detailed` retains difference events. `simple_comp
 
 `windows` gives candidate time ranges for animation or script paths with a non-null second component. Offsets are signed and unclipped. Use `SavedReferenceIndex` to check targets. The report describes task dates only. It does not execute animations, evaluate selections or simulate the scene.
 
+**任务外观、动画与脚本事件 / Task appearances, animation and script events**
+
+需要关联信息时，调用 `timeliner_events(products, task_block)`。结果的 `playback` 保留上述日期报告。`events` 先列出模型初始状态（`node == nwd::none`）和依赖选择的任务初始状态，再按相对秒数列出任务和动画事件。同一时刻优先列出 `start` 与 `extra_start`，各组内部保持生成顺序。这个稳定顺序便于对比文件，不能保证与所有产品版本的同秒顺序一致。
+
+Call `timeliner_events(products, task_block)` for linked events. Its `playback` member contains the date report above. The model default (`node == nwd::none`) and selection-dependent task defaults precede timed events. At equal offsets, `start` and `extra_start` come first. The library preserves emission order within each class for reproducibility. Native tie ordering can vary.
+
+```cpp
+const auto timeline = nwd::timeliner_events(products, task_block);
+for (const auto &e : timeline.events) {
+  if (e.binding == nwd::none)
+    continue;
+  const auto &link = timeline.bindings[e.binding];
+  std::cout << e.offset_seconds << " s  task=" << e.node
+            << " target=" << link.target.block << '/' << link.target.item;
+  if (e.action != nwd::none)
+    std::cout << " action slot=" << timeline.actions[e.action].slot;
+  std::cout << '\n';
+}
+```
+
+- `tasks[e.node]` 返回任务类型及选择来源。现代任务类型按第二个根文件夹中的首个同名子项匹配，`duplicate_type` 标记重名。旧表按槽索引关联。事件的 `state` 给出请求和生效的状态、外观模式以及自定义外观引用。模式为零时，提前或延迟状态分别回退到开始或结束状态。`default_type` 标记缺少任务类型时使用的内置默认值。
+- `tasks[e.node]` identifies the task type and selection source. Modern type lookup takes the first matching child of the second root folder and flags duplicates. Legacy tables use explicit slots. Event `state` reports the requested and effective state, mode and custom appearance link. A zero underrun or overrun mode falls back to the start or end state respectively. `default_type` flags the built-in fallback for an absent or missing type.
+- `bindings` 按路径出现位置保留解析状态。每个动画块只分析一次。动画按任务开始、结束或缩放规则定位。`actions` 按脚本原顺序保留共享对象的每次引用，暂停会累计秒数。播放与停止动作在所属模型的动画表中查找目标。检查 `outside_range` 和各行状态以区分越界、目标缺失和不生成事件的动作。
+- `bindings` records each path occurrence and its resolution status. Each referenced animation block is analyzed once. Animations use start, end or scale alignment. The `actions` array preserves repeated references in script order. Pauses advance the time cursor. Play and stop actions look up targets in the owning model’s animation element. Check `outside_range` and the row statuses for clipped events, missing targets and actions that produce no event.
+- 任务初始状态根据保存的选择记录推导，未求值实际选择集。只有任务初始状态而无日期时，`initial_only_range` 标记零时间范围或保存的覆盖范围。查询不会执行脚本或修改模型。`TimeLinerEventOptions::max_records` 限制事件、路径关联和展开动作的总数。
+- Task defaults depend on saved selection records. Actual selection membership is unevaluated. With only task defaults and no dates, `initial_only_range` identifies the zero range or saved override. The query leaves the model unchanged and never executes scripts. `TimeLinerEventOptions::max_records` caps the combined count of events, bindings and expanded actions.
+
 用户列 User1 至 User10 对应下标 0 至 9，可分别查询任务的 `user_data` 和数据源的 `user_fields`。数组可能较短。仅当 `user_columns.status` 为 `resolved` 时，按 `block` 查找 `TimeLinerGui`。每个 `slots[i].row` 指向 `columns` 中首个匹配项，未保存时为 `nwd::none`。重复索引和超出范围的记录保留诊断。
 
 User1 through User10 use indices 0 through 9 in task `user_data` and source `user_fields`. Check each array's size before indexing. When `user_columns.status` is `resolved`, use `block` to find the `TimeLinerGui`. Each `slots[i].row` indexes the first matching entry in `columns`, or equals `nwd::none` if absent. Duplicate indices and out-of-range records are reported.
