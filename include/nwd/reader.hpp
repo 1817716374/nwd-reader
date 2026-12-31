@@ -4061,6 +4061,32 @@ struct NwfReference {
   std::optional<int32_t> collapse_type;
   std::vector<Value> legacy_option_values;
 };
+// These legacy tables are flat in stream order. Rows parallel SavedItems.items
+// (normalized types 61 and 60). No modern name, parent or date flags are
+// synthesized for fields represented differently by the old format.
+struct LegacyTimeLinerTask {
+  int32_t task_type_index = -1, data_source_index = -1;
+  std::optional<std::string> selection_set; // before version 81
+  bool selection_set_is_null = false, flag = false, has_comments = false;
+  int32_t parameter = 0;
+  int64_t time = 0;
+  std::optional<int32_t> outline_level; // hierarchy depth before version 84
+  std::optional<bool> planned_flag, trailing_flag;
+  std::optional<int32_t> id, parent_id;
+  bool synchronization_id_is_null = false, display_id_is_null = false;
+};
+struct LegacyTimeLinerSource {
+  std::optional<int64_t> additional_time;
+  // Type, sync ID, planned start/end, actual start/end. Empty field strings
+  // are distinct from pairs not present in this version.
+  std::array<bool, 6> mapping_present{};
+};
+struct LegacyTimeLinerTable {
+  std::optional<int32_t> module_version;
+  std::vector<LegacyTimeLinerTask> tasks;
+  std::vector<LegacyTimeLinerSource> sources;
+  std::optional<int32_t> task_table_flag; // version 84+, nonzero is true
+};
 struct SavedItems {
   bool legacy_clash =
       false; // types mapped to 50/51/52; result status retains old enum
@@ -4082,6 +4108,7 @@ struct SavedItems {
   // Derived only for pre-3 clash blocks. Each inline chain has private slots
   // after the common partition root. No on-disk PathLink is synthesized.
   std::shared_ptr<const LegacyClashMap> inline_clash_map;
+  std::shared_ptr<const LegacyTimeLinerTable> legacy_timeliner;
   const LegacySelectionMap *embedded_path_map() const noexcept {
     if (legacy_selection_map)
       return legacy_selection_map.get();
@@ -4282,6 +4309,30 @@ struct TimeLinerFieldRef {
   TimeLinerFieldKind kind = TimeLinerFieldKind::time;
   uint32_t index = 0;
 };
+enum class TimeLinerIntervalUnit : int32_t {
+  percent, weeks, days, hours, minutes, seconds
+};
+enum class TimeLinerOverlay : int32_t { none, top, bottom };
+enum class TimeLinerView : int32_t {
+  actual, actual_difference, planned, planned_difference, actual_vs_planned
+};
+enum class TimeLinerAnimation : int32_t { unlinked, saved_animations, selected };
+struct TimeLinerSimulationSettings {
+  int64_t duration_seconds = 0, interval_size = 0;
+  int32_t interval_unit_code = 0, parameter = 0;
+  std::optional<TimeLinerIntervalUnit> interval_unit;
+  std::optional<TimeLinerOverlay> overlay;
+  std::optional<TimeLinerAnimation> animation;
+  std::optional<TimeLinerView> view;
+  std::optional<std::string_view> overlay_text, font_face;
+  std::optional<int32_t> font_points, font_weight;
+  std::optional<int64_t> start_time, end_time;
+  std::optional<bool> override_dates, show_tasks_in_interval, font_italic;
+  // Percentage steps require the effective schedule span in seconds.
+  // Invalid values, unknown units and unrepresentable products return nullopt.
+  std::optional<int64_t>
+  step_seconds(std::optional<int64_t> span_seconds = {}) const noexcept;
+};
 struct TimeLinerSimulation {
   std::optional<int32_t> module_version;
   // Typed arrays retain per-type order; ordered_fields restores wire order by
@@ -4293,11 +4344,39 @@ struct TimeLinerSimulation {
   std::optional<std::pair<std::string, std::string>> animation_path;
   std::vector<TimeLinerFieldRef> ordered_fields;
   std::array<bool, 2> animation_path_nulls{};
+  uint32_t wire_version = 0;
+  std::array<bool, 2> string_nulls{}; // overlay, font
+  // Borrows strings from this record. Absent fields and unknown modes stay
+  // unset. Malformed or incomplete arrays are rejected.
+  TimeLinerSimulationSettings settings() const &;
+  TimeLinerSimulationSettings settings() const && = delete;
 };
+enum class LegacyTimeLinerLinkStatus : uint8_t {
+  absent, resolved, missing, ambiguous, unavailable, cycle, invalid_ancestor
+};
+struct LegacyTimeLinerLink {
+  LegacyTimeLinerLinkStatus status = LegacyTimeLinerLinkStatus::absent;
+  Id block = none, index = none;
+};
+struct LegacyTimeLinerTaskLinks {
+  // Parent and data source index SavedItems.items. Task type indexes
+  // LegacyTimeLinerDefinitions.task_types in its own block.
+  LegacyTimeLinerLink parent, task_type, data_source;
+  // Before version 81 the selection is one literal name, not a locator.
+  LegacyTimeLinerLink selection_set;
+  bool duplicate_id = false;
+};
+// One row per legacy task. Forward references preserve original row IDs.
+std::vector<LegacyTimeLinerTaskLinks>
+legacy_timeliner_links(const ProductData &, Id task_block,
+                       uint64_t max_tasks = 20000000);
 struct LegacyTimeLinerState {
   bool flag = false;
   // Serialized parameters, without applying native runtime conversion.
   std::array<int32_t, 3> parameters{};
+  // Modes 0..2 are built in. Mode 3 indexes the legacy appearance list
+  // with parameters[2]. Other combinations have no verified conversion.
+  std::optional<uint32_t> appearance_mode() const noexcept;
 };
 struct LegacyTimeLinerAppearance {
   std::string name;
@@ -4306,7 +4385,8 @@ struct LegacyTimeLinerAppearance {
 };
 struct LegacyTimeLinerTaskType {
   std::string name, legacy_name;
-  // Source order; older versions omit the final states.
+  // Start, end, underrun, overrun, simulation start. Older streams
+  // omit the tail.
   std::vector<LegacyTimeLinerState> states;
   bool flag = false;
 };

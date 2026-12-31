@@ -324,6 +324,247 @@ resolve_zone_selection(const SavedItemPathIndex &index,
   }
   return out;
 }
+std::optional<int64_t> TimeLinerSimulationSettings::step_seconds(
+    std::optional<int64_t> span_seconds) const noexcept {
+  if (!interval_unit || interval_size < 0)
+    return {};
+  if (*interval_unit == TimeLinerIntervalUnit::percent) {
+    if (!span_seconds || *span_seconds < 0)
+      return {};
+    // Match the simulation helper's operation order and truncation.
+    const double step = (static_cast<double>(interval_size) / 100.0) *
+                        static_cast<double>(*span_seconds);
+    if (step >= 0x1p63)
+      return {};
+    return static_cast<int64_t>(step);
+  }
+  constexpr std::array<int64_t, 6> factors{0, 604800, 86400, 3600, 60, 1};
+  const auto unit = static_cast<uint32_t>(*interval_unit);
+  if (unit >= factors.size() || interval_size > INT64_MAX / factors[unit])
+    return {};
+  return interval_size * factors[unit];
+}
+TimeLinerSimulationSettings TimeLinerSimulation::settings() const & {
+  const auto m = module_version.value_or(8);
+  const bool overlay = m >= 4, placement = m >= 6, link = m >= 7;
+  const bool view = link && wire_version >= 56;
+  const bool font = link && wire_version >= 85;
+  const bool italic = link && wire_version >= 89;
+  const bool animation = link && wire_version >= 95;
+  detail::require(
+      m <= 8 && times.size() == (font ? 4u : 2u) &&
+          integers.size() == 2u + placement + view + 2u * font + animation &&
+          booleans.size() == 0u + overlay + link + 2u * font + italic &&
+          strings.size() == 0u + overlay + font &&
+          animation_path.has_value() == animation,
+      "incomplete TimeLiner simulation fields");
+  TimeLinerSimulationSettings out;
+  out.duration_seconds = times[0];
+  out.interval_size = times[1];
+  out.interval_unit_code = integers[0];
+  out.parameter = integers[1];
+  if (integers[0] >= 0 && integers[0] <= 5)
+    out.interval_unit = static_cast<TimeLinerIntervalUnit>(integers[0]);
+  if (overlay) {
+    const auto code = placement ? integers[2] : int(booleans[0]);
+    if (code >= 0 && code <= 2)
+      out.overlay = static_cast<TimeLinerOverlay>(code);
+    if (!string_nulls[0])
+      out.overlay_text = strings[0];
+  }
+  if (link) {
+    const auto code = animation ? integers[6] : int(booleans[1]);
+    if (code >= 0 && code <= 2)
+      out.animation = static_cast<TimeLinerAnimation>(code);
+  }
+  if (view && integers[3] >= 0 && integers[3] <= 4)
+    out.view = static_cast<TimeLinerView>(integers[3]);
+  if (font) {
+    if (!string_nulls[1])
+      out.font_face = strings[1];
+    out.font_points = integers[4];
+    out.font_weight = integers[5];
+    out.start_time = times[2];
+    out.end_time = times[3];
+    out.override_dates = booleans[2];
+    out.show_tasks_in_interval = booleans[3];
+  }
+  if (italic)
+    out.font_italic = booleans[4];
+  return out;
+}
+std::optional<uint32_t> LegacyTimeLinerState::appearance_mode() const noexcept {
+  const auto [mode, variant, index] = parameters;
+  if (!flag && mode == 0 && variant == 0 && index == -1)
+    return 0;
+  if (flag && mode == 1 && variant == 1 && index == -1)
+    return 1;
+  if (flag && mode == 2 && variant == 0 && index == -1)
+    return 2;
+  if (flag && mode == 3 && variant == 2 && index >= 0)
+    return 3;
+  return {};
+}
+std::vector<LegacyTimeLinerTaskLinks>
+legacy_timeliner_links(const ProductData &data, Id task_block,
+                       uint64_t max_tasks) {
+  using Status = LegacyTimeLinerLinkStatus;
+  using Link = LegacyTimeLinerLink;
+  using detail::require;
+  require(data.chunks.size() == data.blocks.size() &&
+              data.blocks.size() < none && task_block < data.blocks.size(),
+          "legacy TimeLiner block ID");
+  auto element = [&](Id b) {
+    std::string_view name = data.chunks[b].name;
+    return name.substr(name.rfind('\\') + 1);
+  };
+  const auto &block = data.blocks[task_block];
+  auto *saved = std::get_if<SavedItems>(&block.value);
+  require(element(task_block) == "LcTlTasksElement" &&
+              block.status == ProductStatus::decoded && saved &&
+              saved->legacy_timeliner,
+          "expected decoded legacy task table");
+  const auto &tasks = saved->legacy_timeliner->tasks;
+  require(tasks.size() == saved->items.size() && tasks.size() <= max_tasks &&
+              tasks.size() < none,
+          "legacy TimeLiner task count");
+  const auto scope = namespace_of(data.chunks[task_block].name);
+  struct Table {
+    Id block = none;
+    size_t size = 0;
+    Status status = Status::missing;
+    Link at(int32_t index) const {
+      if (index == -1)
+        return {};
+      if (status != Status::resolved)
+        return {status, block};
+      if (index < 0 || size_t(index) >= size)
+        return {Status::missing, block};
+      return {Status::resolved, block, static_cast<Id>(index)};
+    }
+  } types, sources;
+  for (Id b = 0; b < data.blocks.size(); ++b) {
+    if (namespace_of(data.chunks[b].name) != scope)
+      continue;
+    auto kind = element(b);
+    bool source = kind == "LcTlExternalLinksElement";
+    if (!source && kind != "LcTlTaskTypeDefinitionsElement")
+      continue;
+    auto &table = source ? sources : types;
+    if (table.status != Status::missing) {
+      table = {none, 0, Status::ambiguous};
+      continue;
+    }
+    table = {b, 0, Status::unavailable};
+    const auto &candidate = data.blocks[b];
+    if (candidate.status != ProductStatus::decoded)
+      continue;
+    if (source) {
+      auto *links = std::get_if<SavedItems>(&candidate.value);
+      if (!links || !links->legacy_timeliner ||
+          links->legacy_timeliner->sources.size() != links->items.size())
+        continue;
+      table.size = links->items.size();
+    } else {
+      auto *defs = std::get_if<LegacyTimeLinerDefinitions>(&candidate.value);
+      if (!defs)
+        continue;
+      table.size = defs->task_types.size();
+    }
+    table.status = Status::resolved;
+  }
+  std::vector<LegacyTimeLinerTaskLinks> out(tasks.size());
+  std::map<int32_t, Id> ids;
+  for (Id i = 0; i < tasks.size(); ++i) {
+    const auto &t = tasks[i];
+    out[i].task_type = types.at(t.task_type_index);
+    out[i].data_source = sources.at(t.data_source_index);
+    if (t.id && *t.id != -1) {
+      auto [it, unique] = ids.try_emplace(*t.id, i);
+      if (!unique)
+        out[i].duplicate_id = out[it->second].duplicate_id = true;
+    }
+  }
+  std::optional<SelectionSetIndex> selections;
+  std::vector<Id> levels;
+  for (Id i = 0; i < tasks.size(); ++i) {
+    const auto &t = tasks[i];
+    if (t.selection_set && !t.selection_set->empty() &&
+        !t.selection_set_is_null) {
+      if (!selections)
+        selections.emplace(data);
+      SelectionLocator locator;
+      locator.paths.push_back({"lcop_selection_set_tree", {*t.selection_set}});
+      auto found = selections->resolve(data.chunks[task_block].name, locator);
+      const auto &hit = found.targets.front();
+      auto &selection = out[i].selection_set;
+      selection.block = hit.block;
+      if (hit.status == SelectionTargetStatus::resolved)
+        selection = {Status::resolved, hit.block, hit.item};
+      else if (hit.status == SelectionTargetStatus::ambiguous)
+        selection.status = Status::ambiguous;
+      else if (hit.status == SelectionTargetStatus::unavailable)
+        selection.status = Status::unavailable;
+      else
+        selection.status = Status::missing;
+    }
+    if (data.version < 84 && t.outline_level) {
+      // Old rows are preorder. Do not create synthetic IDs or silently
+      // attach a level jump to the last valid ancestor.
+      const auto depth = *t.outline_level;
+      if (depth < 0 || static_cast<size_t>(depth) > levels.size()) {
+        out[i].parent = {Status::missing, task_block};
+        if (depth < 0)
+          levels.clear();
+      } else {
+        levels.resize(static_cast<size_t>(depth));
+        if (depth)
+          out[i].parent = {Status::resolved, task_block, levels.back()};
+        levels.push_back(i);
+      }
+      continue;
+    }
+    const auto id = t.parent_id;
+    if (!id || *id == -1)
+      continue;
+    const auto it = ids.find(*id);
+    if (it == ids.end())
+      out[i].parent = {Status::missing, task_block};
+    else if (out[it->second].duplicate_id)
+      out[i].parent = {Status::ambiguous, task_block};
+    else
+      out[i].parent = {Status::resolved, task_block, it->second};
+  }
+  // No recursion or reordering, including for forward and cyclic parents.
+  std::vector<uint8_t> state(tasks.size());
+  std::vector<Id> chain;
+  for (Id i = 0; i < tasks.size(); ++i) {
+    if (state[i])
+      continue;
+    Id at = i;
+    while (state[at] == 0 && out[at].parent.status == Status::resolved) {
+      state[at] = 1;
+      chain.push_back(at);
+      at = out[at].parent.index;
+    }
+    const bool cycle = state[at] == 1;
+    bool in_cycle = cycle;
+    const bool invalid = cycle || (out[at].parent.status != Status::resolved &&
+                                   out[at].parent.status != Status::absent);
+    while (!chain.empty()) {
+      const Id row = chain.back();
+      chain.pop_back();
+      state[row] = 2;
+      if (invalid)
+        out[row].parent = {in_cycle ? Status::cycle : Status::invalid_ancestor,
+                           task_block};
+      if (row == at)
+        in_cycle = false;
+    }
+    state[at] = 2;
+  }
+  return out;
+}
 struct SavedReferenceIndex::Impl {
   std::vector<SavedReference> rows;
   std::vector<std::vector<SavedItemLocation>> groups;
@@ -496,11 +737,18 @@ SavedReferenceIndex::SavedReferenceIndex(const ProductData &data,
       const auto &v = saved->items[i];
       zones(Role::selection_zone, v.selection);
       if (auto t = std::get_if<TimeLinerTask>(&v.timeliner)) {
-        name(Role::task_type, t->task_type, t->task_type_is_null, 62);
-        name(Role::task_source, t->data_source, t->data_source_is_null, 60);
+        const auto &legacy = saved->legacy_timeliner;
+        if (!legacy) {
+          name(Role::task_type, t->task_type, t->task_type_is_null, 62);
+          name(Role::task_source, t->data_source, t->data_source_is_null, 60);
+        }
         zones(Role::task_zone, t->implicit_selection);
-        path(Role::task_animation, t->animation_path, t->animation_path_nulls);
-        path(Role::task_script, t->script_path, t->script_path_nulls);
+        if (!legacy ||
+            (data.version >= 95 && legacy->module_version.value_or(8) >= 5)) {
+          path(Role::task_animation, t->animation_path,
+               t->animation_path_nulls);
+          path(Role::task_script, t->script_path, t->script_path_nulls);
+        }
       } else if (auto type = std::get_if<TimeLinerTaskType>(&v.timeliner)) {
         for (Id j = 0; j < type->states.size(); ++j)
           appearance(type->states[j], j);

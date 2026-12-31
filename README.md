@@ -800,6 +800,37 @@ For type 71 (wire version 23 onwards), `metadata_geometry_result(object)` return
 
 In inline partitions, types 62, 80 and 81 combine a reference and an anonymous triangle strip, point set or line strip. `Object::type` retains the original type. The reference and primitive entries in the geometry arena have the same `owner`. The primitive has no separate object ID, so `inline_geometry` is `nwd::none`. Use `model.geometry_references[instance.geometry_reference].geometry` to find the shared geometry. Its projected type is 94, 96 or 95 respectively. Cache node 87 retains its identity with an empty body.
 
+**TimeLiner 模拟与旧版任务 / Simulation and legacy schedules**
+
+`TimeLinerSimulation::settings()` 提供播放总秒数、步长、视图、动画方式、日期覆盖、区间任务显示和叠加文字。百分比步长使用工程时间跨度，和播放时长是两个不同的量。未保存的字段和未知枚举返回空可选值，原始数组仍然可用。字符串视图借用原记录，读取期间须保持记录有效且不变。
+
+`TimeLinerSimulation::settings()` exposes playback duration, interval, view, animation, date overrides, interval visibility and overlay text. A percentage step uses the schedule span in seconds, independently of playback duration. Missing fields and unknown modes leave their optional values empty. The original arrays remain available. Keep the simulation record alive and unchanged while using the borrowed strings.
+
+```cpp
+// products is a nwd::ProductData, b is a decoded block ID.
+const auto& value = products.blocks.at(b).value;
+if (auto sim = std::get_if<nwd::TimeLinerSimulation>(&value)) {
+    auto settings = sim->settings();
+    auto step = settings.step_seconds(7 * 86400); // e.g. a seven-day schedule
+}
+if (auto saved = std::get_if<nwd::SavedItems>(&value);
+    saved && saved->legacy_timeliner && !saved->legacy_timeliner->tasks.empty()) {
+    auto links = nwd::legacy_timeliner_links(products, b);
+    for (nwd::Id row = 0; row < links.size(); ++row) {
+        const auto& task = std::get<nwd::TimeLinerTask>(saved->items[row].timeliner);
+        const auto& parent = links[row].parent;
+        if (parent.status == nwd::LegacyTimeLinerLinkStatus::resolved) {
+            const auto& group = saved->items[parent.index];
+            // Use group.name and task.actual_dates here.
+        }
+    }
+}
+```
+
+旧版 `LcTlTasksElement` 和 `LcTlExternalLinksElement` 分别以类型 61 和 60 返回，`SavedItems.items` 保持文件行序。读取 `legacy_timeliner` 获取对应行的原始索引、旧字段和数据源字段存在标记。旧记录没有现代任务的全部标志，不能用默认值推断文件保存过这些字段。版本 84 之前按层级深度解析父项，之后按 ID 解析。仅使用状态为 `resolved` 的关联。旧外观状态可用 `appearance_mode()` 判断，模式 3 的 `parameters[2]` 是外观表索引，访问前须检查范围。
+
+Legacy task and external link tables use normalized item types 61 and 60. `SavedItems.items` retains file order. The parallel `legacy_timeliner` rows carry original indices, legacy fields and source mapping presence. Defaults for modern-only fields do not imply they were serialized. `legacy_timeliner_links` resolves parent rows from outline depth before wire version 84 and IDs thereafter. It also checks task types, data sources and pre-81 selection set names within the same source. Use links with status `resolved` only. For legacy status mode 3, bounds-check `parameters[2]` against the appearance table before use.
+
 **保存项的跨模块引用 / Cross-module saved item references**
 
 需要从任务、碰撞或脚本追踪到具体保存项时，按源文件构造一次索引。索引仅读取已解码块。每行保留来源块、保存项、序列化槽位和脚本对象 ID，缺省 ID 为 `nwd::none`。同一个动作被多次引用时会保留每次出现。路径对的 `nulls` 区分空值与空字符串。两个字段都存在且元素有效时，空路径可指向元素根。区域选择沿用其旧版路径规则。

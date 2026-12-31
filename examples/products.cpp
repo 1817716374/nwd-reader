@@ -173,6 +173,31 @@ static int run(const std::filesystem::path &path) {
                   << " entries=" << store->guids.size() << '\n';
       if (const auto *stats = std::get_if<nwd::SceneStatistics>(&block.value))
         std::cout << "  statistics text bytes=" << stats->text.size() << '\n';
+      if (block.status == nwd::ProductStatus::decoded) {
+        if (auto sim = std::get_if<nwd::TimeLinerSimulation>(&block.value)) {
+          const auto settings = sim->settings();
+          std::cout << "  duration (seconds)=" << settings.duration_seconds
+                    << " interval=" << settings.interval_size
+                    << " unit=" << settings.interval_unit_code << '\n';
+        }
+        if (auto rows = std::get_if<nwd::SavedItems>(&block.value);
+            rows && rows->legacy_timeliner &&
+            !rows->legacy_timeliner->tasks.empty()) {
+          const auto tasks =
+              nwd::legacy_timeliner_links(data, static_cast<nwd::Id>(i));
+          for (std::size_t j = 0; j < tasks.size(); ++j) {
+            const auto &task = tasks[j];
+            std::cout << "  task=" << rows->items[j].name;
+            if (task.parent.status == nwd::LegacyTimeLinerLinkStatus::resolved)
+              std::cout << " parent row=" << task.parent.index;
+            if (task.selection_set.status ==
+                nwd::LegacyTimeLinerLinkStatus::resolved)
+              std::cout << " selection=" << task.selection_set.block << "/"
+                        << task.selection_set.index;
+            std::cout << '\n';
+          }
+        }
+      }
       if (const auto *definitions =
               std::get_if<nwd::LegacyTimeLinerDefinitions>(&block.value)) {
         std::cout << "  legacy appearances=" << definitions->appearances.size()

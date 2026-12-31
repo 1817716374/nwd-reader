@@ -144,6 +144,15 @@ void read_selection_conditions(Cursor &r, SavedSelection &v,
     v.conditions.push_back(std::move(c));
   }
 }
+void csv_settings(Cursor &r, TimeLinerCsv &csv, uint32_t version) {
+  for (auto &x : csv.fields)
+    x = r.string();
+  csv.first_row_header = boolean(r);
+  csv.custom_date_format = boolean(r);
+  csv.date_format = r.string();
+  if (version >= 227)
+    csv.row_count = r.read<int32_t>();
+}
 void implicit_selection(Cursor &r, SavedSelection &v, ObjectReader &objects,
                         const Options &options, uint32_t version) {
   v.kind = r.u32();
@@ -191,14 +200,7 @@ uint32_t timeliner(Cursor &r, SavedItem &s, uint32_t version,
     if (version >= 226 &&
         (v.provider_id == "TimelinerDataSource_CsvImport_NET.Navisworks" ||
          v.provider_id == "TimelinerDataSource_CSV.Navisworks")) {
-      auto &csv = v.csv.emplace();
-      for (auto &x : csv.fields)
-        x = r.string();
-      csv.first_row_header = boolean(r);
-      csv.custom_date_format = boolean(r);
-      csv.date_format = r.string();
-      if (version >= 227)
-        csv.row_count = r.read<int32_t>();
+      csv_settings(r, v.csv.emplace(), version);
     }
     if (version >= 255)
       for (int i = 0; i < 4; ++i)
@@ -1002,6 +1004,173 @@ void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
     out.items[id].end_offset = r.pos;
   }
 }
+void nw3_selection(Cursor &r, SavedItem &item, SavedSelection &selection,
+                   uint32_t version, ObjectReader &objects,
+                   const LegacySelectionMap *map, uint64_t &budget) {
+  selection.kind = version >= 5 ? r.u32() : 0;
+  if (selection.kind > 1)
+    throw Unsupported("NW3 selection kind " + std::to_string(selection.kind));
+  if (selection.kind == 1) {
+    read_selection_conditions(r, selection, objects, budget);
+    budget -= selection.conditions.size();
+  }
+  auto local = std::make_shared<LegacySelection>();
+  early_selection(r, *local, map, budget);
+  item.legacy_selection = std::move(local);
+  if (selection.kind == 1) {
+    // The version-5 Boolean maps true to mode 2 and false to mode 3.
+    selection.search_mode = version >= 6 ? r.u32() : (boolean(r) ? 2u : 3u);
+    selection.prune_below_match = boolean(r);
+  }
+}
+void legacy_tl_source(Cursor &r, TimeLinerDataSource &v,
+                      LegacyTimeLinerSource &legacy, int module,
+                      uint32_t version, uint64_t &budget) {
+  auto time = [&]() -> int64_t {
+    return version < 85 ? r.read<int32_t>() : r.read<int64_t>();
+  };
+  v.provider_name = r.string();
+  v.provider_id = r.string();
+  // Each legacy pair is stored in the opposite order to a modern field.
+  auto field = [&] {
+    auto pair = string_pair(r);
+    std::swap(pair.first, pair.second);
+    return pair;
+  };
+  v.field_mappings.push_back(field());
+  legacy.mapping_present[0] = true;
+  v.project = r.string();
+  v.sync_time = time();
+  if (module < 3)
+    return;
+  v.provider_version = r.read<double>();
+  if (module < 8)
+    return;
+  legacy.additional_time = time();
+  legacy.mapping_present = {true, true, version >= 56, version >= 56, true, true};
+  auto sync = field();
+  auto actual_start = field();
+  auto actual_end = field();
+  v.field_mappings.push_back(std::move(sync));
+  if (version >= 56) {
+    v.field_mappings.push_back(field());
+    v.field_mappings.push_back(field());
+  } else {
+    // Preserve the modern slot numbers without inventing field names.
+    v.field_mappings.resize(4);
+  }
+  v.field_mappings.push_back(std::move(actual_start));
+  v.field_mappings.push_back(std::move(actual_end));
+  if (version < 61)
+    return;
+  auto n = count(r, budget);
+  budget -= n;
+  for (; n; --n)
+    v.user_fields.push_back(field());
+  if (version >= 111 && v.provider_id == "NwTlCSV")
+    csv_settings(r, v.csv.emplace(), version);
+}
+void legacy_tl_task(Cursor &r, SavedItem &item, LegacyTimeLinerTask &legacy,
+                    int module, uint32_t version, ObjectReader &objects,
+                    const Options &options, uint64_t &budget) {
+  auto &v = item.timeliner.emplace<TimeLinerTask>();
+  item.name = r.string(&item.name_is_null);
+  v.synchronization_id = r.string(&legacy.synchronization_id_is_null);
+  auto dates = [&](auto &values) {
+    for (auto &x : values)
+      x = version < 85 ? r.read<int32_t>() : r.read<int64_t>();
+  };
+  dates(v.actual_dates);
+  legacy.task_type_index = r.read<int32_t>();
+  legacy.data_source_index = r.read<int32_t>();
+  if (boolean(r)) {
+    auto &s = v.implicit_selection.emplace();
+    if (version >= 36) {
+      implicit_selection(r, s, objects, options, version);
+    } else {
+      // The task reader passes no NW3 path dictionary.
+      nw3_selection(r, item, s, version, objects, nullptr, budget);
+    }
+  }
+  if (version < 81)
+    legacy.selection_set = r.string(&legacy.selection_set_is_null);
+  else if (boolean(r))
+    find_selection(r, v.find_selection.emplace(), options);
+  legacy.flag = boolean(r);
+  legacy.has_comments = boolean(r);
+  if (legacy.has_comments)
+    comments(r, v.task_comments, options, version);
+  v.enabled = boolean(r);
+  legacy.parameter = r.read<int32_t>();
+  legacy.time = version < 90 ? r.read<int32_t>() : r.read<int64_t>();
+  if (module < 2)
+    return;
+  v.display_id = r.string(&legacy.display_id_is_null);
+  if (module < 5)
+    return;
+  if (boolean(r))
+    v.legacy_view = read_viewpoint(r, version);
+  if (version < 56)
+    return;
+  dates(v.planned_dates);
+  legacy.outline_level = r.read<int32_t>();
+  if (version < 58)
+    return;
+  legacy.planned_flag = boolean(r);
+  if (version < 59)
+    return;
+  auto n = count(r, budget);
+  budget -= n;
+  for (; n; --n)
+    v.user_data.push_back(r.string());
+  if (version < 84)
+    return;
+  legacy.id = r.read<int32_t>();
+  legacy.parent_id = r.read<int32_t>();
+  if (version < 95)
+    return;
+  v.animation_path = string_pair(r, &v.animation_path_nulls);
+  v.script_path = string_pair(r, &v.script_path_nulls);
+  v.animation_behavior = r.u32();
+  if (version >= 117)
+    legacy.trailing_flag = boolean(r);
+}
+void legacy_tl_table(Cursor &r, SavedItems &saved, bool tasks, uint32_t version,
+                     const Options &options,
+                     std::span<const SchemaDefinition> schemas) {
+  auto table = std::make_shared<LegacyTimeLinerTable>();
+  saved.legacy_timeliner = table;
+  if (version < 241) {
+    table->module_version = r.read<int32_t>();
+    if (*table->module_version > 8)
+      throw Unsupported("legacy TimeLiner table module version");
+  }
+  const auto module = table->module_version.value_or(8);
+  ObjectReader objects(r.data, saved.objects, version, options, nullptr, false,
+                       schemas);
+  auto n = count(r, options.max_objects);
+  require(n <= (r.data.size() - r.pos) / (tasks ? 52u : 28u),
+          "truncated legacy TimeLiner table");
+  uint64_t budget = options.max_objects - n;
+  saved.root_count = n;
+  for (; n; --n) {
+    auto &item = saved.items.emplace_back();
+    item.offset = r.pos;
+    item.type = tasks ? 61 : 60;
+    if (tasks) {
+      legacy_tl_task(r, item, table->tasks.emplace_back(), module, version,
+                     objects, options, budget);
+    } else {
+      item.name = r.string(&item.name_is_null);
+      legacy_tl_source(r, item.timeliner.emplace<TimeLinerDataSource>(),
+                       table->sources.emplace_back(), module, version, budget);
+    }
+    item.end_offset = r.pos;
+    item.complete = true;
+  }
+  if (tasks && version >= 84)
+    table->task_table_flag = r.read<int32_t>();
+}
 void legacy_selection_sets(Cursor &r, SavedItems &out, uint32_t version,
                            const Options &options) {
   ObjectReader objects(r.data, out.objects, version, options);
@@ -1027,23 +1196,9 @@ void legacy_selection_sets(Cursor &r, SavedItems &out, uint32_t version,
     comments(r, item.comments, options, version);
     selection.timestamp = version >= 5 ? r.read<int64_t>() : r.read<int32_t>();
     item.name = r.string(&item.name_is_null);
-    if (version < 36) {
-      selection.kind = version >= 5 ? r.u32() : 0;
-      if (selection.kind > 1)
-        throw Unsupported("NW3 selection kind " + std::to_string(selection.kind));
-      if (selection.kind == 1) {
-        read_selection_conditions(r, selection, objects, budget);
-        budget -= selection.conditions.size();
-      }
-      auto local = std::make_shared<LegacySelection>();
-      early_selection(r, *local, out.legacy_selection_map.get(), budget);
-      item.legacy_selection = std::move(local);
-      if (selection.kind == 1) {
-        // The version-5 Boolean maps true to mode 2 and false to mode 3.
-        selection.search_mode = version >= 6 ? r.u32() : (boolean(r) ? 2u : 3u);
-        selection.prune_below_match = boolean(r);
-      }
-    }
+    if (version < 36)
+      nw3_selection(r, item, selection, version, objects,
+                    out.legacy_selection_map.get(), budget);
     item.complete = true;
     item.end_offset = r.pos;
   }
@@ -1142,6 +1297,7 @@ bool supported(std::string_view kind) {
          kind == "LcTlDefaultStatusElement" ||
          kind == "LcTlSimulateDurationElement" ||
          kind == "LcTlSimulateTimeElement" ||
+         kind == "LcTlTasksElement" || kind == "LcTlExternalLinksElement" ||
          kind == "LcOpCurrentAnimationElement" || kind == "LcOpClashElement" ||
          kind == "LcOpCurrentViewElement" || kind == "LcOpHomeViewElement" ||
          kind == "LcOpPlanViewElement" || kind == "LcOpSectionViewElement" ||
@@ -1171,19 +1327,31 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     legacy_selection_sets(r, b.value.emplace<SavedItems>(), version, options);
     return;
   }
+  if (kind == "LcTlTasksElement" || kind == "LcTlExternalLinksElement") {
+    legacy_tl_table(r, b.value.emplace<SavedItems>(),
+                    kind == "LcTlTasksElement", version, options, schemas);
+    return;
+  }
+  const bool early_timeliner = kind == "LcTlSimulateTimeElement" ||
+                               kind == "LcTlSimulateDurationElement" ||
+                               kind == "LcTlGUISettingsElement" ||
+                               kind == "LcTlAppearanceDefinitionsElement" ||
+                               kind == "LcTlTaskTypeDefinitionsElement" ||
+                               kind == "LcTlDefaultStatusElement";
   const bool early_view =
-      kind == "LcOpSavedViewsElement" || kind == "LcOpCurrentAnimationElement" ||
+      kind == "LcOpSavedViewsElement" ||
+      kind == "LcOpCurrentAnimationElement" ||
       kind == "LcOpBackgroundElement" || kind == "LcOpHeadlightElement" ||
       kind == "LcOpCullingElement" || kind == "LcOpSpeedElement" ||
       kind == "LcOpToolElement" || kind == "LcOpGraphicsSystemElement";
-  if (version < 82 && version != 72 && !early_view && !presenter_kind(kind) &&
-      kind != "LcOpNwdPublish" &&
+  if (version < 82 && version != 72 && !early_view && !early_timeliner &&
+      !presenter_kind(kind) && kind != "LcOpNwdPublish" &&
       !(kind == "LcOpDBCache" && version >= 72) &&
       kind != "LcOpShadOverridesElement" &&
       kind != "LcOpPropertyOverrideElement" &&
       kind != "LcOpHyperlinksOverrideElement" &&
-      kind != "LcOpTextureSpaceElement" &&
-      kind != "LcOpClashElement" && kind != "LcOpNextCommentIdElement" &&
+      kind != "LcOpTextureSpaceElement" && kind != "LcOpClashElement" &&
+      kind != "LcOpNextCommentIdElement" &&
       !(kind == "LcOpNwdSpatialHierarchy" && version >= 28))
     throw Unsupported("product version not validated below 82");
   if (kind == "LcOpClashElement" && version > 450)
@@ -1483,6 +1651,7 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
       v.time = version < 90 ? r.read<int32_t>() : r.read<int64_t>();
     } else {
       auto &v = b.value.emplace<TimeLinerSimulation>();
+      v.wire_version = version;
       v.module_version = module;
       int m = module.value_or(8);
       auto time = [&](uint32_t boundary) {
@@ -1503,7 +1672,7 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
       };
       auto string = [&] {
         const auto index = static_cast<uint32_t>(v.strings.size());
-        v.strings.push_back(r.string());
+        v.strings.push_back(r.string(&v.string_nulls.at(index)));
         v.ordered_fields.push_back({TimeLinerFieldKind::string, index});
       };
       time(233);
@@ -1702,12 +1871,14 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
       if (*v.module_version > 8)
         throw Unsupported("TimeLiner GUI module version");
     }
+    if (version < 59)
+      return;
     for (auto n = count(r, options.max_objects); n; --n) {
       auto name = r.string();
       auto value = r.read<int32_t>();
       v.columns.emplace_back(std::move(name), value);
     }
-    if (version <= 234) {
+    if (version >= 61 && version <= 234) {
       v.legacy_value = r.read<int32_t>();
       for (auto n = count(r, options.max_objects); n; --n) {
         std::array<int32_t, 2> pair;
