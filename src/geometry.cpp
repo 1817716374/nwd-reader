@@ -251,7 +251,10 @@ static AttributeArray attribute_payload(Cursor &r, uint32_t type, uint32_t n,
   const unsigned mode = color ? 4 : type == 61 ? 8 : 2;
   // ColorSet3f always reads an Array3f. ColorSet4f needs the model
   // compression context to distinguish a float table from a direct array.
-  const bool compressed = type != 56 &&
+  // Earlier ColorSet4ub payloads always use a direct Array4ub, even when
+  // the model requests color compression. The float reader has no such gate.
+  const bool direct_bytes = type == 58 && context && context->version < 74;
+  const bool compressed = type != 56 && !direct_bytes &&
                           (context ? (context->compression.flags & mode) != 0
                                    : type != 57);
   if (context) {
@@ -259,7 +262,7 @@ static AttributeArray attribute_payload(Cursor &r, uint32_t type, uint32_t n,
       a.bits = normal_bits >= 1 && normal_bits <= 15 ? normal_bits : 16;
     if (type == 57 && compressed)
       a.bits = context->compression.color_precision;
-    if (type == 58) {
+    if (type == 58 && compressed) {
       auto bits = context->compression.color_precision;
       a.bits = bits >= 1 && bits <= 7 ? bits : 8;
     }

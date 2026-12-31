@@ -1,6 +1,10 @@
 #include "geometry_stream.hpp"
 namespace nwd {
 std::array<float, 4> attribute_value(const AttributeArray &a, size_t slot) {
+  return attribute_value(a, slot, AttributeDecodeProfile::modern);
+}
+std::array<float, 4> attribute_value(const AttributeArray &a, size_t slot,
+                                     AttributeDecodeProfile profile) {
   using detail::require;
   require(slot < a.indices.size(), "attribute slot outside array");
   bool normal = a.type == 59 || a.type == 100;
@@ -64,6 +68,11 @@ std::array<float, 4> attribute_value(const AttributeArray &a, size_t slot) {
         int64_t signed_value = value;
         if (a.bits && (value & (1u << (a.bits - 1))))
           signed_value -= int64_t(1) << a.bits;
+        if (a.type == 59 && profile == AttributeDecodeProfile::freedom_2013) {
+          const float scale = static_cast<float>((1u << ((a.bits - 1) & 31)) - 1);
+          out[j] = static_cast<float>(static_cast<long double>(signed_value) / scale);
+          continue;
+        }
         out[j] =
             a.type == 100
                 ? (signed_value * static_cast<int32_t>(1u << (16 - a.bits))) /
@@ -74,6 +83,14 @@ std::array<float, 4> attribute_value(const AttributeArray &a, size_t slot) {
                 : static_cast<float>(signed_value) /
                       static_cast<float>((1u << ((a.bits - 1) & 31)) - 1);
       } else if (a.type == 57) {
+        if (profile == AttributeDecodeProfile::freedom_2013) {
+          // Scalar x86 SHL masks the count, then FILD uses the signed
+          // numerator directly. At width 32 the stored scale is zero.
+          const float scale = static_cast<float>((1u << (a.bits & 31)) - 1);
+          const auto v = std::bit_cast<int32_t>(value);
+          out[j] = static_cast<float>(static_cast<long double>(v) / scale);
+          continue;
+        }
         // The vectorized reader converts both lanes as signed int32 after
         // shifting a 32-bit one and subtracting one. Width 32 yields -1.
         const auto scale = a.bits == 32 ? -1 : int32_t((1u << a.bits) - 1);

@@ -140,7 +140,7 @@ struct GeometryChecksum {
     if (!normal)
       // csColorSet4f reads only the array. Its constructor supplies the
       // color mode, so keep the absent raw field untouched.
-      word(legacy_color ? 0x1602u : a->flag);
+      word(legacy_color ? VertexColorBinding::legacy_default : a->flag);
     word(a->palette_count);
     if (type == a->type) {
       append(a->packed_palette.data(), a->packed_palette.size());
@@ -493,6 +493,9 @@ void project_inline_model(Model &model, uint32_t version,
         a.component_bits = source.component_bits;
         a.type = source.type;
         a.flag = source.flag;
+        const auto wire_type = graph.objects.at(attribute).type;
+        a.legacy_color_default = source.legacy_color_default ||
+                                 wire_type == 8 || wire_type == 9;
         a.bits = source.bits;
         a.palette_count = source.palette_count;
         a.packed_palette = source.packed_palette;

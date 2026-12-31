@@ -59,6 +59,9 @@ public:
   const AttributeArray *uv() const noexcept { return uv_; }
   const AttributeArray *normal() const noexcept { return normal_; }
   const AttributeArray *color() const noexcept { return color_; }
+  std::optional<VertexColorBinding> color_binding() const noexcept {
+    return color_ ? color_->color_binding() : std::nullopt;
+  }
   std::array<float, 3> position(Id slot) const;
 
   // No allocation. A callback receives each element by value or const

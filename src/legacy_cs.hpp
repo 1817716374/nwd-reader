@@ -29,6 +29,7 @@ inline AttributeArray read_legacy_float_attribute(Cursor &r, uint32_t type,
   auto bytes = r.raw(uint64_t(n) * components * sizeof(float));
   AttributeArray a;
   a.type = type;
+  a.legacy_color_default = type == 56 || type == 57;
   a.raw = true;
   a.bits = 32;
   a.palette_count = static_cast<uint32_t>(n);

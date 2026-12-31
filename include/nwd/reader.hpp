@@ -27,6 +27,7 @@ struct InlineDisplayOptions {
     return unsigned(short_normals) | (unsigned(byte_colors) << 1);
   }
 };
+enum class MetadataRegistry { freedom_2013, exporter_2017, manage_2026, freedom_2027 };
 struct Options {
   unsigned threads = 0;
   unsigned normal_bits =
@@ -47,6 +48,9 @@ struct Options {
   // Keep the compatibility index vector by default. When false, omit
   // derived 0..n-1 strip indices. Explicit indices are always retained.
   bool expand_implicit_strip_indices = true;
+  // Optional known registration table for empty cache classes 87/186/187.
+  // Leave unset when the writer's class table is unknown.
+  std::optional<MetadataRegistry> cache_node_registry;
 };
 struct Chunk {
   std::string name;
@@ -115,7 +119,6 @@ struct Object {
 };
 // These are registration slots. Two names occur at multiple indices.
 // An empty view means this entry is outside the verified range.
-enum class MetadataRegistry { freedom_2013, exporter_2017, manage_2026, freedom_2027 };
 std::span<const std::string_view> metadata_registry(MetadataRegistry) noexcept;
 // First exact match, as in the fixed portion of RegisterPersistentClass.
 // Unknown/dynamic classes return none.
@@ -549,6 +552,35 @@ struct ObjectGraph {
 struct Path {
   Id parent = none, object = none;
 };
+enum class VertexColorMaterial : uint32_t {
+  disabled = 0,
+  ambient = 0x1200,
+  diffuse = 0x1201,
+  specular = 0x1202,
+  emission = 0x1600,
+  ambient_and_diffuse = 0x1602
+};
+struct VertexColorBinding {
+  static constexpr uint32_t legacy_default =
+      static_cast<uint32_t>(VertexColorMaterial::ambient_and_diffuse);
+  uint32_t mode;
+  unsigned components;
+  bool from_legacy_default;
+  // Unknown modes remain accessible through mode. Zero is explicitly off.
+  constexpr std::optional<VertexColorMaterial> material() const noexcept {
+    switch (static_cast<VertexColorMaterial>(mode)) {
+    case VertexColorMaterial::disabled:
+    case VertexColorMaterial::ambient:
+    case VertexColorMaterial::diffuse:
+    case VertexColorMaterial::specular:
+    case VertexColorMaterial::emission:
+    case VertexColorMaterial::ambient_and_diffuse:
+      return static_cast<VertexColorMaterial>(mode);
+    default:
+      return {};
+    }
+  }
+};
 struct AttributeArray {
   bool raw = false;
   bool finite = true; // nonfinite source values/decoded results are retained,
@@ -558,6 +590,14 @@ struct AttributeArray {
   uint32_t type = 0, flag = 0, bits = 0, palette_count = 0;
   std::vector<uint8_t> packed_palette;
   std::vector<int32_t> indices;
+  bool legacy_color_default = false; // cs types 8/9 have no saved mode
+  constexpr std::optional<VertexColorBinding> color_binding() const noexcept {
+    if (type < 56 || type > 58)
+      return {};
+    return VertexColorBinding{
+        legacy_color_default ? VertexColorBinding::legacy_default : flag,
+        type == 56 ? 3u : 4u, legacy_color_default};
+  }
 };
 struct SchemaValue {
   uint32_t type =
@@ -5909,6 +5949,11 @@ std::vector<uint32_t> triangle_indices(const Geometry &geometry);
 // palettes) are retained. No expanded vertex arrays are cached.
 std::array<float, 4> attribute_value(const AttributeArray &attribute,
                                      size_t slot);
+// Only packed float normals and RGBA differ. AttributeArray::finite
+// describes the default (modern) decoding, independent of this selection.
+enum class AttributeDecodeProfile { modern, freedom_2013 };
+std::array<float, 4> attribute_value(const AttributeArray &attribute,
+                                     size_t slot, AttributeDecodeProfile profile);
 std::array<double, 16> world_matrix(const Model &model,
                                     const Instance &instance);
 // Indices for repeated data-processing queries. Built once, no geometry

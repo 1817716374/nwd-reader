@@ -804,9 +804,30 @@ In inline partitions, types 62, 80 and 81 combine a reference and an anonymous t
 
 `Model::geometry_compression` retains the source settings for that model. An absent block leaves the optional empty. From version 26, `reserved_byte` retains byte 8. Call `attribute_value(array, slot)` with a vertex slot. Type 56 has three float components. Ignore the unused fourth lane. Type 57 stores RGBA as direct floats, a shared float table or packed codes. Ordinary packed float colors divide by `2^bits - 1`. Type 58 expands codes to bytes. For all three types, `flag` preserves the saved enum. Check `finite` before using the result.
 
-已有解压后的单条几何记录时，可使用下列接口。它接受类型 94、95、96 的完整记录，包含根对象编号 100。浮点颜色的打包位宽支持 0 至 32，0 位产生非有限值，32 位按有符号 32 位向量运算还原。旧接口 `decode_geometry()` 未接收颜色精度，浮点颜色按直接数组处理。
+用 `AttributeArray::color_binding()` 或 `PrimitiveView::color_binding()` 查询顶点颜色的材质通道。没有颜色数组时返回空值。绑定中的 `mode` 保留编号，`components` 为 3 或 4。调用 `material()` 取得 `VertexColorMaterial`，未知编号返回空值，零明确表示禁用。旧式类型 8 和 9 没有写入编号，此时 `from_legacy_default` 为真，采用环境光和漫反射通道，原始 `flag` 保持为零。外观的 `no_vertex_color()` 独立保存，调用方可结合实例外观决定是否使用顶点颜色。
 
-For one decompressed triangle-strip, line-strip or point record (94, 95, 96), include the root object ID 100. Packed float colors support widths 0 through 32. Zero width yields nonfinite values. Width 32 uses signed 32-bit vector arithmetic. The older `decode_geometry()` interface has no color precision argument and reads float colors as direct arrays.
+Call `AttributeArray::color_binding()` or `PrimitiveView::color_binding()` to query the vertex color target. No color array yields an empty optional. A binding retains the numeric `mode` and the number of `components` (3 or 4). Its `material()` returns a `VertexColorMaterial` for known modes. Unknown codes yield an empty optional and zero explicitly disables tracking. Legacy types 8 and 9 omit the mode, so `from_legacy_default` is true and the binding uses ambient and diffuse while the original `flag` stays zero. Check the instance appearance's `no_vertex_color()` separately.
+
+| 编号 / Mode | 通道 / [Color material](https://learn.microsoft.com/en-us/windows/win32/opengl/glcolormaterial) |
+| --- | --- |
+| `0` | 禁用 / `disabled` |
+| `0x1200` | 环境光 / `ambient` |
+| `0x1201` | 漫反射 / `diffuse` |
+| `0x1202` | 镜面反射 / `specular` |
+| `0x1600` | 自发光 / `emission` |
+| `0x1602` | 环境光与漫反射 / `ambient_and_diffuse` |
+
+格式版本低于 74 时，类型 58 始终直接保存 RGBA 字节。版本 74 起才根据压缩标志选择编码。若要模拟 Freedom 2013 的标量计算，可用 `attribute_value(array, slot, nwd::AttributeDecodeProfile::freedom_2013)` 读取打包浮点颜色和法线。该模式下 32 位打包浮点颜色的除数为零，请逐分量检查返回值。数组的 `finite` 仅描述默认解码结果。
+
+Before file version 74, type 58 stores direct RGBA bytes regardless of the compression flag. From 74 onward the flag selects the encoding. To use Freedom 2013 scalar arithmetic for packed float colors and normals, call `attribute_value(array, slot, nwd::AttributeDecodeProfile::freedom_2013)`. At width 32 this profile divides packed float color codes by zero. Check the returned components individually. The array's `finite` flag describes default decoding only.
+
+只有已知写入端的类注册表时，才设置 `Options::cache_node_registry`。四个注册表均包含空载荷节点 87，除 `freedom_2013` 外还包含 186 和 187。未指定时，仅在几何上下文读取 87，186 和 187 还要求格式版本至少为 443。保留对象标识和引用，不生成图元。此选项不改变其他类型的读取规则。
+
+Set `Options::cache_node_registry` only when the writer's class table is known. All four registries include empty node 87. All except `freedom_2013` also include 186 and 187. By default the reader requires a geometry context for these nodes and file version 443 or later for 186 and 187. They retain their identities and references without creating primitives. The option leaves other classes unchanged.
+
+已有解压后的单条几何记录时，可使用下列接口。它接受类型 94、95、96 的完整记录，包含根对象编号 100。浮点颜色的打包位宽支持 0 至 32，0 位产生非有限值，32 位默认按有符号 32 位向量运算还原。旧接口 `decode_geometry()` 未接收颜色精度，浮点颜色按直接数组处理。
+
+For one decompressed triangle-strip, line-strip or point record (94, 95, 96), include the root object ID 100. Packed float colors support widths 0 through 32. Zero width yields nonfinite values. Width 32 uses signed 32-bit vector arithmetic by default. The older `decode_geometry()` interface has no color precision argument and reads float colors as direct arrays.
 
 ```cpp
 auto geometry = nwd::decode_primitive_record(

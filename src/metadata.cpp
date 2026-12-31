@@ -1635,12 +1635,17 @@ public:
     }
     case 87:
     case 186:
-    case 187:
+    case 187: {
       // Registered cache nodes inherit empty ReadContents/WriteContents.
       // Keep the ordinary graph identity, never synthesize a primitive.
-      if ((o.type != 87 && version < 443) || !geometry_context)
+      const auto registry = options.cache_node_registry;
+      const bool known = registry
+          ? o.type < metadata_registry(*registry).size()
+          : geometry_context && (o.type == 87 || version >= 443);
+      if (!known)
         throw UnsupportedLayout("unverified cache-node stream context");
       break;
+    }
     case 185: {
       o.strings.push_back(str());
       if (version >= 447)
