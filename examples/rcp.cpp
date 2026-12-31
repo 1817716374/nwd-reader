@@ -40,7 +40,11 @@ void print_vector_fields(std::string_view label,
 }
 } // namespace
 
+#ifdef _WIN32
+int wmain(int argc, wchar_t **argv) {
+#else
 int main(int argc, char **argv) {
+#endif
   try {
     if (argc < 2) {
       std::cerr << "usage: nwd_rcp_example project.rcp [search-directory ...]\n";

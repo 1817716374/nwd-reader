@@ -2254,10 +2254,12 @@ class Loader {
       if (source.products && table.record < source.products->blocks.size())
         if (auto *items = std::get_if<SavedItems>(
                 &source.products->blocks[table.record].value))
-          chains = items->inline_clash_map.get();
+          chains = items->embedded_path_map();
     }
+    if (chains && chains->inline_masks.empty())
+      chains = nullptr;
     require(!chains || chains->inline_masks.size() == saved.size(),
-            "inline clash field mask count");
+            "inline path field mask count");
     table.profile = options.nwf_path_profile;
     const bool legacy = table.profile == PathLinkProfile::freedom_2013;
     const uint8_t unavailable = table.missing_state();

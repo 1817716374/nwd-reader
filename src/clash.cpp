@@ -1,4 +1,4 @@
-#include "internal.hpp"
+#include "saved_binding.hpp"
 #include <nwd/clash.hpp>
 #include <limits>
 #include <shared_mutex>
@@ -137,32 +137,19 @@ struct ClashPathIndex::Impl {
     const bool nwf = src && src->nwf;
     if (nwf && (!saved->implicit_node_map || project->nodes[owner].model != none))
       return {};
+    const detail::SavedPathContext context{scene, project, owner};
     auto lookup = [&](Id link, bool fallback) -> ClashPathTarget {
-      if (link == none)
+      const auto b = context.bind(block, *saved, link);
+      if (b.status == ProductBindingStatus::empty)
         return {ClashPathStatus::empty};
-      Id node = owner, model = saved->model, path = link;
-      const Scene *target = src ? src->scene.get() : scene;
-      if (nwf) {
-        const auto *binding = saved_path_binding(*project, owner, block, link);
-        if (!binding || binding->status == ProductBindingStatus::unresolved)
-          return {};
-        if (binding->status == ProductBindingStatus::empty)
-          return {ClashPathStatus::empty};
-        if (binding->project_root)
-          return {ClashPathStatus::project_root, owner};
-        node = binding->node;
-        path = binding->path;
-        target = source(node).scene.get();
-        model = project->nodes[node].model;
-      } else if (!saved->associations_verified || saved->implicit_node_map ||
-                 (project && project->nodes[owner].model != model)) {
+      if (b.status != ProductBindingStatus::resolved)
         return {};
-      }
-      if (!target || model >= target->models.size())
-        return {};
+      if (b.project_root)
+        return {ClashPathStatus::project_root, owner};
+      const Id node = b.node, model = b.model;
+      Id path = b.path;
+      const auto *target = context.target(node);
       const auto &m = target->models[model];
-      if (path >= m.paths.size())
-        return {};
       const auto &tree = index(m, target->version);
       ClashPathTarget out{ClashPathStatus::primary, node, model};
       if (fallback) {

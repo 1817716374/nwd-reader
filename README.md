@@ -937,6 +937,43 @@ User1 through User10 use indices 0 through 9 in task `user_data` and source `use
 
 `timeliner_csv_mapping(source)` reads the task name and display ID positions from saved CSV settings. It indexes `available_fields` by zero-based decimal column number and flags label and ID mismatches separately. A valid `position` remains available without a field catalog. The query performs no external CSV access. The saved `row_count` can include a header line.
 
+**从任务查找构件 / Locate model objects by task**
+
+用 `<nwd/selection.hpp>` 查询显式选择。加载工程时设置 `ProjectOptions::reader.products = true`。`owner` 是保存任务的 `Project.nodes` 下标，`task_block` 属于该节点的源文件。对独立场景使用 `timeliner_members(scene, task_block)`，读取场景时启用 `Options::products`。
+
+Use `<nwd/selection.hpp>` for explicit membership. Enable `ProjectOptions::reader.products` when loading the project. The `owner` occurrence in `Project.nodes` determines which source owns `task_block`. For a standalone scene enable `Options::products` and call `timeliner_members(scene, task_block)`.
+
+```cpp
+#include <nwd/selection.hpp>
+
+void inspect(const nwd::Project& project, nwd::Id owner, nwd::Id task_block) {
+    const auto result = nwd::timeliner_members(project, owner, task_block);
+    for (nwd::Id i = 0; i < result.task_groups.size(); ++i) {
+        const auto id = result.task_groups[i];
+        if (id == nwd::none) continue;
+        const auto& group = result.groups[id];
+        if (!group.complete() || group.select_all) continue; // handle separately
+        for (const auto& row : group.members) {
+            if (row.status != nwd::SelectionMemberStatus::resolved ||
+                row.covered_by != nwd::none) continue;
+            const auto& node = project.nodes.at(row.node);
+            const auto& scene = *project.sources.at(node.source).scene;
+            const auto& model = scene.models.at(row.model);
+            const auto& object = nwd::resolve_object(model, row.object);
+            // Keep row.node and row.path with object for occurrence identity.
+            (void)object;
+        }
+    }
+}
+```
+
+- `task_groups` 与 `timeline.tasks` 对齐。重复定位表达式共享结果。按需检查任务的 `active`。也可以直接调用 `selection_members(project, owner, block, item)` 或 `selection_members(scene, block, item)` 读取选择集、文件夹或整棵选择树（`item == nwd::none`）。
+- `task_groups` parallels `timeline.tasks`. Repeated locator expressions share results. Check task `active` when filtering disabled tasks. Use `selection_members(project, owner, block, item)` or `selection_members(scene, block, item)` for a saved set, a folder or the entire selection tree (`item == nwd::none`).
+- `members` 保留来源、定位路径序号与原始槽。旧版内嵌描述符使用独立的派生编号。`covered_by` 指向同组首个重复项或最外层已选祖先。`empty` 表示空引用，`project_root` 指向工程子树。`select_all` 单独表示全选。使用 `ModelIndex` 访问路径下的子路径及几何实例。
+- `members` retains the source, locator ordinal and original slot. Legacy inline descriptors have derived IDs. `covered_by` points to the first duplicate or outermost selected ancestor in the group. `empty` denotes a null reference and `project_root` refers to a project subtree. `select_all` represents the entire scope separately. Use `ModelIndex` to visit child paths and instances.
+- `complete()` 仅表示该组选择的静态解析状态。动态搜索、区域、不可用缓存、丢失路径等保留在 `issues`，已解析的部分仍可读取。`SelectionMemberLimits` 约束查询工作量和结果条数。
+- `complete()` describes static membership for this group only. Check `issues` for dynamic searches, zones, unavailable caches and missing paths. Partial results remain accessible. `SelectionMemberLimits` bounds work and output records.
+
 **任务树汇总 / Task hierarchy summaries**
 
 把已解码的 `LcTlTimelinerElement` 或 `LcTlTasksElement` 块号传给 `timeliner_task_summaries`。返回值按文件顺序只列任务。`item`、`parent` 和 `source_root` 都是该块 `SavedItems::items` 的下标。`child_count` 只计直接子任务。旧表中缺失、重名或成环的父项会保留 `parent_status`，汇总时跳过这些边。`source_root` 指向最近的数据源根任务，`source_conflict` 表示显式数据源与上层根不一致。此查询保留文件树，不添加运行时生成的父项。

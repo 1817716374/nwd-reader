@@ -507,7 +507,7 @@ SelectionLocator early_locator(Cursor &outer, std::string &root,
   outer.pos = r.pos;
   return out;
 }
-// A pre-3 clash has individual TempPath records, not a shared PathMap.
+// Pre-3 clashes and pre-36 tasks have individual TempPath records.
 // Preserve each descriptor and derive a separate chain of binding slots.
 // Only the aggregate root can be shared across chains.
 void index_inline_path(LegacyClashMap &map, LegacyClashPath &path) {
@@ -515,7 +515,7 @@ void index_inline_path(LegacyClashMap &map, LegacyClashPath &path) {
     return;
   require(path.nodes.size() == size_t(path.inline_size) &&
               map.paths.size() + path.nodes.size() - 1 <= size_t(INT32_MAX) + 1,
-          "inline clash path index limit");
+          "inline path index limit");
   Id parent = 0;
   for (size_t i = 1; i < path.nodes.size(); ++i) {
     const auto slot = static_cast<Id>(map.paths.size());
@@ -1008,7 +1008,8 @@ void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
 }
 void nw3_selection(Cursor &r, SavedItem &item, SavedSelection &selection,
                    uint32_t version, ObjectReader &objects,
-                   const LegacySelectionMap *map, uint64_t &budget) {
+                   const LegacySelectionMap *map, uint64_t &budget,
+                   LegacySelectionMap *chains = nullptr) {
   selection.kind = version >= 5 ? r.u32() : 0;
   if (selection.kind > 1)
     throw Unsupported("NW3 selection kind " + std::to_string(selection.kind));
@@ -1018,6 +1019,22 @@ void nw3_selection(Cursor &r, SavedItem &item, SavedSelection &selection,
   }
   auto local = std::make_shared<LegacySelection>();
   early_selection(r, *local, map, budget);
+  if (chains) {
+    auto add = [&](LegacyClashPath &p) {
+      if (p.inline_size <= 0)
+        return;
+      if (chains->paths.empty()) {
+        chains->kind = 1;
+        chains->paths.emplace_back();
+        chains->inline_masks.push_back(0);
+      }
+      index_inline_path(*chains, p);
+    };
+    for (auto &p : local->paths)
+      add(p);
+    for (auto &p : local->node_paths)
+      add(p);
+  }
   item.legacy_selection = std::move(local);
   if (selection.kind == 1) {
     // The version-5 Boolean maps true to mode 2 and false to mode 3.
@@ -1075,7 +1092,7 @@ void legacy_tl_source(Cursor &r, TimeLinerDataSource &v,
 void legacy_tl_task(Cursor &r, SavedItem &item, LegacyTimeLinerTask &legacy,
                     int module, uint32_t version, ObjectReader &objects,
                     const Options &options, uint64_t &budget,
-                    bool omit_planned_fields) {
+                    bool omit_planned_fields, LegacySelectionMap *chains) {
   auto &v = item.timeliner.emplace<TimeLinerTask>();
   item.name = r.string(&item.name_is_null);
   v.synchronization_id = r.string(&legacy.synchronization_id_is_null);
@@ -1092,7 +1109,7 @@ void legacy_tl_task(Cursor &r, SavedItem &item, LegacyTimeLinerTask &legacy,
       implicit_selection(r, s, objects, options, version);
     } else {
       // The task reader passes no NW3 path dictionary.
-      nw3_selection(r, item, s, version, objects, nullptr, budget);
+      nw3_selection(r, item, s, version, objects, nullptr, budget, chains);
     }
   }
   if (version < 81)
@@ -1157,13 +1174,14 @@ void read_legacy_tl_rows(Cursor &r, SavedItems &saved, bool tasks,
           "truncated legacy TimeLiner table");
   uint64_t budget = options.max_objects - n;
   saved.root_count = n;
+  LegacySelectionMap chains;
   for (; n; --n) {
     auto &item = saved.items.emplace_back();
     item.offset = r.pos;
     item.type = tasks ? 61 : 60;
     if (tasks) {
       legacy_tl_task(r, item, table->tasks.emplace_back(), module, version,
-                     objects, options, budget, omit_planned_fields);
+                     objects, options, budget, omit_planned_fields, &chains);
     } else {
       item.name = r.string(&item.name_is_null);
       legacy_tl_source(r, item.timeliner.emplace<TimeLinerDataSource>(),
@@ -1172,6 +1190,10 @@ void read_legacy_tl_rows(Cursor &r, SavedItems &saved, bool tasks,
     item.end_offset = r.pos;
     item.complete = true;
   }
+  // Null and zero-length descriptors alone need no model context.
+  if (!chains.paths.empty())
+    saved.legacy_selection_map =
+        std::make_shared<LegacySelectionMap>(std::move(chains));
   if (tasks && version >= 84)
     table->task_table_flag = r.read<int32_t>();
 }
