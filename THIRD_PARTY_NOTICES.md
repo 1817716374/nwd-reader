@@ -4,6 +4,7 @@ This library bundles the following source dependencies. Their copyright notices 
 
 | Component | Version | Purpose | License |
 |---|---|---|---|
+| [ufbx](https://github.com/ufbx/ufbx/tree/v0.25.0) | 0.25.0 | FBX scene loading | [MIT option](third_party/ufbx/LICENSE) |
 | [zlib](https://github.com/madler/zlib/tree/v1.3.1) | 1.3.1 | Block decompression | [zlib license](third_party/zlib-1.3.1/LICENSE) |
 | [bzip2/libbzip2](https://sourceware.org/bzip2/) | 1.0.8 | ZIP method 12 decompression | [bzip2 license](third_party/bzip2-1.0.8/LICENSE) |
 | [JSON for Modern C++](https://github.com/nlohmann/json/tree/v3.11.3) | 3.11.3 | Reference tables and material assets | [MIT license](third_party/json-LICENSE.MIT) |

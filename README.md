@@ -377,6 +377,40 @@ for (const auto& item : saved.items) { // saved 是 nwd::SavedItems
 
 `animation_enum_name(AnimationEnum, value)` 查询播放起止、停止、变量、定时器和事件触发模式的稳定名称；未知值返回空视图。例如播放起点值2表示 `current_position`，终点值2表示 `specified_time`，须选择对应枚举域。原始数值保持不变。含非空脚本的原生文件验证仍不足，应检查每块状态。
 
+### FBX 几何与引用 / FBX geometry and references
+
+包含 [nwd/fbx.hpp](include/nwd/fbx.hpp) 后，可直接构造 `nwd::FbxData(file, options)`，也可从 `load_project()` 返回的 `ProjectSource::fbx` 读取。NWF 的多次引用共享同一文件的 FBX 数据，各自保留引用节点。优先级仍遵循工程的重映射和 NWC 缓存规则。`resolve_external_geometry = false` 会关闭 NWF 中直接引用的 FBX 加载。原生 FBX 源的 `scene` 和 `nwf` 均为空，文件版本见 `fbx->version`。字符串和数组视图要求源对象保持存活。
+
+Include [nwd/fbx.hpp](include/nwd/fbx.hpp) to construct `nwd::FbxData(file, options)` or read `ProjectSource::fbx` from `load_project()`. Repeated NWF references share FBX data and retain distinct project nodes. Project remaps and NWC companion selection still apply. Set `resolve_external_geometry = false` to disable direct FBX references. Native FBX sources have empty `scene` and `nwf` pointers. Read the file version from `fbx->version` and keep the source alive while using borrowed views.
+
+```cpp
+#include <nwd/fbx.hpp>
+
+void inspect_fbx(const nwd::FbxData &fbx) {
+    for (const auto &node : fbx.nodes) {
+        if (node.mesh == nwd::none) continue;
+        const auto &mesh = fbx.meshes.at(node.mesh);
+        for (const auto &face : mesh.faces) {
+            const auto corners = mesh.corners.subspan(face.first, face.count);
+            for (auto index : corners) {
+                const auto &position = mesh.positions.at(index);
+                // Apply node.geometry_to_world in the original FBX coordinate system.
+                (void)position;
+            }
+            if (face.material_slot < node.materials.size()) {
+                auto material = node.materials[face.material_slot];
+                if (material != nwd::none) (void)fbx.materials.at(material);
+            }
+        }
+    }
+}
+```
+
+- `nodes` 含隐式根节点。节点可共享网格，材质槽随节点变化。法线、UV 和颜色按多边形角点索引。列主序矩阵使用 FBX 的轴向和单位，见 `axes` 和 `meters_per_unit`。NWF 转换分区的定位及路径身份尚未验证，因此直接 FBX 引用保留原始 `NwfReference`，并返回 `placement_supported == false` 和 `Project.complete == false`。
+- `elements` 提供对象名、可用的数字 ID 和局部属性，`connections` 提供对象及属性连接。动画可沿 `animations → layers → tracks → curves` 读取。纹理通过 `video` 关联 `videos`。仅在非空绝对路径与相对路径这一对值完全匹配且只有一个嵌入来源时复用图片。多个来源标记为 `ambiguous`。外部文件只保留路径。
+- `nodes` includes an implicit root. Nodes may share a mesh with different material slots. Normals, UVs and colors use polygon corner indices. Column-major matrices use FBX axes and units given by `axes` and `meters_per_unit`. Converted NWC placement and path identities remain unverified. Direct NWF references retain the saved `NwfReference` and report `placement_supported == false` and `Project.complete == false`.
+- `elements` exposes names, optional numeric IDs and local properties. `connections` links elements and properties. Follow `animations → layers → tracks → curves` for keyframes. A texture's `video` indexes `videos`. Image reuse requires an exact match on both paths, a nonempty absolute path and one embedded owner. Multiple owners give `ambiguous`. External files are never opened by the FBX decoder.
+
 ### 直接引用点云 / Direct point cloud references
 
 `load_project()` 可以直接打开 RCS、RCP，也可以在 NWF 引用解析到这两类文件时读取它们。通过 `project.sources.at(node.source)` 访问共享源，先检查 `node.source != nwd::none`。直接点云源的 `version` 为 0，`scene` 和 `nwf` 均为空。使用 `source.rcs->index()` 查看扫描头、版本和体素表，或使用 `source.rcp->external_rcs_files()` 检查每次扫描的加载状态与 GUID 匹配结果。重复引用保留各自的节点和引用序号，共享同一文件的读取器。

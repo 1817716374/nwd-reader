@@ -2,6 +2,7 @@
 #include "fragment_order.hpp"
 #include "asset_textures.hpp"
 #include "nwd/studio.hpp"
+#include "nwd/fbx.hpp"
 #include "studio_points.hpp"
 #include "dwfx_cache.hpp"
 #include "matrix4.hpp"
@@ -1287,7 +1288,7 @@ class Loader {
     out.external_geometry_files.push_back(std::move(entry));
   }
   Id source(const std::filesystem::path &file, std::string_view selector,
-            bool studio_reference, bool root, std::string_view cloud) {
+            bool studio_reference, bool root, std::string_view native_ext) {
     const auto k = key(file);
     auto &entry = cache[{k, studio_reference}];
     if (entry.first != none) {
@@ -1304,7 +1305,7 @@ class Loader {
     require(out.sources.size() <
                 std::min<uint64_t>(none, options.reader.max_objects),
             "project source limit");
-    if (studio_reference || !cloud.empty()) {
+    if (studio_reference || !native_ext.empty()) {
       ProjectSource src;
       src.path = file;
       if (studio_reference) {
@@ -1312,8 +1313,12 @@ class Loader {
       } else {
         require(!root || (selector.empty() && !options.root_sheet_id &&
                           !options.use_saved_default_sheet),
-                "point clouds have no NWF context or sheet");
-        if (cloud == ".rcs") {
+                "external source has no NWF context or sheet");
+        if (native_ext == ".fbx") {
+          src.fbx = std::make_shared<const FbxData>(file, options.reader);
+          for (const auto &warning : src.fbx->warnings)
+            missing(utf8(file) + ": FBX: " + std::string(warning.description));
+        } else if (native_ext == ".rcs") {
           const auto &cached = open_rcs(file);
           require(bool(cached.reader), cached.diagnostic);
           src.rcs = cached.reader;
@@ -3703,23 +3708,25 @@ class Loader {
     }
     Id sid;
     try {
-      auto cloud = utf8(file.extension());
-      for (char &c : cloud)
+      auto ext = utf8(file.extension());
+      for (char &c : ext)
         if (c >= 'A' && c <= 'Z')
           c += 'a' - 'A';
-      if (cloud != ".rcs" && cloud != ".rcp")
-        cloud.clear();
-      if (!cloud.empty() &&
-          (!options.resolve_external_geometry || !options.load_external_rcs ||
-           (cloud == ".rcp" && !options.max_external_rcp_runtime_records))) {
+      const bool cloud = ext == ".rcs" || ext == ".rcp";
+      const bool fbx = ext == ".fbx";
+      if ((!options.resolve_external_geometry && (cloud || (fbx && depth))) ||
+          (cloud && !options.load_external_rcs) ||
+          (ext == ".rcp" && !options.max_external_rcp_runtime_records)) {
         out.nodes[node].status = "disabled";
         out.nodes[node].placement_supported = false;
-        missing("point cloud loading disabled: " + utf8(file));
+        missing((fbx ? "FBX loading disabled: " : "point cloud loading disabled: ") +
+                utf8(file));
         return;
       }
       sid = source(file, depth ? std::string_view(partition)
                                : nwf_context_namespace,
-                   studio_reference, depth == 0, cloud);
+                   studio_reference, depth == 0,
+                   cloud || fbx ? std::string_view(ext) : std::string_view{});
     } catch (const std::exception &e) {
       out.nodes[node].status = "parse_error";
       missing(utf8(file) + ": " + e.what());
@@ -3737,7 +3744,7 @@ class Loader {
     }
     out.nodes[node].source = sid;
     out.nodes[node].status = "loaded";
-    if (out.sources[sid].rcs || out.sources[sid].rcp)
+    if (out.sources[sid].rcs || out.sources[sid].rcp || out.sources[sid].fbx)
       return;
     if (scene) {
       for (const auto &w : scene->warnings)
@@ -3890,6 +3897,11 @@ class Loader {
                 ++placed_models;
               }
             require(placed_models != 0, "reference has no model partition");
+          } else if (cs.fbx) {
+            // FBX matrices resolve the native hierarchy only. No converted
+            // partition IDs or NWC base transform are available here.
+            out.nodes[child].placement_supported = false;
+            missing(r.name + ": native FBX scene without NWC placement");
           } else if (cs.rcs || cs.rcp) {
             // A raw scan index has no converted partition base. Preserve the
             // SceneSet placement on the reference without guessing registration.

@@ -1,4 +1,5 @@
 #include <nwd/reader.hpp>
+#include <nwd/fbx.hpp>
 #include <nwd/asset_values.hpp>
 #include <nwd/primitives.hpp>
 #include <nwd/text.hpp>
@@ -180,6 +181,11 @@ static int run(const std::filesystem::path &file) {
     for (const auto &source : project.sources) {
       if (source.nwf)
         inspect_assets(source.nwf->appearance_values);
+      if (source.fbx)
+        std::cout << "FBX " << source.fbx->version << ", nodes "
+                  << source.fbx->nodes.size() << ", meshes "
+                  << source.fbx->meshes.size() << ", materials "
+                  << source.fbx->materials.size() << '\n';
       if (source.rcs)
         std::cout << "RCS indexed points "
                   << source.rcs->index().header.indexed_points << '\n';
