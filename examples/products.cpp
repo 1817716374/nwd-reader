@@ -1,4 +1,5 @@
 #include <nwd/reader.hpp>
+#include <nwd/timeliner.hpp>
 #include <iostream>
 
 static const char *status_name(nwd::ProductStatus status) {
@@ -182,7 +183,29 @@ static int run(const std::filesystem::path &path) {
         }
         const std::string_view name = data.chunks[i].name;
         const auto kind = name.substr(name.rfind('\\') + 1);
+        if (kind == "LcTlTimelinerElement" || kind == "LcTlExternalLinksElement") {
+          const auto &saved = std::get<nwd::SavedItems>(block.value);
+          for (nwd::Id j = 0; j < saved.items.size(); ++j) {
+            if (saved.items[j].type != 60)
+              continue;
+            auto info = nwd::timeliner_source_info(
+                data, static_cast<nwd::Id>(i), j,
+                nwd::TimeLinerProviderProfile::manage_2026);
+            std::cout << "  provider=" << info.provider_id << '\n';
+            for (const auto &f : info.fields)
+              if (f.status == nwd::TimeLinerFieldStatus::resolved)
+                std::cout << "    field role=" << static_cast<int>(f.role)
+                          << " available index=" << f.available << '\n';
+          }
+        }
         if (kind == "LcTlTimelinerElement" || kind == "LcTlTasksElement") {
+          const auto tree =
+              nwd::timeliner_source_tree(data, static_cast<nwd::Id>(i));
+          for (auto r = tree.first_root; r != nwd::none;
+               r = tree.nodes[r].next_sibling)
+            if (tree.nodes[r].item == nwd::none)
+              std::cout << "  generated root for source slot="
+                        << tree.nodes[r].source.index << '\n';
           const auto summaries =
               nwd::timeliner_task_summaries(data, static_cast<nwd::Id>(i));
           for (const auto &row : summaries) {

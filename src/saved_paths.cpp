@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "nwd/timeliner.hpp"
 #include <cmath>
 #include <map>
 namespace nwd {
@@ -684,6 +685,62 @@ legacy_timeliner_links(const ProductData &data, Id task_block,
 namespace {
 constexpr std::string_view tl_root_id = "ROOT-375208E7-EBD5-4FDD-A620-982BA3C05030";
 
+const SavedItems &task_items(const ProductData &data, Id task_block) {
+  using detail::require;
+  require(data.blocks.size() == data.chunks.size() && task_block < data.blocks.size(),
+          "TimeLiner task block ID");
+  const auto &block = data.blocks[task_block];
+  const auto *saved = std::get_if<SavedItems>(&block.value);
+  const bool legacy = tl_element(data, task_block) == "LcTlTasksElement";
+  require(block.status == ProductStatus::decoded && saved &&
+              (legacy || tl_element(data, task_block) == "LcTlTimelinerElement") &&
+              bool(saved->legacy_timeliner) == legacy,
+          "expected decoded TimeLiner task block");
+  return *saved;
+}
+struct TaskRows {
+  std::vector<LegacyTimeLinerTaskLinks> links;
+  std::vector<Id> row;
+  Id count = 0;
+};
+TaskRows task_rows(const ProductData &data, Id task_block, const SavedItems &saved,
+                   uint64_t max_items) {
+  using detail::require;
+  TaskRows rows;
+  auto &[links, row, count] = rows;
+  const bool legacy = bool(saved.legacy_timeliner);
+  const auto &items = saved.items;
+  require(items.size() < none && items.size() <= max_items,
+          "TimeLiner task item limit");
+  if (legacy)
+    links = legacy_timeliner_links(data, task_block, max_items);
+
+  // Keep compact task rows even when definitions and folders dominate.
+  row.resize(items.size(), none);
+  for (Id i = 0; i < items.size(); ++i) {
+    const auto &item = items[i];
+    require(item.complete && (item.parent == none || item.parent < i),
+            "invalid TimeLiner item order");
+    if (item.type == 61) {
+      require(std::holds_alternative<TimeLinerTask>(item.timeliner),
+              "expected TimeLiner task");
+      row[i] = count++;
+    } else
+      require(!legacy && (item.parent == none || row[item.parent] == none),
+              "non-task child in TimeLiner task hierarchy");
+  }
+  return rows;
+}
+bool legacy_marker(const SavedItem &item, const TimeLinerTask &t) {
+  return item.name == "LcTlLinkRoot" && t.synchronization_id == "LcTlLinkRoot";
+}
+bool named_source(const ProductData &data, const LegacyTimeLinerLink &source) {
+  const auto &table = std::get<SavedItems>(data.blocks[source.block].value);
+  const auto &entry = table.items[source.index];
+  detail::require(entry.complete && entry.type == 60, "invalid TimeLiner source row");
+  return !entry.name_is_null && !entry.name.empty() && entry.name.front() != '\0';
+}
+
 void merge_dates(TimeLinerDateRange &parent, const TimeLinerDateRange &child) {
   if (child.start && (!parent.start || *child.start < *parent.start))
     parent.start = child.start;
@@ -704,37 +761,11 @@ bool TimeLinerTask::is_data_source_root() const noexcept {
 std::vector<TimeLinerTaskSummary>
 timeliner_task_summaries(const ProductData &data, Id task_block,
                          uint64_t max_items) {
-  using detail::require;
   using Status = LegacyTimeLinerLinkStatus;
-  require(data.blocks.size() == data.chunks.size() && task_block < data.blocks.size(),
-          "TimeLiner summary block ID");
-  const auto &block = data.blocks[task_block];
-  const auto *saved = std::get_if<SavedItems>(&block.value);
-  const bool legacy = tl_element(data, task_block) == "LcTlTasksElement";
-  require(block.status == ProductStatus::decoded && saved &&
-              (legacy || tl_element(data, task_block) == "LcTlTimelinerElement") &&
-              bool(saved->legacy_timeliner) == legacy,
-          "expected decoded TimeLiner task block");
+  const auto *saved = &task_items(data, task_block);
   const auto &items = saved->items;
-  require(items.size() < none && items.size() <= max_items,
-          "TimeLiner summary item limit");
-  std::vector<LegacyTimeLinerTaskLinks> links;
-  if (legacy)
-    links = legacy_timeliner_links(data, task_block, max_items);
-
-  // Keep compact task rows even when definitions and folders dominate.
-  std::vector<Id> row(items.size(), none);
-  Id count = 0;
-  for (Id i = 0; i < items.size(); ++i) {
-    const auto &item = items[i];
-    require(item.complete && (item.parent == none || item.parent < i),
-            "invalid TimeLiner item order");
-    if (item.type == 61)
-      row[i] = count++;
-    else
-      require(!legacy && (item.parent == none || row[item.parent] == none),
-              "non-task child in TimeLiner task hierarchy");
-  }
+  const bool legacy = bool(saved->legacy_timeliner);
+  auto [links, row, count] = task_rows(data, task_block, *saved, max_items);
   std::vector<TimeLinerTaskSummary> out(count);
   struct Edges {
     Id parent = none, first = none, next = none;
@@ -787,16 +818,12 @@ timeliner_task_summaries(const ProductData &data, Id task_block,
     bool root = t.is_data_source_root();
     if (legacy) {
       const auto &source = links[id].data_source;
-      const bool marker = items[id].name == "LcTlLinkRoot" &&
-                          t.synchronization_id == "LcTlLinkRoot";
+      const bool marker = legacy_marker(items[id], t);
       v.unlinked_root = marker && source.status == Status::absent;
       root = false;
       if (source.status == Status::resolved) {
-        const auto &table = std::get<SavedItems>(data.blocks[source.block].value);
-        const auto &name = table.items[source.index].name;
         root = (marker || t.synchronization_id == tl_root_id) &&
-               !table.items[source.index].name_is_null && !name.empty() &&
-               name.front() != '\0';
+               named_source(data, source);
         v.unlinked_root = marker && !root;
         if (v.source_root != none && !t.synchronization_id.empty())
           v.source_conflict = links[v.source_root].data_source.index != source.index;
@@ -856,6 +883,267 @@ timeliner_task_summaries(const ProductData &data, Id task_block,
   }
   return out;
 }
+namespace {
+using TlNames = std::map<std::string_view, Id, std::less<>>;
+void tl_add_name(TlNames &names, std::string_view name, Id index) {
+  if (name.empty() || name.front() == '\0')
+    return;
+  auto [it, inserted] = names.try_emplace(name, index);
+  if (!inserted)
+    it->second = none;
+}
+
+std::string_view tl_alias(std::string_view id, TimeLinerProviderProfile profile) {
+  if (id == "Autodesk.Navisworks.Timeliner.PrimaverP6")
+    return "TimelinerDataSource_P6WebServices.Navisworks";
+  if (id == "Autodesk.Navisworks.Timeliner.PrimaverP6.V7")
+    return "TimelinerDataSource_P6WebServices7.Navisworks";
+  if (profile == TimeLinerProviderProfile::freedom_2013) {
+    if (id == "Autodesk.Navisworks.Timeliner.PrimaverP6.V8")
+      return "TimelinerDataSource_P6WebServices8.Navisworks";
+    if (id == "NWTLPrimevaraPM")
+      return "TimelinerDataSource_PrimaveraPM.Navisworks";
+    if (id == "MSProjectMPX")
+      return "TimelinerDataSource_MSProjectMPX.Navisworks";
+    if (id == "NwTlCSV")
+      return "TimelinerDataSource_CSV.Navisworks";
+  } else if (id == "Autodesk.Navisworks.Timeliner.PrimaverP6.V82") {
+    return "TimelinerDataSource_P6WebServices82.Navisworks";
+  }
+  return {};
+}
+} // namespace
+
+TimeLinerSourceInfo timeliner_source_info(const ProductData &data, Id block,
+                                         Id item, TimeLinerProviderProfile profile,
+                                         uint64_t max_fields) {
+  using detail::require;
+  using Status = TimeLinerFieldStatus;
+  require(profile == TimeLinerProviderProfile::freedom_2013 ||
+              profile == TimeLinerProviderProfile::manage_2026,
+          "invalid TimeLiner provider profile");
+  require(data.blocks.size() == data.chunks.size() && block < data.blocks.size(),
+          "TimeLiner source block ID");
+  const auto &b = data.blocks[block];
+  const auto *saved = std::get_if<SavedItems>(&b.value);
+  const auto kind = tl_element(data, block);
+  const bool legacy = kind == "LcTlExternalLinksElement";
+  require(b.status == ProductStatus::decoded && saved &&
+              (legacy || kind == "LcTlTimelinerElement") &&
+              bool(saved->legacy_timeliner) == legacy && item < saved->items.size(),
+          "expected decoded TimeLiner source table");
+  const auto &row = saved->items[item];
+  const auto *v = std::get_if<TimeLinerDataSource>(&row.timeliner);
+  require(v && row.complete && row.type == 60, "expected TimeLiner source");
+  const auto &catalog = v->available_fields;
+  const auto &fixed = v->field_mappings;
+  const auto &user = v->user_fields;
+  constexpr Id roles = static_cast<Id>(TimeLinerFieldRole::user);
+  require(fixed.size() <= roles && catalog.size() < none &&
+              user.size() < none - roles &&
+              uint64_t(catalog.size()) + user.size() + roles <= max_fields,
+          "TimeLiner field limit");
+  TimeLinerSourceInfo out;
+  out.provider_name = v->provider_name;
+  out.provider_id = v->provider_id;
+  const LegacyTimeLinerSource *old = nullptr;
+  if (legacy) {
+    const auto &table = *saved->legacy_timeliner;
+    require(table.sources.size() == saved->items.size(),
+            "TimeLiner source metadata count");
+    old = &table.sources[item];
+    if (v->provider_id == "NWTLProject2000.TimeLinerImpl") {
+      out.migrated_project = true;
+      out.provider_id = "MSProject";
+      out.provider_name = "Microsoft Project 2000";
+      out.provider_version = 1.0;
+    }
+    if (table.module_version.value_or(8) >= 3)
+      out.provider_version = v->provider_version;
+    if (auto alias = tl_alias(out.provider_id, profile); !alias.empty()) {
+      out.provider_id = alias;
+      out.mapped_alias = true;
+    }
+  } else if (data.version >= 224) {
+    out.provider_version = v->provider_version;
+  }
+
+  TlNames ids;
+  for (Id i = 0; i < catalog.size(); ++i)
+    tl_add_name(ids, catalog[i].first, i);
+  out.fields.reserve(roles + user.size());
+  auto add = [&](TimeLinerFieldRole role, Id i, const auto &values, bool present) {
+    auto &f = out.fields.emplace_back();
+    f.role = role;
+    if (!present)
+      return;
+    require(i < values.size(), "incomplete TimeLiner field mapping");
+    f.slot = i;
+    const auto &[id, name] = values[i];
+    const auto match = ids.find(id);
+    if (id.empty() || id.front() == '\0')
+      f.status = Status::undefined;
+    else if (catalog.empty())
+      f.status = Status::no_catalog;
+    else if (match == ids.end())
+      f.status = Status::missing;
+    else if (match->second == none)
+      f.status = Status::ambiguous;
+    else {
+      f.status = Status::resolved;
+      f.available = match->second;
+      f.name_differs = catalog[f.available].second != name;
+    }
+  };
+  for (Id i = 0; i < roles; ++i) {
+    const bool present = old ? i < old->mapping_present.size() &&
+                                   old->mapping_present[i]
+                             : i < fixed.size();
+    add(static_cast<TimeLinerFieldRole>(i), i, fixed, present);
+  }
+  for (Id i = 0; i < user.size(); ++i)
+    add(TimeLinerFieldRole::user, i, user, true);
+  return out;
+}
+
+TimeLinerSourceTree timeliner_source_tree(const ProductData &data, Id block,
+                                          uint64_t max_items) {
+  using detail::require;
+  using Status = LegacyTimeLinerLinkStatus;
+  const auto &saved = task_items(data, block);
+  const auto &items = saved.items;
+  const bool legacy = bool(saved.legacy_timeliner);
+  auto [links, row, count] = task_rows(data, block, saved, max_items);
+  TimeLinerSourceTree tree;
+  auto &nodes = tree.nodes;
+  nodes.resize(count);
+  TlNames names;
+  if (!legacy)
+    for (Id i = 0; i < items.size(); ++i)
+      if (items[i].type == 60 && !items[i].name_is_null)
+        tl_add_name(names, items[i].name, i);
+  std::map<Id, Id> roots;
+  for (Id i = 0; i < items.size(); ++i) {
+    if (row[i] == none)
+      continue;
+    auto &n = nodes[row[i]];
+    n.item = i;
+    const auto &v = items[i];
+    const auto &t = std::get<TimeLinerTask>(v.timeliner);
+    if (!legacy) {
+      if (v.parent != none && row[v.parent] != none) {
+        n.parent = row[v.parent];
+        n.stored_parent = Status::resolved;
+      }
+      if (!t.data_source_is_null && !t.data_source.empty() &&
+          t.data_source.front() != '\0') {
+        n.name_candidate = true;
+        const auto found = names.find(t.data_source);
+        if (found == names.end())
+          n.source = {Status::missing, block};
+        else if (found->second == none)
+          n.source = {Status::ambiguous, block};
+        else
+          n.source = {Status::resolved, block, found->second};
+      }
+      if (t.is_data_source_root())
+        n.source_root = row[i];
+      continue;
+    }
+    n.stored_parent = links[i].parent.status;
+    if (n.stored_parent == Status::resolved)
+      n.parent = links[i].parent.index;
+    n.source = links[i].data_source;
+    const bool marker = legacy_marker(v, t);
+    n.linked = n.source.status == Status::resolved &&
+               !t.synchronization_id.empty() &&
+               t.synchronization_id.front() != '\0' && named_source(data, n.source);
+    n.unlinked_root = marker && !n.linked &&
+                      (n.source.status == Status::absent ||
+                       n.source.status == Status::resolved);
+    if (n.linked && (marker || t.synchronization_id == tl_root_id)) {
+      n.source_root = i;
+      if (n.stored_parent == Status::absent) {
+        auto [it, inserted] = roots.try_emplace(n.source.index, i);
+        if (!inserted)
+          n.duplicate_root = nodes[it->second].duplicate_root = true;
+      }
+    }
+  }
+
+  // Retain existing sibling order, including forward parent references.
+  std::vector<Id> tail(count, none);
+  Id last_root = none;
+  auto append = [&](Id i, Id parent) {
+    Id &last = parent == none ? last_root : tail[parent];
+    if (last != none)
+      nodes[last].next_sibling = i;
+    else if (parent == none)
+      tree.first_root = i;
+    else
+      nodes[parent].first_child = i;
+    nodes[i].parent = parent;
+    last = i;
+  };
+  for (Id i = 0; i < count; ++i)
+    if (nodes[i].parent != none)
+      append(i, nodes[i].parent);
+
+  // A single scoped legacy table supplies the source slots. Never collapse
+  // distinct slots with identical labels. Moved tasks follow saved children.
+  for (Id i = 0; i < count; ++i) {
+    if (nodes[i].parent != none)
+      continue;
+    if (!legacy || !nodes[i].linked || nodes[i].source_root != none ||
+        nodes[i].stored_parent != Status::absent) {
+      append(i, none);
+      continue;
+    }
+    const auto source = nodes[i].source;
+    const Id next = static_cast<Id>(nodes.size());
+    auto [it, inserted] = roots.try_emplace(source.index, next);
+    if (inserted) {
+      require(next < max_items && next < none - 1, "TimeLiner generated root limit");
+      auto &root = nodes.emplace_back();
+      root.source = source;
+      root.linked = true;
+      root.source_root = next;
+      tail.push_back(none);
+      append(next, none);
+    }
+    append(i, it->second);
+  }
+
+  // Walk the projected forest without recursion. An unlinked subtree loses
+  // synchronization first, so its nested markers keep their names and sources.
+  for (Id i = tree.first_root; i != none;) {
+    auto &n = nodes[i];
+    const auto *p = n.parent == none ? nullptr : &nodes[n.parent];
+    const Id ancestor = p ? p->source_root : none;
+    if (legacy && (n.unlinked_root || (p && p->clears_sync && !p->clears_name))) {
+      n.clears_sync = true;
+      n.source_root = none;
+    } else if (legacy && ancestor != none && n.item != none &&
+               (n.source_root == i ||
+                std::get<TimeLinerTask>(items[n.item].timeliner)
+                        .synchronization_id == tl_root_id)) {
+      n.clears_sync = n.clears_source = n.clears_name = true;
+      n.source_root = ancestor;
+    } else if (n.source_root == none) {
+      n.source_root = ancestor;
+    }
+    if (n.first_child != none) {
+      i = n.first_child;
+    } else {
+      while (i != none && nodes[i].next_sibling == none)
+        i = nodes[i].parent;
+      if (i != none)
+        i = nodes[i].next_sibling;
+    }
+  }
+  return tree;
+}
+
 struct SavedReferenceIndex::Impl {
   std::vector<SavedReference> rows;
   std::vector<std::vector<SavedItemLocation>> groups;

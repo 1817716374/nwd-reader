@@ -851,6 +851,20 @@ For a fully decoded type-61 task, `saved.timeliner_schedule(item_id)` returns th
 
 Pass a legacy task type or default status block ID to `legacy_timeliner_appearance_links(products, block_id)`. Rows follow the stored state order. The default status has `nwd::none` for both `task_type` and `state`. Only mode 3 references a local appearance table. Use `appearance.block` and `appearance.index` when the link is `resolved`. Legacy `normalized()` divides each RGB component by 255. For both TimeLiner appearance formats, `transparency()` returns the stored transparency. The historical `opacity` field retains that same raw value.
 
+**数据源与字段映射 / Data sources and field mappings**
+
+包含 `<nwd/timeliner.hpp>` 后，调用 `timeliner_source_info(products, block, item, profile)` 读取类型 60 的数据源。旧外部链接表可按 `TimeLinerProviderProfile::freedom_2013` 或 `manage_2026` 查询已知的提供程序别名。调用方选择目标版本。未知标识和现代记录保持原值。原始提供程序、项目、同步时间与 CSV 设置可在 `TimeLinerDataSource` 中查看。
+
+Include `<nwd/timeliner.hpp>` and call `timeliner_source_info(products, block, item, profile)` for a type 60 data source. Choose `TimeLinerProviderProfile::freedom_2013` or `manage_2026` for known legacy provider aliases. Unknown IDs and modern records pass through unchanged. The original provider, project, synchronization time and CSV settings remain in `TimeLinerDataSource`.
+
+`fields` 先列出十个标准字段，再列出用户字段。`slot` 指向原记录中的 `field_mappings` 或 `user_fields`。仅当字段 ID 唯一匹配时，`available` 才指向 `available_fields`。`name_differs` 提示显示名不同。状态区分版本未保存、空 ID、缺少字段表、未匹配和多重匹配。
+
+`fields` lists ten standard roles followed by user fields. `slot` indexes the original `field_mappings` or `user_fields`. Only a unique ID match sets `available` to an index in `available_fields`. `name_differs` reports a differing label. Other statuses distinguish absent slots, empty IDs, unavailable catalogs, missing IDs and duplicate IDs.
+
+`timeliner_source_tree(products, block)` 返回独立任务树。通过 `first_root`、`first_child`、`next_sibling` 遍历 `nodes`。树内链接均为节点下标。`item` 对应原保存项，补建的根使用 `nwd::none`。旧任务按同一源表内的槽位分组，保留已有子项顺序。`clears_sync`、`clears_name`、`clears_source` 标记转换时应清空的值。无法确认的父链接保留 `stored_parent` 状态。现代任务只按块内名称列出数据源候选。
+
+`timeliner_source_tree(products, block)` returns a separate task forest. Traverse `nodes` via `first_root`, `first_child` and `next_sibling`. Tree links are node indices. `item` identifies the saved item or equals `nwd::none` for a generated root. Legacy grouping uses source table slots and preserves existing child order. `clears_sync`, `clears_name` and `clears_source` describe conversion effects. Unresolved parent edges retain their `stored_parent` status. Modern source names give block-local candidates only.
+
 **任务树汇总 / Task hierarchy summaries**
 
 把已解码的 `LcTlTimelinerElement` 或 `LcTlTasksElement` 块号传给 `timeliner_task_summaries`。返回值按文件顺序只列任务。`item`、`parent` 和 `source_root` 都是该块 `SavedItems::items` 的下标。`child_count` 只计直接子任务。旧表中缺失、重名或成环的父项会保留 `parent_status`，汇总时跳过这些边。`source_root` 指向最近的数据源根任务，`source_conflict` 表示显式数据源与上层根不一致。此查询保留文件树，不添加运行时生成的父项。
