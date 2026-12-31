@@ -290,4 +290,118 @@ std::array<float, 3> PrimitiveView::position(Id slot) const {
   const size_t offset = size_t(positions_[slot]) * 3;
   return {xyz_[offset], xyz_[offset + 1], xyz_[offset + 2]};
 }
+AttributeArray replay_uv_encoding(std::span<const std::array<float, 2>> slots,
+                                  const GeometryCompression &compression,
+                                  const Options &opts) {
+  const size_t n = slots.size();
+  const bool table = (compression.flags & 8) != 0;
+  const uint8_t precision = compression.texture_coordinate_precision;
+  // Include the index array, unique codes, output words and hash table.
+  require(n <= opts.max_objects &&
+              n <= opts.max_decoded_chunk / (table ? 96 : 12) &&
+              n <= std::numeric_limits<int32_t>::max(),
+          "UV replay resource limit");
+  AttributeArray a;
+  a.type = 61;
+  a.bits = 32;
+  a.raw = true;
+  if (!n)
+    return a;
+  if (table && precision && precision <= 23) {
+    const size_t savings = n * (96 - 2 * precision);
+    require(savings <= std::numeric_limits<int32_t>::max(),
+            "UV replay size overflow");
+    a.raw = savings <= 160;
+  }
+  auto &bounds = a.quantization_bounds;
+  if (!a.raw)
+    bounds = {slots[0][0], slots[0][1], slots[0][0], slots[0][1]};
+  for (auto uv : slots)
+    for (unsigned j = 0; j < 2; ++j) {
+      require(std::isfinite(uv[j]), "nonfinite UV replay input");
+      if (!a.raw) {
+        bounds[j] = std::min(bounds[j], uv[j]);
+        bounds[j + 2] = std::max(bounds[j + 2], uv[j]);
+      }
+    }
+  a.indices.resize(n);
+  if (!table) {
+    a.palette_count = static_cast<uint32_t>(n);
+    a.packed_palette.resize(n * 8);
+    std::memcpy(a.packed_palette.data(), slots.data(), n * 8);
+    for (size_t i = 0; i < n; ++i)
+      a.indices[i] = static_cast<int32_t>(i);
+    return a;
+  }
+  const uint32_t mask = a.raw ? 0 : (1u << precision) - 1;
+  // The width test uses the low word, while scaling uses the full mask.
+  const uint16_t limit = static_cast<uint16_t>(mask);
+  std::array<float, 2> scale{};
+  if (!a.raw)
+    for (unsigned j = 0; j < 2; ++j) {
+      float extent = bounds[j + 2] - bounds[j];
+      require(std::isfinite(extent), "UV replay extent overflow");
+      if (extent >= 1e-20)
+        scale[j] = static_cast<float>(mask) / extent;
+    }
+  // Assign IDs in first-use order before collapsing endpoint components.
+  using Pair = std::array<uint32_t, 2>;
+  std::vector<Pair> palette;
+  palette.reserve(n);
+  std::unordered_map<uint64_t, int32_t> lookup;
+  lookup.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    Pair codes{};
+    for (unsigned j = 0; j < 2; ++j) {
+      if (a.raw) {
+        codes[j] = std::bit_cast<uint32_t>(slots[i][j]);
+        continue;
+      }
+      uint32_t q = static_cast<uint32_t>((slots[i][j] - bounds[j]) * scale[j]);
+      auto &width = a.component_bits[j];
+      if (q && q < limit)
+        width = precision;
+      else if (q == limit && !width)
+        width = 1;
+      codes[j] = q;
+    }
+    auto [it, fresh] = lookup.try_emplace(std::bit_cast<uint64_t>(codes),
+                                          static_cast<int32_t>(palette.size()));
+    if (fresh)
+      palette.push_back(codes);
+    a.indices[i] = it->second;
+  }
+  a.palette_count = static_cast<uint32_t>(palette.size());
+  if (a.raw) {
+    a.packed_palette.resize(palette.size() * 8);
+    std::memcpy(a.packed_palette.data(), palette.data(), palette.size() * 8);
+    return a;
+  }
+  const unsigned stride = a.component_bits[0] + a.component_bits[1];
+  a.packed_palette.resize(4 * ((palette.size() * stride + 31) / 32));
+  size_t offset = 0;
+  uint64_t pending = 0;
+  unsigned used = 0;
+  auto emit = [&](uint32_t word) {
+    std::memcpy(a.packed_palette.data() + offset, &word, 4);
+    offset += 4;
+  };
+  for (const auto &pair : palette)
+    for (unsigned j = 0; j < 2; ++j) {
+      unsigned width = a.component_bits[j];
+      if (!width)
+        continue;
+      auto value = width == 1 ? uint32_t(pair[j] != 0) : pair[j];
+      require(value <= mask, "UV replay code overflow");
+      pending = (pending << width) | value;
+      used += width;
+      if (used >= 32) {
+        used -= 32;
+        emit(static_cast<uint32_t>(pending >> used));
+      }
+    }
+  if (used)
+    emit(static_cast<uint32_t>(pending << (32 - used)));
+  return a;
+}
 } // namespace nwd

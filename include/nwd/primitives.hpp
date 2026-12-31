@@ -242,4 +242,11 @@ struct FragmentView {
 // Absent paths and geometry references keep none. Invalid stored IDs throw.
 FragmentView fragment_view(const Project &, Id node, Id instance);
 FragmentView fragment_view(Project &&, Id, Id) = delete;
+// Reconstruct one type-61 attribute from finite, geometry-local UV slots.
+// The compression settings select direct floats, a float palette or a
+// packed palette. For another pass, decode each slot with attribute_value().
+AttributeArray replay_uv_encoding(std::span<const std::array<float, 2>> slots,
+                                  const GeometryCompression &,
+                                  const Options & = {});
+
 } // namespace nwd

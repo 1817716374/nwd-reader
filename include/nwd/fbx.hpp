@@ -237,4 +237,34 @@ match_fbx_partition(const FbxData &, const Model &, const ModelIndex &,
                     Id partition_path,
                     const std::array<double, 16> &fbx_world_to_model,
                     double tolerance, const Options & = {});
+
+// Compare complete converted triangle occurrences with native UV layers.
+// Passes count simulated encode/decode cycles, never a file save history.
+struct FbxUvCandidate {
+  enum class Mapping { direct, flip_v, swap_flip_u }; // (u,v), (u,1-v), (v,1-u)
+  Id layer;                                           // mesh.uvs index
+  Mapping mapping;
+  uint32_t passes;
+};
+struct FbxUvComparison {
+  enum class Status {
+    no_target,
+    no_source,
+    incomplete,
+    unmatched,
+    matched,
+    ambiguous
+  };
+  Id node, instance;
+  Status status = Status::incomplete;
+  std::vector<FbxUvCandidate> candidates;
+};
+// Pass the unmodified results of match_fbx_partition for this source and model.
+// One entry per instance with at least one matched face. Use the model's
+// compression record or supply explicit settings for a candidate conversion.
+std::vector<FbxUvComparison> compare_fbx_uvs(const FbxData &, const Model &,
+                                             std::span<const FbxConvertedNode>,
+                                             const GeometryCompression &,
+                                             uint32_t max_passes,
+                                             const Options & = {});
 } // namespace nwd

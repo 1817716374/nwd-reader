@@ -617,4 +617,190 @@ match_fbx_partition(const FbxData &fbx, const Model &m, const ModelIndex &index,
   }
   return result;
 }
+
+std::vector<FbxUvComparison>
+compare_fbx_uvs(const FbxData &fbx, const Model &m,
+                std::span<const FbxConvertedNode> links,
+                const GeometryCompression &compression, uint32_t max_passes,
+                const Options &opts) {
+  using detail::require;
+  using Status = FbxUvComparison::Status;
+  using Mapping = FbxUvCandidate::Mapping;
+  using Uv = std::array<float, 2>;
+  require(links.size() == fbx.nodes.size() && links.size() < none && max_passes,
+          "invalid FBX UV comparison");
+  Budget budget{opts.max_objects, opts.max_decoded_chunk};
+  auto work = [&](uint64_t n) {
+    require(n <= budget.count, "FBX UV comparison work limit");
+    budget.count -= n;
+  };
+  struct Link {
+    Id instance, triangle, node, face;
+    uint8_t first;
+  };
+  size_t count = 0;
+  work(links.size());
+  for (const auto &part : links) {
+    work(part.faces.size());
+    require(part.faces.size() < none, "FBX UV face limit");
+    for (const auto &face : part.faces)
+      count += face.status == FbxConvertedFace::Status::matched;
+  }
+  std::vector<Link> order;
+  budget.reserve(order, count);
+  for (Id node = 0; node < links.size(); ++node) {
+    const auto &part = links[node];
+    for (Id i = 0; i < part.faces.size(); ++i) {
+      const auto &f = part.faces[i];
+      if (f.status != FbxConvertedFace::Status::matched)
+        continue;
+      require(part.path != none && f.instance < m.instances.size() &&
+                  m.instances[f.instance].path == part.path &&
+                  f.first_corner < 3,
+              "invalid FBX UV occurrence");
+      order.push_back({f.instance, f.triangle, node, i, f.first_corner});
+    }
+  }
+  std::sort(order.begin(), order.end(), [](const Link &a, const Link &b) {
+    return a.instance == b.instance ? a.triangle < b.triangle
+                                    : a.instance < b.instance;
+  });
+  size_t groups = 0;
+  for (size_t i = 0; i < count; ++i)
+    groups += !i || order[i - 1].instance != order[i].instance;
+  std::vector<FbxUvComparison> result;
+  budget.reserve(result, groups);
+  for (size_t start = 0, end = 0; start < count; start = end) {
+    const Id id = order[start].instance, node = order[start].node;
+    end = start + 1;
+    while (end < count && order[end].instance == id)
+      ++end;
+    const auto &mesh = fbx.meshes.at(fbx.nodes[node].mesh);
+    const auto &ins = m.instances[id];
+    const auto &geo = m.geometries.at(
+        m.geometry_references.at(ins.geometry_reference).geometry);
+    require(geo.type == 94 && links[node].faces.size() == mesh.faces.size(),
+            "invalid FBX UV mesh");
+    work(geo.coordinate_indices.size());
+    work(geo.strip_lengths.size());
+    work(geo.strip_indices.size());
+    work(geo.attributes.size());
+    PrimitiveView view(geo);
+    for (size_t i = start; i < end; ++i)
+      require(order[i].node == node && order[i].triangle < view.size() &&
+                  (i == start || order[i - 1].triangle != order[i].triangle),
+              "invalid FBX UV triangle");
+    auto &row = result.emplace_back();
+    row.node = node;
+    row.instance = id;
+    auto *target = view.uv();
+    if (!target) {
+      row.status = Status::no_target;
+      continue;
+    }
+    if (mesh.uvs.empty()) {
+      row.status = Status::no_source;
+      continue;
+    }
+    const size_t n = target->indices.size();
+    if (end - start != view.size() || n != view.coordinate_indices().size() ||
+        !n)
+      continue;
+    // Map every corner to an actual occurrence slot. A seam at a reused
+    // slot must agree for the candidate layer and orientation.
+    work(view.size());
+    std::vector<std::array<Id, 3>> slots;
+    budget.reserve(slots, view.size());
+    view.visit([&](const PrimitiveElement &e) {
+      const auto &link = order[start + e.ordinal];
+      const auto &face = mesh.faces[link.face];
+      require(face.count == 3 && face.first <= mesh.corners.size() &&
+                  mesh.corners.size() - face.first >= 3,
+              "invalid FBX UV face");
+      auto &tri = slots.emplace_back();
+      for (unsigned k = 0; k < 3; ++k)
+        tri[k] = e.slots[(link.first + k) % 3];
+    });
+    std::vector<Uv> values;
+    budget.reserve(values, n);
+    values.resize(n);
+    std::vector<uint8_t> seen;
+    budget.reserve(seen, n);
+    seen.resize(n);
+    require(mesh.uvs.size() < none, "FBX UV layer limit");
+    work(mesh.uvs.size());
+    bool covered = false;
+    for (Id layer = 0; layer < mesh.uvs.size(); ++layer) {
+      const auto &src = mesh.uvs[layer];
+      if (src.indices.size() != mesh.corners.size())
+        continue;
+      for (auto mode :
+           {Mapping::direct, Mapping::flip_v, Mapping::swap_flip_u}) {
+        work(3 * slots.size() + n);
+        std::fill(seen.begin(), seen.end(), 0);
+        bool valid = true;
+        size_t filled = 0;
+        for (size_t i = 0; i < slots.size() && valid; ++i) {
+          auto base = mesh.faces[order[start + i].face].first;
+          for (unsigned k = 0; k < 3; ++k) {
+            const Id index = src.indices[base + k];
+            if (index >= src.values.size()) {
+              valid = false;
+              break;
+            }
+            auto [u, v] = src.values[index];
+            if (mode == Mapping::swap_flip_u)
+              std::swap(u, v);
+            if (mode != Mapping::direct)
+              v = 1.0 - v;
+            if (!(std::abs(u) <= std::numeric_limits<float>::max() &&
+                  std::abs(v) <= std::numeric_limits<float>::max())) {
+              valid = false;
+              break;
+            }
+            const Uv uv{static_cast<float>(u), static_cast<float>(v)};
+            const Id slot = slots[i][k];
+            if (seen[slot] && values[slot] != uv) {
+              valid = false;
+              break;
+            }
+            filled += !seen[slot];
+            seen[slot] = 1;
+            values[slot] = uv;
+          }
+        }
+        if (!valid || filled != n)
+          continue;
+        covered = true;
+        for (uint32_t pass = 0; pass < max_passes; ++pass) {
+          work(n);
+          Options remaining = opts;
+          remaining.max_decoded_chunk = budget.bytes_left;
+          auto a = replay_uv_encoding(values, compression, remaining);
+          if (a.raw == target->raw &&
+              a.palette_count == target->palette_count &&
+              a.component_bits == target->component_bits &&
+              a.quantization_bounds == target->quantization_bounds &&
+              a.indices == target->indices &&
+              a.packed_palette == target->packed_palette) {
+            constexpr auto cost = 2 * sizeof(FbxUvCandidate);
+            require(budget.bytes_left >= cost, "FBX UV candidate limit");
+            budget.bytes_left -= cost;
+            row.candidates.push_back({layer, mode, pass + 1});
+          }
+          if (pass + 1 < max_passes && !a.raw)
+            for (size_t slot = 0; slot < n; ++slot) {
+              auto uv = attribute_value(a, slot);
+              values[slot] = {uv[0], uv[1]};
+            }
+        }
+      }
+    }
+    if (covered)
+      row.status = row.candidates.empty()       ? Status::unmatched
+                   : row.candidates.size() == 1 ? Status::matched
+                                                : Status::ambiguous;
+  }
+  return result;
+}
 } // namespace nwd
