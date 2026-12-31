@@ -180,6 +180,12 @@ static int run(const std::filesystem::path &file) {
     for (const auto &source : project.sources) {
       if (source.nwf)
         inspect_assets(source.nwf->appearance_values);
+      if (source.rcs)
+        std::cout << "RCS indexed points "
+                  << source.rcs->index().header.indexed_points << '\n';
+      if (source.rcp)
+        std::cout << "RCP scan records "
+                  << source.rcp->external_rcs_files().size() << '\n';
       if (!source.scene)
         continue;
       const auto &scene = *source.scene;

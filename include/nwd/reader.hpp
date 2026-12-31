@@ -5519,6 +5519,10 @@ struct ProjectSource {
   std::shared_ptr<const NwfData> nwf;
   std::shared_ptr<const ProductData> products;
   std::shared_ptr<const StudioData> studio; // NWF external 3DS, version is 0
+  // Direct point cloud sources have version 0 and no Scene or NwfData.
+  // Use node.source for the shared index, node.reference for the occurrence.
+  std::shared_ptr<const RcsReader> rcs;
+  std::shared_ptr<const RcpProjectReader> rcp;
 };
 enum class NwfOverrideProfile { native2013, native2017, native2026 };
 struct NwfRootState {

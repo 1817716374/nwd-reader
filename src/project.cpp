@@ -1081,6 +1081,36 @@ class Loader {
       }
     }
   }
+  const RcpCacheEntry &open_rcp(const std::filesystem::path &file) {
+    auto [it, inserted] = external_rcp_cache.try_emplace(key(file));
+    if (inserted) {
+      try {
+        RcpProjectOptions nested;
+        nested.search_paths = options.search_paths;
+        for (const auto &[saved, local] : options.remaps)
+          nested.remaps.push_back({saved, local});
+        nested.max_rcs_voxels = options.max_external_rcs_voxels;
+        nested.max_runtime_records = options.max_external_rcp_runtime_records;
+        it->second.reader = std::make_shared<const RcpProjectReader>(
+            file, std::move(nested));
+      } catch (const std::exception &e) {
+        it->second.diagnostic = e.what();
+      }
+    }
+    return it->second;
+  }
+  const RcsCacheEntry &open_rcs(const std::filesystem::path &file) {
+    auto [it, inserted] = external_rcs_cache.try_emplace(key(file));
+    if (inserted) {
+      try {
+        it->second.reader = std::make_shared<const RcsReader>(
+            file, options.max_external_rcs_voxels);
+      } catch (const std::exception &e) {
+        it->second.diagnostic = e.what();
+      }
+    }
+    return it->second;
+  }
   void external_file(Id sid, Id mid, Id gid, ModelRecord where,
                      const ExternalGeometry *external) {
     const auto &source = out.sources[sid];
@@ -1129,25 +1159,11 @@ class Loader {
         missing(entry.diagnostic + ": " + external->source_path);
       } else if (is_rcp && external->loader == "lcldrc" &&
                  external->format == "VXL") {
-        auto [it, inserted] = external_rcp_cache.try_emplace(key(reference->file));
-        if (inserted) {
-          try {
-            RcpProjectOptions nested;
-            nested.search_paths = options.search_paths;
-            for (const auto &[saved, local] : options.remaps)
-              nested.remaps.push_back({saved, local});
-            nested.max_rcs_voxels = options.max_external_rcs_voxels;
-            nested.max_runtime_records = options.max_external_rcp_runtime_records;
-            it->second.reader = std::make_shared<const RcpProjectReader>(
-                reference->file, std::move(nested));
-          } catch (const std::exception &e) {
-            it->second.diagnostic = e.what();
-          }
-        }
-        entry.rcp = it->second.reader;
+        const auto &cached = open_rcp(reference->file);
+        entry.rcp = cached.reader;
         if (!entry.rcp) {
           entry.content_status = Status::failed;
-          entry.diagnostic = it->second.diagnostic;
+          entry.diagnostic = cached.diagnostic;
           missing("external RCP could not be indexed: " +
                   external->source_path + ": " + entry.diagnostic);
         } else {
@@ -1163,22 +1179,12 @@ class Loader {
                 external->loader + "/" + external->format + ": " +
                 external->source_path);
       } else {
-        const auto cache_key = key(reference->file);
-        auto [it, inserted] =
-            external_rcs_cache.try_emplace(cache_key);
-        if (inserted) {
-          try {
-            it->second.reader = std::make_shared<const RcsReader>(
-                reference->file, options.max_external_rcs_voxels);
-          } catch (const std::exception &e) {
-            it->second.diagnostic = e.what();
-          }
-        }
-        entry.rcs = it->second.reader;
+        const auto &cached = open_rcs(reference->file);
+        entry.rcs = cached.reader;
         if (!entry.rcs) {
           entry.content_status =
               ExternalGeometryFile::ContentStatus::failed;
-          entry.diagnostic = it->second.diagnostic;
+          entry.diagnostic = cached.diagnostic;
           missing("external RCS could not be indexed: " +
                   external->source_path + ": " + entry.diagnostic);
         } else {
@@ -1281,12 +1287,12 @@ class Loader {
     out.external_geometry_files.push_back(std::move(entry));
   }
   Id source(const std::filesystem::path &file, std::string_view selector,
-            bool studio_reference, bool root) {
+            bool studio_reference, bool root, std::string_view cloud) {
     const auto k = key(file);
     auto &entry = cache[{k, studio_reference}];
     if (entry.first != none) {
-      // A scene stores every model partition in one shared source.
-      if (out.sources[entry.first].scene)
+      // Only an NWF can have separately selected contexts.
+      if (!out.sources[entry.first].nwf)
         return entry.first;
       auto context = selector.empty() ? std::string_view(entry.default_context)
                                       : selector;
@@ -1298,10 +1304,33 @@ class Loader {
     require(out.sources.size() <
                 std::min<uint64_t>(none, options.reader.max_objects),
             "project source limit");
-    if (studio_reference) {
+    if (studio_reference || !cloud.empty()) {
       ProjectSource src;
       src.path = file;
-      studio::load(src, options.reader);
+      if (studio_reference) {
+        studio::load(src, options.reader);
+      } else {
+        require(!root || (selector.empty() && !options.root_sheet_id &&
+                          !options.use_saved_default_sheet),
+                "point clouds have no NWF context or sheet");
+        if (cloud == ".rcs") {
+          const auto &cached = open_rcs(file);
+          require(bool(cached.reader), cached.diagnostic);
+          src.rcs = cached.reader;
+        } else {
+          const auto &cached = open_rcp(file);
+          require(bool(cached.reader), cached.diagnostic);
+          src.rcp = cached.reader;
+          for (const auto &scan : src.rcp->external_rcs_files()) {
+            if (scan.status != RcpExternalRcsStatus::loaded ||
+                scan.scan_guid_matches == false)
+              missing(utf8(file) + ": RCP runtime " +
+                      std::to_string(scan.runtime_index) +
+                      (scan.status != RcpExternalRcsStatus::loaded
+                           ? " unavailable" : " scan GUID mismatch"));
+          }
+        }
+      }
       const auto id = static_cast<Id>(out.sources.size());
       out.sources.push_back(std::move(src));
       inactive_products.emplace_back();
@@ -3674,9 +3703,23 @@ class Loader {
     }
     Id sid;
     try {
+      auto cloud = utf8(file.extension());
+      for (char &c : cloud)
+        if (c >= 'A' && c <= 'Z')
+          c += 'a' - 'A';
+      if (cloud != ".rcs" && cloud != ".rcp")
+        cloud.clear();
+      if (!cloud.empty() &&
+          (!options.resolve_external_geometry || !options.load_external_rcs ||
+           (cloud == ".rcp" && !options.max_external_rcp_runtime_records))) {
+        out.nodes[node].status = "disabled";
+        out.nodes[node].placement_supported = false;
+        missing("point cloud loading disabled: " + utf8(file));
+        return;
+      }
       sid = source(file, depth ? std::string_view(partition)
                                : nwf_context_namespace,
-                   studio_reference, depth == 0);
+                   studio_reference, depth == 0, cloud);
     } catch (const std::exception &e) {
       out.nodes[node].status = "parse_error";
       missing(utf8(file) + ": " + e.what());
@@ -3694,6 +3737,8 @@ class Loader {
     }
     out.nodes[node].source = sid;
     out.nodes[node].status = "loaded";
+    if (out.sources[sid].rcs || out.sources[sid].rcp)
+      return;
     if (scene) {
       for (const auto &w : scene->warnings)
         if (w.find("external geometry descriptors retained; point/mesh "
@@ -3845,6 +3890,11 @@ class Loader {
                 ++placed_models;
               }
             require(placed_models != 0, "reference has no model partition");
+          } else if (cs.rcs || cs.rcp) {
+            // A raw scan index has no converted partition base. Preserve the
+            // SceneSet placement on the reference without guessing registration.
+            out.nodes[child].placement_supported = false;
+            missing(r.name + ": point cloud indexed without NWC placement");
           } else {
             require(bool(cs.nwf), "referenced file has no parsed scene");
             // Saved directions are a model-only override. The transform hint
@@ -4158,7 +4208,7 @@ class Loader {
       const auto &s = out.sources[sid];
       if (s.nwf)
         collect(sid, none, s.nwf->appearance_values);
-      else
+      else if (s.scene)
         for (Id mid = 0; mid < s.scene->models.size(); ++mid)
           collect(sid, mid, s.scene->models[mid]);
     }

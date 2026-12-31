@@ -377,6 +377,16 @@ for (const auto& item : saved.items) { // saved 是 nwd::SavedItems
 
 `animation_enum_name(AnimationEnum, value)` 查询播放起止、停止、变量、定时器和事件触发模式的稳定名称；未知值返回空视图。例如播放起点值2表示 `current_position`，终点值2表示 `specified_time`，须选择对应枚举域。原始数值保持不变。含非空脚本的原生文件验证仍不足，应检查每块状态。
 
+### 直接引用点云 / Direct point cloud references
+
+`load_project()` 可以直接打开 RCS、RCP，也可以在 NWF 引用解析到这两类文件时读取它们。通过 `project.sources.at(node.source)` 访问共享源，先检查 `node.source != nwd::none`。直接点云源的 `version` 为 0，`scene` 和 `nwf` 均为空。使用 `source.rcs->index()` 查看扫描头、版本和体素表，或使用 `source.rcp->external_rcs_files()` 检查每次扫描的加载状态与 GUID 匹配结果。重复引用保留各自的节点和引用序号，共享同一文件的读取器。
+
+`load_project()` accepts RCS and RCP files as inputs and as resolved NWF references. Check `node.source != nwd::none` before accessing `project.sources.at(node.source)`. Direct cloud sources have version 0 and empty `scene` and `nwf` pointers. For RCS, use `source.rcs->index()` for the scan header, version and voxel table. For RCP, use `source.rcp->external_rcs_files()` for each scan's status and GUID comparison. Repeated references retain distinct nodes and reference indices while sharing the reader for the same file.
+
+NWF 中的 `loaded` 表示点云索引可读。原始扫描到工程坐标的变换仍待验证，因此直接引用的 `placement_supported` 和 `Project.complete` 为假。父级 `NwfData::references[node.reference]` 保留保存的单位和变换。点云加载遵守 `resolve_external_geometry`、`load_external_rcs`、`max_external_rcs_voxels` 和 `max_external_rcp_runtime_records`。关闭加载或将 RCP 记录上限设为零时，相应节点的状态为 `disabled`。
+
+For an NWF cloud reference, `loaded` means the index is readable. Scan registration into project space remains unverified, so the direct reference has `placement_supported == false` and the project has `complete == false`. The parent’s `NwfData::references[node.reference]` retains the saved units and transform. Cloud loading honors `resolve_external_geometry`, `load_external_rcs`, `max_external_rcs_voxels` and `max_external_rcp_runtime_records`. Disabling loading or setting the RCP record limit to zero gives the affected nodes status `disabled`.
+
 ### NWF 引用的 3DS 网格 / 3DS mesh references in NWF
 
 `load_project()` 支持由 `lcodp3ds0` 引用、保存了单位与变换覆盖并带关键帧层级的 3DS 文件。通过 `ProjectSource::scene` 读取共享三角网格、实例、材质和 UV，通过 `project_world_matrix()` 取每次引用的米制变换。包含 [nwd/studio.hpp](include/nwd/studio.hpp) 后，可从 `ProjectSource::studio` 读取原始节点编号、材质分组、面标志、平滑组、纹理通道、相机和关键帧。场景使用第一组关键帧。名称保留源文件的字节编码，3DS 光源目前只统计数量。
