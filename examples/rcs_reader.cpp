@@ -48,18 +48,27 @@ int main(int argc, char **argv) {
         const auto timestamps = reader.native_raw_timestamps(i);
         timestamp_count += timestamps.size() / sizeof(double);
       }
-      const auto auxiliary_tables = reader.raw_auxiliary_tables(i);
-      uint64_t auxiliary_items = 0;
-      for (size_t table = 0; table < auxiliary_tables.size(); ++table)
-        auxiliary_items += voxel.auxiliary_counts[table];
       if (voxel.point_count == 0)
         continue;
-      const auto point = reader.point(i, 0);
+      const auto tree = reader.voxel_tree(i);
+      uint64_t branches = 0;
+      for (const auto &level : tree.levels())
+        branches += level.branch_count;
+      // Follow a single path without reading unrelated point records.
+      uint32_t first = nwd::none;
+      tree.visit([&](const nwd::RcsVoxelCell &cell) {
+        if (!cell.node.is_leaf())
+          return nwd::RcsVoxelVisit::descend;
+        first = cell.node.index();
+        return nwd::RcsVoxelVisit::stop;
+      });
+      const auto point = reader.point(i, first);
       const auto normal = nwd::decode_rcs_normal(point.normal);
       const auto rgba = point.color_rgba();
       std::cout << "voxel " << i << ": " << voxel.point_count
-                << " points, " << auxiliary_items
-                << " opaque auxiliary records; first XYZ = " << point.position[0] << ", "
+                << " points, " << branches << " branches in "
+                << tree.levels().size() << " levels, first leaf point "
+                << first << " XYZ = " << point.position[0] << ", "
                 << point.position[1] << ", " << point.position[2]
                 << "; RGBA = " << unsigned(rgba[0]) << ", "
                 << unsigned(rgba[1]) << ", " << unsigned(rgba[2]) << ", "

@@ -672,7 +672,7 @@ struct RcsVoxelDescriptor {
   static constexpr size_t auxiliary_table_count = 24;
   std::array<double, 6> primary_bounds{}; // min XYZ, max XYZ
   std::array<double, 6> secondary_bounds{}; // source values, semantics partial
-  uint32_t unknown_word_60 = 0;
+  uint32_t unknown_word_60 = 0; // saved level count in the voxel tree layout
   uint32_t point_count = 0; // sum of the 32 saved LOD counts
   uint32_t data_span_bytes = 0;
   std::array<uint32_t, auxiliary_table_count> auxiliary_counts{}; // raw table at +0x6c
@@ -831,6 +831,51 @@ std::array<float, 3> decode_rcs_normal(uint16_t normal_index);
 RcsRawPoint decode_rcs_point(std::span<const uint8_t> file,
                              const RcsVoxelDescriptor &voxel,
                              uint32_t point_index);
+// One little-endian word in the per-voxel sparse octree (chunk 1).
+struct RcsVoxelNode {
+  uint32_t raw = 0;
+  constexpr bool is_leaf() const noexcept { return (raw & 0x08000000u) != 0; }
+  constexpr uint8_t child_mask() const noexcept { return uint8_t(raw >> 19); }
+  constexpr uint8_t upper_bits() const noexcept { return uint8_t(raw >> 28); }
+  // Branch: first record in the next level. Leaf: voxel-local point index.
+  constexpr uint32_t index() const noexcept { return raw & 0x7ffffu; }
+};
+struct RcsVoxelLevel {
+  std::span<const uint8_t> bytes;
+  uint32_t branch_count = 0, leaf_count = 0;
+  size_t size() const noexcept { return bytes.size() / 4; }
+  RcsVoxelNode node(uint32_t record) const;
+};
+enum class RcsVoxelVisit { descend, skip_children, stop };
+struct RcsVoxelCell {
+  uint32_t level = 0, record = 0;
+  RcsVoxelNode node;
+  // Subdivision of primary_bounds before point quantization.
+  std::array<double, 6> bounds{};
+};
+using RcsVoxelVisitor = std::function<RcsVoxelVisit(const RcsVoxelCell &)>;
+class RcsVoxelTree {
+  static constexpr size_t capacity = RcsVoxelDescriptor::auxiliary_table_count;
+  std::array<RcsVoxelLevel, capacity> levels_{};
+  std::array<double, 6> bounds_{};
+  uint32_t depth_ = 0, points_ = 0;
+  RcsVoxelTree() = default;
+  friend class RcsReader;
+
+public:
+  // Borrowed views require the source RcsReader or a copy to stay alive.
+  std::span<const RcsVoxelLevel> levels() const noexcept {
+    return {levels_.data(), depth_};
+  }
+  // Octant bits 0, 1, 2 select the upper X, Y, Z half respectively.
+  std::optional<uint32_t> child(uint32_t level, uint32_t record,
+                                uint8_t octant) const;
+  // Linear check of counts, child runs and one-to-one leaf/point identity.
+  void validate() const;
+  // Depth-first, ascending octants. Returns false when stopped by the visitor.
+  // For untrusted input call validate() first to check the entire topology.
+  bool visit(const RcsVoxelVisitor &visitor) const;
+};
 class RcsReader {
   struct Impl;
   std::shared_ptr<const Impl> impl_;
@@ -846,8 +891,13 @@ public:
   std::span<const uint8_t> raw_chunk(uint32_t chunk_index) const;
   // Borrowed bytes remain valid while this reader (or a copy) is alive.
   std::span<const uint8_t> raw_points(uint32_t voxel_index) const;
-  // Borrowed little-endian u32 records from the 24 auxiliary tables in saved
-  // descriptor order. Item semantics are opaque; no table bytes are copied.
+  // Complete prefix of interleaved branch and leaf words before raw_points.
+  std::span<const uint8_t> raw_voxel_tree(uint32_t voxel_index) const;
+  // Constant-space level index. Checks the descriptor layout without scanning
+  // node words. Call validate() on the result for a complete structural check.
+  RcsVoxelTree voxel_tree(uint32_t voxel_index) const;
+  // Legacy slices sized by branch counts alone. These omit part of the prefix
+  // and do not delimit tree levels. Use voxel_tree() for traversal.
   std::array<std::span<const uint8_t>,
              RcsVoxelDescriptor::auxiliary_table_count>
   raw_auxiliary_tables(uint32_t voxel_index) const;

@@ -153,7 +153,7 @@ auto camera_in_target = nwd::transformed_camera(saved_camera, placement);
 
 `Geometry::external` 保存 loader、format、原始路径、Schema 属性、标志和边界。`null_strings` 区分三个源字符串的 NULL 状态。`payload_decoded` 仅表示描述字段已解码；`unparsed_payload` 保留原始载荷，即使字段已解码也不丢弃。共享描述及其属性按源对象复用。
 
-`RcsReader` 以只读内存映射读取 Autodesk RCS 点云。`index()` 提供 chunk 和 voxel 描述；`raw_points(voxel)` 返回借用的 16 字节点记录视图，`raw_auxiliary_tables(voxel)` 一次返回24张辅助表的零拷贝字节视图（每条记录为小端 u32，条目语义保留为不透明数据），`raw_umbrella_octree_levels()` 返回 chunk 3 的32层级、每条72字节的零拷贝记录视图，`raw_timestamps(voxel)` 返回 chunk 13 中与该 voxel 点序对齐的原始 double 字节，`timestamp(voxel, point)` 按需解码单个值；首个计数字段保留在 `index()`，是否匹配点总数也显式提供，时间单位和基准未推定。若 chunk 13 的 payload 短于逐点映射所需长度，`index()` 会报告实际与期望字节数；几何和其它 chunk 仍可读取，严格的 `raw_timestamps()`/`timestamp()` 会明确报错，原始 timestamp chunk 可通过 `raw_chunk()` 取得。`native_raw_timestamps()`/`native_timestamp()` 则按体素点数步进读取；只有完整物理范围存在、没有覆盖其它 chunk 且正好终止于下一块时才开放，越过 chunk 13 的字节数单独报告。chunk 11 的计数和 TLV 字段记录在 `index().other_data_fields` 中索引，`raw_other_data_payload(field)` 零拷贝返回各字段原始字节；`raw_other_data_chunk()` 可取得完整块，`other_data_value(field)` 按需返回识别出的 bool、float、int、double 或 256 字节分类位图。已识别的语义包括强度归一化、最大/最小强度、range-image 尺寸与角度范围、lidar classification 类型位图，以及代码301的陆地扫描分类列表状态（原生语义名 `hasClassificationListInTerrestrialScan`）。目标成员偏移来自 Freedom 2026 运行时，字段名称由原生符号交叉验证。`point(voxel, index)` 解出坐标、四通道原始字节、分类及保留的原始属性字。`rgba` 保留文件字节顺序；`color_rgba()` 按 Freedom 原生输出顺序交换中间两字节。`rgba[3]` 同时是原生 intensity 输出启用时使用的原始强度字节，可通过 `raw_intensity()` 读取。`decode_rcs_normal(point.normal)` 按需把14位法线索引解为单位方向。坐标通过 `primary_bounds` 和保存的量化值返回，不生成渲染几何。读取器接受 RCS 3.x（次版本不低于1）和 4.0 的版本标识；版本门控不等同于覆盖所有版本布局。`RcpReader` 以内存映射索引 RCP ZIP/ZIP64 成员，保留重复项、原始名字节和扩展字段；文件名和中央目录注释保留原始字节，并按 ZIP UTF-8 标志、CRC 校验的 Unicode Path/Comment 扩展和 CP437 回退解码为 UTF-8，stored/DEFLATE 按需解码并校验 CRC。`RcpXmlDocument` 有资源上限地保留项目 XML 的有序节点、属性和未知字段。`RcpProjectDocument` 投影项目、点云、Scan、ShotInfo、GroupInfo 和保存视点记录，并按精确且唯一的 ID 关联相应记录及保存视点内的扫描/默认区域可见状态及 Eye/Center/Up 原始坐标字符串；区域层投影保留原始 RGB 字符串与 SelectionBounds Min/Max 三轴字符串；视点 LimitBox 保留原始标志和有序 Vertex 坐标字符串；ClipManager 和视点裁剪保留 OperationFlag 原文；相机、裁剪和区域子树仍可通过 XML 节点检查，不推断坐标单位或旋转语义。`RcpProjectReader` 支持外部 RCS 路径重映射、搜索、加载及重复路径映射共享。见 [RCP 读取说明](docs/RCP.md) 和 [RCP 示例](examples/rcp.cpp)。RCS 示例见 [examples/rcs_reader.cpp](examples/rcs_reader.cpp)。
+`RcsReader` 以只读内存映射读取 Autodesk RCS 点云。`index()` 提供 chunk 和 voxel 描述；`raw_points(voxel)` 返回借用的 16 字节点记录视图，`voxel_tree(voxel)` 按层读取分支和叶节点，`raw_umbrella_octree_levels()` 返回 chunk 3 的32层级、每条72字节的零拷贝记录视图，`raw_timestamps(voxel)` 返回 chunk 13 中与该 voxel 点序对齐的原始 double 字节，`timestamp(voxel, point)` 按需解码单个值；首个计数字段保留在 `index()`，是否匹配点总数也显式提供，时间单位和基准未推定。若 chunk 13 的 payload 短于逐点映射所需长度，`index()` 会报告实际与期望字节数；几何和其它 chunk 仍可读取，严格的 `raw_timestamps()`/`timestamp()` 会明确报错，原始 timestamp chunk 可通过 `raw_chunk()` 取得。`native_raw_timestamps()`/`native_timestamp()` 则按体素点数步进读取；只有完整物理范围存在、没有覆盖其它 chunk 且正好终止于下一块时才开放，越过 chunk 13 的字节数单独报告。chunk 11 的计数和 TLV 字段记录在 `index().other_data_fields` 中索引，`raw_other_data_payload(field)` 零拷贝返回各字段原始字节；`raw_other_data_chunk()` 可取得完整块，`other_data_value(field)` 按需返回识别出的 bool、float、int、double 或 256 字节分类位图。已识别的语义包括强度归一化、最大/最小强度、range-image 尺寸与角度范围、lidar classification 类型位图，以及代码301的陆地扫描分类列表状态（原生语义名 `hasClassificationListInTerrestrialScan`）。目标成员偏移来自 Freedom 2026 运行时，字段名称由原生符号交叉验证。`point(voxel, index)` 解出坐标、四通道原始字节、分类及保留的原始属性字。`rgba` 保留文件字节顺序；`color_rgba()` 按 Freedom 原生输出顺序交换中间两字节。`rgba[3]` 同时是原生 intensity 输出启用时使用的原始强度字节，可通过 `raw_intensity()` 读取。`decode_rcs_normal(point.normal)` 按需把14位法线索引解为单位方向。坐标通过 `primary_bounds` 和保存的量化值返回，不生成渲染几何。读取器接受 RCS 3.x（次版本不低于1）和 4.0 的版本标识；版本门控不等同于覆盖所有版本布局。`RcpReader` 以内存映射索引 RCP ZIP/ZIP64 成员，保留重复项、原始名字节和扩展字段；文件名和中央目录注释保留原始字节，并按 ZIP UTF-8 标志、CRC 校验的 Unicode Path/Comment 扩展和 CP437 回退解码为 UTF-8，stored/DEFLATE 按需解码并校验 CRC。`RcpXmlDocument` 有资源上限地保留项目 XML 的有序节点、属性和未知字段。`RcpProjectDocument` 投影项目、点云、Scan、ShotInfo、GroupInfo 和保存视点记录，并按精确且唯一的 ID 关联相应记录及保存视点内的扫描/默认区域可见状态及 Eye/Center/Up 原始坐标字符串；区域层投影保留原始 RGB 字符串与 SelectionBounds Min/Max 三轴字符串；视点 LimitBox 保留原始标志和有序 Vertex 坐标字符串；ClipManager 和视点裁剪保留 OperationFlag 原文；相机、裁剪和区域子树仍可通过 XML 节点检查，不推断坐标单位或旋转语义。`RcpProjectReader` 支持外部 RCS 路径重映射、搜索、加载及重复路径映射共享。见 [RCP 读取说明](docs/RCP.md) 和 [RCP 示例](examples/rcp.cpp)。RCS 示例见 [examples/rcs_reader.cpp](examples/rcs_reader.cpp)。
 
 `RcsReader::umbrella_child_record(level, record, bit)` 按 Freedom 2026 的子节点索引规则返回下一层借用的 72 字节记录；没有该子位或该记录为终端记录时返回空值。该关联已在一个有实际子节点的 RCS 3.2 样本上验证，其他导出器和版本仍需核对。
 
@@ -168,6 +168,32 @@ auto camera_in_target = nwd::transformed_camera(saved_camera, placement);
 `parse_embedded_reference()` 将 `nwd:///文件#资源` 拆成文件名和 `nwd:` 资源块名，保留 NUL、UTF-16 代理码点和多个 `#` 的读取规则。`expand_embedded_reference_path()` 用明确的当前文件名展开本地占位符。`EmbeddedResourceIndex(document.chunks())` 在明确选定的容器内返回首个匹配块和全部重复块号，再调用 `read_resource()` 获取原始字节，不按同名资源跨文件合并。资源索引借用目录名字，目录需保持有效且不变；匹配编号视图则依赖索引的有效期。
 
 `load_project()` 自动关联 JSON 材质文件项和外部几何描述。`TextureFile.reference` 和 `Project.external_geometry_files` 提供原始路径、读取路径、引用表条目、容器文件、资源块身份及失败诊断。相同源的查询结果与资源缓冲会共享；空映射目标不会自动退回原路径。调用方显式 `remaps` 仍可覆盖文件位置，保存映射的身份保持可查。对已解析到的 `.rcs` 文件，项目加载器默认共享只读 RCS 映射，并按加载器和字段定义关联 voxel 描述；`ExternalGeometryFile::rcs_voxel` 是 RCS 描述表索引，`rcs` 与点数据视图共享映射生命周期。`load_external_rcs=false` 可关闭该步骤，`max_external_rcs_voxels` 限制索引规模。加载状态保存在 `content_status`，未解析引用、索引问题和未支持的外部格式会加入 `warnings` 并使 `Project.complete` 为 false。关联只保留点云数据与外部几何记录身份；调用方仍需依据模型实例和项目上下文处理坐标变换。RCP 容器、项目 XML、外部 RCS 路径解析和项目内 ID 关联均提供独立读取接口；其他 XML 字段语义及跨版本、其他插件格式仍有兼容边界。
+
+**体素八叉树与范围查询 / Voxel octrees and range queries**
+
+`reader.voxel_tree(i)` 按层提供体素内的分支与叶节点。叶节点的 `index()` 可直接传给 `reader.point(i, index)`。按需调用 `validate()` 校验子节点范围、层级计数和点编号唯一性。旧版 `raw_auxiliary_tables()` 按分支计数切片，无法表示分支与叶节点混排的层级，完整原始字节请用 `raw_voxel_tree()`。
+
+`reader.voxel_tree(i)` provides zero-copy levels with interleaved branches and leaves. A leaf's `index()` selects a point within voxel `i`. Call `validate()` to check topology and point identities. Legacy `raw_auxiliary_tables()` slices use branch counts alone. Use `raw_voxel_tree()` for the complete node stream.
+
+```cpp
+#include <nwd/rcs_spatial.hpp>
+
+uint64_t count_points(const nwd::RcsReader &reader,
+                      const std::array<double, 6> &box) {
+    nwd::RcsSpatialIndex spatial(reader);
+    uint64_t count = 0;
+    spatial.visit_points(box, [&](const nwd::RcsSpatialPoint &hit) {
+        // hit.voxel and hit.point are saved indices. hit.value is decoded.
+        ++count;
+        return true;
+    });
+    return count;
+}
+```
+
+同一扫描的多次查询可复用 `RcsSpatialIndex`。查询框按扫描局部坐标的最小 XYZ、最大 XYZ 排列，包含边界和带删除标记的点。回调返回 `false` 可提前停止。上层索引由包围盒精确细分得出，其编号仅在该索引内有效。详见[点云读取说明](docs/RCP.md)。
+
+Reuse the spatial index for repeated queries on one scan. Supply inclusive scan-local bounds in min XYZ, max XYZ order. Deleted points retain their flags. Return `false` to stop. Upper-level node numbers are local to the derived index. See [point cloud reading](docs/RCP.md).
 
 **多扫描工程与坐标 / Multi-scan projects and coordinates**
 

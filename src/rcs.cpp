@@ -1,4 +1,4 @@
-#include "nwd/reader.hpp"
+#include "nwd/rcs_spatial.hpp"
 #include "guid_text.hpp"
 #include <bit>
 #include <cmath>
@@ -723,29 +723,294 @@ std::span<const uint8_t> RcsReader::raw_points(uint32_t voxel_index) const {
   return {impl_->data + voxel.point_data_offset, static_cast<size_t>(size)};
 }
 
+namespace {
+using RcsBox = std::array<double, 6>;
+
+void check_rcs_box(const RcsBox &box, bool allow_flat) {
+  for (unsigned i = 0; i < 3; ++i)
+    if (!std::isfinite(box[i]) || !std::isfinite(box[i + 3]) ||
+        (allow_flat ? box[i] > box[i + 3] : box[i] >= box[i + 3]))
+      throw Error("RCS invalid spatial bounds");
+}
+
+RcsBox rcs_octant(const RcsBox &parent, unsigned bit) {
+  RcsBox box = parent;
+  for (unsigned axis = 0; axis < 3; ++axis) {
+    const auto mid = parent[axis] * 0.5 + parent[axis + 3] * 0.5;
+    box[axis + (((bit >> axis) & 1) ? 0 : 3)] = mid;
+  }
+  return box;
+}
+} // namespace
+
+RcsSpatialIndex::RcsSpatialIndex(RcsReader reader, uint32_t max_nodes)
+    : reader_(std::move(reader)) {
+  const auto &index = reader_.index();
+  if (index.voxels.size() > max_nodes || index.voxels.size() >= none)
+    throw Error("RCS spatial node limit");
+  if (!index.voxels.empty()) {
+    check_rcs_box(index.header.svo_bounds, false);
+    nodes_.reserve(index.voxels.size());
+    nodes_.emplace_back();
+    counts_[0] = 1;
+  }
+  for (Id i = 0; i < index.voxels.size(); ++i) {
+    const auto &target = index.voxels[i].primary_bounds;
+    check_rcs_box(target, false);
+    auto cell = index.header.svo_bounds;
+    Id id = 0;
+    size_t level = 0;
+    while (cell != target) {
+      if (++level >= counts_.size() || nodes_[id].voxel != none)
+        throw Error("RCS overlapping or unsupported voxel depth");
+      unsigned bit = 0;
+      for (unsigned j = 0; j < 3; ++j) {
+        const double mid = cell[j] * 0.5 + cell[j + 3] * 0.5;
+        if (target[j] < cell[j] || target[j + 3] > cell[j + 3] ||
+            (target[j] < mid && target[j + 3] > mid))
+          throw Error("RCS voxel is not an exact subdivision of SVO bounds");
+        if (target[j] >= mid)
+          bit |= 1u << j;
+      }
+      cell = rcs_octant(cell, bit);
+      if (nodes_[id].children[bit] == none) {
+        if (nodes_.size() >= max_nodes)
+          throw Error("RCS spatial node limit");
+        nodes_[id].children[bit] = static_cast<Id>(nodes_.size());
+        nodes_.emplace_back();
+        ++counts_[level];
+      }
+      id = nodes_[id].children[bit];
+    }
+    if (nodes_[id].voxel != none)
+      throw Error("RCS duplicate voxel cell");
+    for (const auto child : nodes_[id].children)
+      if (child != none)
+        throw Error("RCS overlapping voxel cells");
+    nodes_[id].voxel = i;
+  }
+  for (const auto &chunk : index.chunks)
+    if (chunk.id == 3) {
+      matches_ = counts_ == index.umbrella_octree_counts;
+      break;
+    }
+}
+
+bool RcsSpatialIndex::visit_points(
+    const RcsBox &bounds,
+    const std::function<bool(const RcsSpatialPoint &)> &visitor) const {
+  check_rcs_box(bounds, true);
+  if (!visitor)
+    throw Error("RCS spatial point visitor missing");
+  // Round-to-nearest millimetre offsets can cross a cell face. Expand only
+  // the broad phase. Use the decoded point for the exact inclusive test.
+  auto touches = [&](const RcsBox &box) {
+    for (unsigned axis = 0; axis < 3; ++axis)
+      if (box[axis] - 0.00050001 > bounds[axis + 3] ||
+          box[axis + 3] + 0.00050001 < bounds[axis])
+        return false;
+    return true;
+  };
+  auto walk = [&](auto &self, Id id, const RcsBox &box) -> bool {
+    if (!touches(box))
+      return true;
+    const auto &node = nodes_[id];
+    if (node.voxel == none) {
+      for (unsigned b = 0; b < 8; ++b)
+        if (node.children[b] != none &&
+            !self(self, node.children[b], rcs_octant(box, b)))
+          return false;
+      return true;
+    }
+    auto emit = [&](uint32_t point, const RcsRawPoint &value) {
+      for (unsigned axis = 0; axis < 3; ++axis)
+        if (value.position[axis] < bounds[axis] ||
+            value.position[axis] > bounds[axis + 3])
+          return true;
+      return visitor({node.voxel, point, value});
+    };
+    // Whole voxels are cheaper to consume in saved point order. Retain
+    // the exact test for offsets rounded across a boundary.
+    bool inside = true;
+    for (unsigned axis = 0; axis < 3; ++axis)
+      if (box[axis] < bounds[axis] || box[axis + 3] > bounds[axis + 3])
+        inside = false;
+    if (inside) {
+      const auto bytes = reader_.raw_points(node.voxel);
+      auto voxel = reader_.index().voxels[node.voxel];
+      voxel.point_data_offset = 0;
+      for (uint32_t point = 0; point < voxel.point_count; ++point)
+        if (!emit(point, decode_rcs_point(bytes, voxel, point)))
+          return false;
+      return true;
+    }
+    return reader_.voxel_tree(node.voxel).visit([&](const RcsVoxelCell &cell) {
+      if (!touches(cell.bounds))
+        return RcsVoxelVisit::skip_children;
+      if (cell.node.is_leaf()) {
+        const auto point = cell.node.index();
+        if (!emit(point, reader_.point(node.voxel, point)))
+          return RcsVoxelVisit::stop;
+      }
+      return RcsVoxelVisit::descend;
+    });
+  };
+  return nodes_.empty() || walk(walk, 0, reader_.index().header.svo_bounds);
+}
+
+RcsVoxelNode RcsVoxelLevel::node(uint32_t record) const {
+  return {u32(bytes, uint64_t(record) * 4)};
+}
+
+std::span<const uint8_t> RcsReader::raw_voxel_tree(uint32_t voxel_index) const {
+  if (voxel_index >= impl_->index.voxels.size())
+    throw Error("RCS voxel index outside descriptor table");
+  const auto &voxel = impl_->index.voxels[voxel_index];
+  uint64_t words = voxel.point_count;
+  for (uint32_t count : voxel.auxiliary_counts)
+    words += count;
+  const uint64_t size = words * 4;
+  if (size > voxel.point_data_offset)
+    throw Error("RCS voxel tree offset underflow");
+  const uint64_t offset = voxel.point_data_offset - size;
+  range({impl_->data, impl_->size}, offset, size, "voxel tree");
+  return {impl_->data + offset, static_cast<size_t>(size)};
+}
+
+RcsVoxelTree RcsReader::voxel_tree(uint32_t voxel_index) const {
+  auto bytes = raw_voxel_tree(voxel_index);
+  const auto &voxel = impl_->index.voxels[voxel_index];
+  RcsVoxelTree tree;
+  tree.depth_ = voxel.unknown_word_60;
+  tree.points_ = voxel.point_count;
+  tree.bounds_ = voxel.primary_bounds;
+  if (tree.depth_ > tree.capacity || !tree.depth_ || !tree.points_ ||
+      tree.points_ > 0x80000u)
+    throw Error("RCS unsupported voxel tree depth or point count");
+  // Level l mixes auxiliary_counts[l] branches with LOD[l + 8] leaves.
+  // Verify every byte is accounted for even when the saved layout differs.
+  for (uint32_t l = 0; l < tree.depth_; ++l) {
+    auto &level = tree.levels_[l];
+    level.branch_count = voxel.auxiliary_counts[l];
+    level.leaf_count = voxel.lod_point_counts[l + 8];
+    const uint64_t count = uint64_t(level.branch_count) + level.leaf_count;
+    if (!count || count > bytes.size() / 4 || (!l && count != 1) ||
+        (l + 1 == tree.depth_ && level.branch_count))
+      throw Error("RCS voxel tree level count invalid");
+    if (l && count > uint64_t(tree.levels_[l - 1].branch_count) * 8)
+      throw Error("RCS voxel tree level exceeds parent capacity");
+    const auto size = static_cast<size_t>(count * 4);
+    level.bytes = bytes.first(size);
+    bytes = bytes.subspan(size);
+  }
+  if (!bytes.empty())
+    throw Error("RCS voxel tree counts leave unassigned records");
+  return tree;
+}
+
+std::optional<uint32_t> RcsVoxelTree::child(uint32_t level, uint32_t record,
+                                            uint8_t octant) const {
+  if (level >= depth_ || octant >= 8)
+    throw Error("RCS voxel tree level or octant out of range");
+  const auto node = levels_[level].node(record);
+  const uint32_t bit = 1u << octant;
+  if (node.is_leaf() || !(node.child_mask() & bit))
+    return std::nullopt;
+  const uint32_t index =
+      node.index() + std::popcount(node.child_mask() & (bit - 1));
+  if (level + 1 >= depth_ || index >= levels_[level + 1].size())
+    throw Error("RCS voxel child index outside next level");
+  return index;
+}
+
+void RcsVoxelTree::validate() const {
+  // At most 64 KiB of scratch per voxel. Uniqueness plus the checked
+  // descriptor totals proves every point is represented exactly once.
+  std::vector<uint64_t> seen((points_ + 63) / 64);
+  size_t expected = 1;
+  for (const auto &level : levels()) {
+    if (level.size() != expected)
+      throw Error("RCS voxel tree child count mismatch");
+    expected = 0;
+    uint32_t leaves = 0;
+    for (size_t i = 0; i < level.size(); ++i) {
+      const auto node = level.node(static_cast<uint32_t>(i));
+      const auto idx = node.index();
+      if (node.is_leaf()) {
+        if (idx >= points_ || node.child_mask())
+          throw Error("RCS voxel tree invalid leaf");
+        auto &word = seen[idx / 64];
+        const auto bit = uint64_t{1} << (idx % 64);
+        if (word & bit)
+          throw Error("RCS voxel tree duplicate point");
+        word |= bit;
+        ++leaves;
+      } else {
+        if (!node.child_mask() || idx != expected)
+          throw Error("RCS voxel tree invalid child run");
+        expected += std::popcount(node.child_mask());
+      }
+    }
+    if (leaves != level.leaf_count)
+      throw Error("RCS voxel tree leaf count mismatch");
+  }
+  if (expected)
+    throw Error("RCS voxel tree missing child level");
+}
+
+bool RcsVoxelTree::visit(const RcsVoxelVisitor &visitor) const {
+  if (!visitor)
+    throw Error("RCS voxel tree visitor missing");
+  // Depth-first order preserves increasing record indices within each level.
+  // Reject overlaps even with pruning, bounding work on malformed trees.
+  std::array<uint32_t, capacity> next{};
+  auto walk = [&](auto &self, RcsVoxelCell &cell) -> bool {
+    const auto level = cell.level;
+    cell.node = levels_[level].node(cell.record);
+    const auto base = cell.node.index();
+    const auto mask = cell.node.child_mask();
+    if (cell.node.is_leaf()) {
+      if (base >= points_ || mask)
+        throw Error("RCS voxel tree invalid leaf");
+      return visitor(cell) != RcsVoxelVisit::stop;
+    }
+    const uint32_t end = base + std::popcount(mask);
+    if (!mask || level + 1 >= depth_ || base < next[level] ||
+        end > levels_[level + 1].size())
+      throw Error("RCS voxel tree invalid child run");
+    next[level] = end;
+    const auto action = visitor(cell);
+    if (action != RcsVoxelVisit::descend)
+      return action != RcsVoxelVisit::stop;
+    RcsVoxelCell child_cell;
+    child_cell.level = level + 1;
+    child_cell.record = base;
+    for (unsigned bit = 0; bit < 8; ++bit) {
+      if (!(mask & (1u << bit)))
+        continue;
+      child_cell.bounds = rcs_octant(cell.bounds, bit);
+      if (!self(self, child_cell))
+        return false;
+      ++child_cell.record;
+    }
+    return true;
+  };
+  RcsVoxelCell root;
+  root.bounds = bounds_;
+  return walk(walk, root);
+}
+
 std::array<std::span<const uint8_t>,
            RcsVoxelDescriptor::auxiliary_table_count>
 RcsReader::raw_auxiliary_tables(uint32_t voxel_index) const {
-  if (voxel_index >= impl_->index.voxels.size())
-    throw Error("RCS voxel index outside descriptor table");
-
-  const auto &voxel = impl_->index.voxels[voxel_index];
-  uint64_t auxiliary_total = 0;
-  for (const uint32_t count : voxel.auxiliary_counts)
-    auxiliary_total += count;
-  const uint64_t prefix_items = auxiliary_total + voxel.point_count;
-  if (prefix_items > std::numeric_limits<uint64_t>::max() / 4 ||
-      voxel.point_data_offset < prefix_items * 4)
-    throw Error("RCS auxiliary table offset underflow");
-  uint64_t offset = voxel.point_data_offset - prefix_items * 4;
+  auto bytes = raw_voxel_tree(voxel_index);
+  const auto &counts = impl_->index.voxels[voxel_index].auxiliary_counts;
   std::array<std::span<const uint8_t>,
              RcsVoxelDescriptor::auxiliary_table_count> result{};
-  const std::span<const uint8_t> file{impl_->data, impl_->size};
   for (size_t i = 0; i < result.size(); ++i) {
-    const uint64_t size = uint64_t(voxel.auxiliary_counts[i]) * 4;
-    range(file, offset, size, "auxiliary table");
-    result[i] = {impl_->data + offset, static_cast<size_t>(size)};
-    offset += size;
+    const size_t size = size_t(counts[i]) * 4;
+    result[i] = bytes.first(size);
+    bytes = bytes.subspan(size);
   }
   return result;
 }
