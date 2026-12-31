@@ -502,6 +502,10 @@ void inspect_native(const nwd::Project& project, nwd::Id owner) {
 
 `corroborated_voxel()` checks file and scan GUIDs, the voxel ordinal and all six bounds. An RCP path requires a unique runtime record and a matching external RCS header. The comparison uses float voxel side lengths, scan registration and the current reference placement in the owning NWF, with a tolerance of 0.000001 m. Inspect `rcp_scan` for missing, ambiguous, unavailable or mismatched scans. `placement_unavailable` indicates a placement that could not be verified. Files without a saved GUID can yield exact name candidates. Group paths identify saved groups only. These queries leave NWC paths, project completeness and placement status unchanged.
 
+分组点云路径中的 `saved_sibling` 是保存的子节点序号，`voxel` 是映射回 RCS 的原始体素候选。转换时可能跳过空体素或被排除的区域。已有最终区域编号时，可将 `NwfScanRegions` 按引用节点和扫描传给 `nwf_native_paths()`。默认查询不重放区域编辑。参见[体素顺序与点分段](docs/RCP.md#voxel-order-and-point-segments)。
+
+For grouped point clouds, `saved_sibling` is the saved child ordinal and `voxel` is the candidate RCS descriptor index. Conversion can skip empty voxels or excluded regions. Pass final region assignments to `nwf_native_paths()` as `NwfScanRegions` per occurrence and scan. The default query does not replay region edits. See [voxel order and point segments](docs/RCP.md#voxel-order-and-point-segments).
+
 #### 族实例和路径坐标 / Family instances and path coordinates
 
 `rfa_assembly(family, partition, document, element)` 接受三个下标。每次调用只为同一元素读取一份拓扑。`occurrences` 按前序保留节点、父级、子槽和过滤组。每个实例通过 `frame` 找到共享定义和列主序变换 `to_root`，从定义局部英尺映射到根元素英尺。检查每个节点的 `status`。缺失、重复、错误类型、循环引用和不支持的放置分别报告。过滤条件保留在原分组上，调用方决定可见性。

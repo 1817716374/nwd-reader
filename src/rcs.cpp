@@ -1299,4 +1299,171 @@ ScanMatrix rcp_global_matrix(const RcpProjectCoordinates &c) {
 std::array<double, 3> rcp_geo_reference(const RcpProjectCoordinates &c) {
   return scan_vector(c.geo_reference.uppercase_xyz);
 }
+
+
+namespace {
+std::optional<RcsLodCounts> conversion_lods(const RcsVoxelDescriptor &v) {
+  RcsLodCounts result;
+  result.depth = v.unknown_word_60;
+  if (result.depth > result.points.size())
+    return {};
+  uint64_t leaves = 0;
+  for (unsigned i = 0; i < result.depth; ++i) {
+    // Both tables extend to 32 words in the conversion path. Their wire
+    // ranges overlap the adjacent arrays of the descriptor projection.
+    const auto branches =
+        i < 24 ? v.auxiliary_counts[i] : v.lod_point_counts[i - 24];
+    leaves += i < 24 ? v.lod_point_counts[i + 8] : v.unknown_tail[i - 24];
+    if (leaves + branches > std::numeric_limits<int32_t>::max())
+      return {};
+    result.points[i] = static_cast<uint32_t>(leaves + branches);
+  }
+  for (unsigned i = result.depth; i < result.points.size(); ++i)
+    result.points[i] = result.maximum_detail_points();
+  return result;
+}
+bool excluded_region(int value) {
+  if (value < -1 || value > 127)
+    throw Error("RCS region outside seven-bit range");
+  return value == 61;
+}
+} // namespace
+RcsLodCounts rcs_lod_counts(const RcsVoxelDescriptor &v) {
+  auto result = conversion_lods(v);
+  if (!result)
+    throw Error("unsupported RCS conversion levels or count overflow");
+  return *result;
+}
+RcsVoxelOrder rcs_voxel_order(const RcsFileIndex &index, RcsRegions regions,
+                              uint64_t max_voxels) {
+  const auto n = index.voxels.size();
+  if (n >= none || n > max_voxels)
+    throw Error("RCS voxel order limit");
+  if (!regions.voxels.empty() && regions.voxels.size() != n)
+    throw Error("RCS voxel region count mismatch");
+  RcsVoxelOrder out;
+  out.scan_excluded = excluded_region(regions.scan);
+  out.entries.resize(n);
+  out.children.reserve(n);
+  using Status = RcsVoxelOrder::Status;
+  bool known = true;
+  for (Id i = 0; i < n; ++i) {
+    auto &entry = out.entries[i];
+    const bool excluded =
+        !regions.voxels.empty() && excluded_region(regions.voxels[i]);
+    if (out.scan_excluded) {
+      entry.status = Status::scan_region;
+      continue;
+    }
+    if (excluded) {
+      entry.status = Status::voxel_region;
+      continue;
+    }
+    const auto lod = conversion_lods(index.voxels[i]);
+    if (!lod) {
+      out.incomplete = true;
+      known = false;
+      continue;
+    }
+    entry.points = lod->maximum_detail_points();
+    if (!entry.points) {
+      entry.status = Status::no_points;
+      continue;
+    }
+    entry.status = Status::included;
+    if (known) {
+      entry.sibling = static_cast<Id>(out.children.size());
+      out.children.push_back(i);
+    }
+  }
+  return out;
+}
+
+RcsSegments::RcsSegments(RcsReader reader, Id info_chunk, Id id_chunk,
+                         uint64_t max_voxels)
+    : reader_(std::move(reader)) {
+  const auto &index = reader_.index();
+  auto table = [&](Id slot, uint32_t type) {
+    RcsSegmentTable t;
+    if (slot == none) {
+      for (Id i = 0; i < index.chunks.size(); ++i)
+        if (index.chunks[i].id == type) {
+          slot = i;
+          break;
+        }
+      if (slot == none)
+        return t;
+    }
+    if (slot >= index.chunks.size() || index.chunks[slot].id != type)
+      throw Error("incorrect RCS segment chunk selector");
+    t.chunk = slot;
+    const auto bytes = reader_.raw_chunk(slot);
+    if (bytes.size() >= 4) {
+      t.count = std::bit_cast<int32_t>(u32(bytes, 0));
+      t.payload_bytes = bytes.size() - 4;
+    }
+    return t;
+  };
+  info_ = table(info_chunk, 6);
+  ids_ = table(id_chunk, 7);
+  if (info_.count && *info_.count >= 0)
+    info_.expected_bytes = uint64_t(*info_.count) * RcsSegmentInfo::wire_size;
+  if (ids_.chunk == none)
+    return;
+  if (index.voxels.size() > max_voxels || index.voxels.size() >= none)
+    throw Error("RCS segment voxel limit");
+  if (index.header.indexed_points >
+      (std::numeric_limits<uint64_t>::max() - 4) / 2)
+    throw Error("RCS segment byte count overflow");
+  ids_.expected_bytes = index.header.indexed_points * 2;
+  if (!ids_.complete())
+    return;
+  offsets_.reserve(index.voxels.size());
+  uint64_t pos = 4;
+  for (const auto &v : index.voxels) {
+    offsets_.push_back(pos);
+    pos += uint64_t(v.point_count) * 2;
+  }
+}
+bool RcsSegments::counts_match() const noexcept {
+  return info_.count && *info_.count >= 0 && info_.count == ids_.count;
+}
+RcsSegmentInfo RcsSegments::info(Id segment) const {
+  if (!info_.complete() || segment >= static_cast<uint32_t>(*info_.count))
+    throw Error("unavailable RCS segment record");
+  const uint64_t at = 4 + uint64_t(segment) * RcsSegmentInfo::wire_size;
+  const auto data =
+      reader_.raw_chunk(info_.chunk)
+          .subspan(static_cast<size_t>(at), RcsSegmentInfo::wire_size);
+  RcsSegmentInfo record;
+  record.offset = reader_.index().chunks[info_.chunk].offset + at;
+  std::memcpy(record.prefix.data(), data.data(), 8);
+  for (unsigned i = 0; i < 4; ++i)
+    record.bounds_2d[i] = std::bit_cast<float>(u32(data, 8 + i * 4));
+  for (unsigned i = 0; i < 6; ++i)
+    record.bounds_3d[i] = f64(data, 24 + i * 8);
+  record.flag = data[72];
+  std::memcpy(record.tail.data(), data.data() + 73, 7);
+  return record;
+}
+std::span<const uint8_t> RcsSegments::raw_ids(Id voxel) const {
+  if (voxel >= offsets_.size())
+    throw Error("unavailable RCS voxel segment IDs");
+  return reader_.raw_chunk(ids_.chunk)
+      .subspan(static_cast<size_t>(offsets_[voxel]),
+               size_t(reader_.index().voxels[voxel].point_count) * 2);
+}
+uint16_t RcsSegments::point_id(Id voxel, Id point) const {
+  const auto ids = raw_ids(voxel);
+  if (point >= ids.size() / 2)
+    throw Error("RCS segment point out of bounds");
+  const size_t i = size_t(point) * 2;
+  return static_cast<uint16_t>(ids[i] | uint16_t(ids[i + 1]) << 8);
+}
+std::optional<Id> RcsSegments::linked_segment(Id voxel, Id point) const {
+  const auto id = point_id(voxel, point);
+  if (!info_.complete() || !counts_match() || id >= *info_.count)
+    return {};
+  return id;
+}
 } // namespace nwd

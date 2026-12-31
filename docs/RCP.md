@@ -70,6 +70,40 @@ for (const auto &link : project.external_geometry_files) {
 
 `load_project()` shares an RCP reader across references to the same resolved project. Opening an RCP indexes its external scans, subject to its runtime record limit. Search paths, exact path remaps and the per-file voxel limit also apply to these scans. Set `ProjectOptions::max_external_rcp_runtime_records` to zero to disable linked RCP projects, or `load_external_rcs` to false to disable both RCP and RCS loading. For standalone readers, `RcpProjectOptions::max_runtime_records` bounds the number of records before opening external files.
 
+## Voxel order and point segments
+
+`rcs_lod_counts()` 返回每层的分支数与截至该层的叶节点总数之和。`rcs_voxel_order()` 生成分组模式的子节点顺序。最高细节级点数为零的体素以及区域编号为 61 的扫描或体素会被跳过。`entries` 按原始描述符索引，`children` 将子节点序号映射回描述符。遇到不支持的层级时，`incomplete` 为真，映射只覆盖此前能确定的部分。转换后的 VXL 仍使用原始体素编号。
+
+`rcs_lod_counts()` adds each level's branch count to the cumulative leaf count through that level. For grouped conversion, `rcs_voxel_order()` skips voxels with zero points at maximum detail and scans or voxels assigned to region 61. Index `entries` by original descriptor and `children` by grouped child ordinal. If an unsupported level makes the order incomplete, only the known prefix appears in `children`. Converted VXL references retain the original voxel index.
+
+```cpp
+#include <nwd/native_paths.hpp>
+
+nwd::NwfNativePaths grouped_paths(const nwd::Project& project, nwd::Id owner,
+                                   nwd::Id node, nwd::Id runtime, int scan_region,
+                                   std::span<const int16_t> voxel_regions) {
+    nwd::NwfScanRegions item{node, runtime, {scan_region, voxel_regions}};
+    return nwd::nwf_native_paths(project, owner, {}, std::span(&item, 1));
+}
+
+std::optional<nwd::RcsSegmentInfo> point_segment(
+    const nwd::RcsSegments& segments, nwd::Id voxel, nwd::Id point) {
+    if (segments.id_table().complete()) {
+        if (auto id = segments.linked_segment(voxel, point))
+            return segments.info(*id);
+    }
+    return {};
+}
+```
+
+直接引用 RCS 时，`runtime` 取 `nwd::none`。引用 RCP 时，传入已核对扫描 GUID 的运行时记录索引。区域编号为 0 到 127，未设置用 -1。体素区域数组可留空，或按原始体素顺序逐项提供。库不会自动重放 RCP 操作树。检查 `regions_supplied`、`scan_excluded` 和 `order_incomplete`，并通过 `corroborated_voxel()` 核对候选。
+
+Use `nwd::none` for a direct RCS or the GUID-verified runtime index for an RCP. Region values range from 0 to 127 with -1 for unset. Leave the voxel span empty or supply one value per original descriptor. The reader does not automatically replay the RCP operation tree. Inspect `regions_supplied`, `scan_excluded` and `order_incomplete`, then check the candidate with `corroborated_voxel()`.
+
+`nwd::RcsSegments segments(reader)` 共享 RCS 映射。第 6 号块存放 80 字节的分段记录，第 7 号块按原始体素和点顺序保存 16 位分段编号。分段编号与区域编号彼此独立。该布局仍需更多实际文件验证。可用 `info_table()`、`id_table()` 和 `counts_match()` 分别检查数据长度和分段数量。默认选取每种块的第一项，重复块可按块表下标选择。
+
+Construct `nwd::RcsSegments segments(reader)` once per scan. It shares the mapping and indexes offsets per voxel. Chunk 6 holds 80-byte segment records and chunk 7 holds 16-bit segment IDs in original voxel and point order. These IDs are independent of regions. Support for this layout is provisional. The constructor selects the first chunk of each type by default or accepts explicit chunk table indices. Check each table's `complete()` separately from `counts_match()`. Use valid voxel and point indices. `linked_segment()` requires a readable ID, complete matching tables and an in-range segment. `point_id()` preserves out-of-range values. Keep the segment reader or a shared scan reader alive for borrowed `raw_ids()` bytes.
+
 ## Voxel trees and scan-local queries
 
 Use `RcsReader::voxel_tree(i)` to index the mixed branch and leaf records preceding a voxel's points. The returned tree borrows mapped memory. Keep the reader and tree alive while using `levels()`. The tree does not load all points or allocate one object per node. In this layout, `unknown_word_60` is the saved level count. Level `l` contains `auxiliary_counts[l]` branches and `lod_point_counts[l + 8]` leaves. Access through `levels()[l].node(record)` retains the entire word, including the upper four bits whose meaning is unknown.

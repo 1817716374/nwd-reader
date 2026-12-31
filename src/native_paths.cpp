@@ -54,6 +54,46 @@ struct CloudMatrices {
   Budget &budget;
   std::map<std::pair<Id, Id>, std::optional<Matrix>> scans;
 
+  using Key = std::pair<Id, Id>;
+  std::map<Key, RcsVoxelOrder> orders, overrides;
+
+  RcsVoxelOrder make_order(const RcsFileIndex &index, RcsRegions regions) {
+    budget.take(1, sizeof(RcsVoxelOrder) + 96);
+    budget.take(index.voxels.size(), sizeof(RcsVoxelOrder::Entry) + sizeof(Id));
+    return rcs_voxel_order(index, regions, index.voxels.size());
+  }
+  void add_override(const Project &p, Id owner, const NwfScanRegions &item) {
+    if (item.node >= p.nodes.size())
+      throw Error("unknown region occurrence");
+    const auto &node = p.nodes[item.node];
+    if (node.parent != owner || node.status != "loaded" ||
+        node.reference == none || node.source >= p.sources.size())
+      throw Error("invalid region occurrence");
+    const auto &source = p.sources[node.source];
+    const RcsReader *reader = nullptr;
+    if (source.rcp) {
+      const auto files = source.rcp->external_rcs_files();
+      if (item.runtime < files.size() &&
+          files[item.runtime].scan_guid_matches == true)
+        reader = files[item.runtime].rcs.get();
+    } else if (item.runtime == none)
+      reader = source.rcs.get();
+    if (!reader)
+      throw Error("invalid region scan");
+    const Key key{item.node, item.runtime};
+    if (overrides.contains(key))
+      throw Error("duplicate scan regions");
+    overrides.emplace(key, make_order(reader->index(), item.regions));
+  }
+  const RcsVoxelOrder &default_order(Id source, Id runtime,
+                                     const RcsFileIndex &index) {
+    const Key key{source, runtime};
+    auto it = orders.lower_bound(key);
+    if (it == orders.end() || it->first != key)
+      it = orders.emplace_hint(it, key, make_order(index, {}));
+    return it->second;
+  }
+
   const std::optional<Matrix> &get(const ProjectSource &source, Id source_id,
                                    Id runtime) {
     const auto key = std::pair{source_id, runtime};
@@ -83,6 +123,8 @@ void cloud_path(NwfNativePath &out, const NwfData &nwf, const NwfReference &ref,
   const auto &scan = voxel ? parent : p;
   out.kind =
       voxel ? NwfNativePath::Kind::rcs_voxel : NwfNativePath::Kind::rcs_scan;
+  if (voxel && (p.flags & 64) && p.sibling >= 0)
+    out.saved_sibling = static_cast<Id>(p.sibling);
   const RcsReader *reader = source.rcs.get();
   if (source.rcp) {
     out.rcp_scan = source.rcp->find_scan(scan.guid);
@@ -96,10 +138,22 @@ void cloud_path(NwfNativePath &out, const NwfData &nwf, const NwfReference &ref,
   const auto &index = reader->index();
   if (scan.guid != Guid{} && index.scan_guid && *index.scan_guid != Guid{})
     out.scan_guid_match = scan.guid == *index.scan_guid;
-  if (!voxel || !(p.flags & 64) || p.sibling < 0 ||
-      static_cast<size_t>(p.sibling) >= index.voxels.size())
+  const Id runtime = out.rcp_scan ? out.rcp_scan->runtime : none;
+  const auto it = matrices.overrides.find({out.node, runtime});
+  out.regions_supplied = it != matrices.overrides.end();
+  out.scan_excluded = out.regions_supplied && it->second.scan_excluded;
+  if (out.scan_excluded || out.saved_sibling == none)
     return;
-  out.voxel = static_cast<Id>(p.sibling);
+  const auto &order = out.regions_supplied
+                          ? it->second
+                          : matrices.default_order(node.source, runtime, index);
+  if (out.saved_sibling >= order.children.size()) {
+    out.order_incomplete = order.incomplete;
+    return;
+  }
+  out.voxel = order.children[out.saved_sibling];
+  if (order.entries[out.voxel].points != index.voxels[out.voxel].point_count)
+    return;
   if (!p.bounds_bit16)
     return;
   if (!ref.partition.empty() || !node.placement_supported ||
@@ -111,8 +165,6 @@ void cloud_path(NwfNativePath &out, const NwfData &nwf, const NwfReference &ref,
     return;
   }
   const auto &v = index.voxels[out.voxel];
-  if (!v.point_count)
-    return;
   const auto &box = v.primary_bounds;
   const auto &saved = *p.bounds_bit16;
   // Converted VXL stores a double origin and float side lengths.
@@ -276,12 +328,18 @@ NwfNativePaths::find_saved(Id binding) const noexcept {
 }
 NwfNativePaths nwf_native_paths(const Project &p, Id owner,
                                 const Options &opts) {
+  return nwf_native_paths(p, owner, opts, {});
+}
+NwfNativePaths nwf_native_paths(const Project &p, Id owner, const Options &opts,
+                                std::span<const NwfScanRegions> regions) {
   const auto &source = p.sources.at(p.nodes.at(owner).source);
   const auto &nwf = context(source);
   NwfNativePaths out;
   out.owner = owner;
   Budget budget{opts.max_objects, opts.max_decoded_chunk};
-  CloudMatrices matrices{budget, {}};
+  CloudMatrices matrices{budget, {}, {}, {}};
+  for (const auto &item : regions)
+    matrices.add_override(p, owner, item);
   std::map<Guid, std::vector<Id>> guids;
   std::map<std::string_view, std::vector<Id>> names;
   if (p.nodes.size() >= none)

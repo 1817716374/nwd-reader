@@ -1,5 +1,6 @@
 #pragma once
 #include "nwd/rfa_assembly.hpp"
+#include "nwd/rcs_spatial.hpp"
 
 namespace nwd {
 // Evidence for one native reference occurrence in a SceneSet PathMap.
@@ -10,11 +11,14 @@ struct NwfNativePath {
   Kind kind = Kind::group;
   bool file_guid = false; // false for exact file-name fallback
   std::vector<RfaPathCandidate> elements;
-  Id voxel = none; // sibling candidate, only when in range
+  Id voxel = none; // original descriptor candidate in grouped conversion
   std::optional<bool> scan_guid_match, bounds_match;
   std::optional<double> max_bounds_error; // metres
   std::optional<RcpScanMatch> rcp_scan; // RCP scan and voxel paths only
   bool placement_unavailable = false;
+  Id saved_sibling = none; // child ordinal before mapping to the descriptor
+  bool regions_supplied = false, scan_excluded = false;
+  bool order_incomplete = false; // unsupported level before this sibling
   bool corroborated_voxel() const noexcept {
     return kind == Kind::rcs_voxel && file_guid && voxel != none &&
            scan_guid_match == true && bounds_match == true;
@@ -37,6 +41,14 @@ struct NwfNativePaths {
 };
 NwfNativePaths nwf_native_paths(const Project &, Id owner,
                                 const Options & = {});
+// Optional final region assignments scoped to one reference occurrence.
+// Use runtime == none for direct RCS, or the RCP runtime index.
+struct NwfScanRegions {
+  Id node = none, runtime = none;
+  RcsRegions regions;
+};
+NwfNativePaths nwf_native_paths(const Project &, Id owner, const Options &,
+                                std::span<const NwfScanRegions>);
 // A saved entity path can repeat the same symbol at successive levels.
 // Match whole ancestor chains to local placements in one explicit revision.
 struct NwfRfaAssembly {
