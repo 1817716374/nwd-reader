@@ -5511,6 +5511,7 @@ struct ProjectOptions {
   // Nested RCP scans also require load_external_rcs. Zero disables RCP.
   uint32_t max_external_rcp_runtime_records = 4096;
 };
+class RfaData; // See nwd/rfa.hpp
 class FbxData; // See nwd/fbx.hpp
 struct StudioData; // Optional 3DS source records, see nwd/studio.hpp
 struct ProjectSource {
@@ -5525,6 +5526,7 @@ struct ProjectSource {
   std::shared_ptr<const RcsReader> rcs;
   std::shared_ptr<const RcpProjectReader> rcp;
   std::shared_ptr<const FbxData> fbx; // Native FBX source, version is 0
+  std::shared_ptr<const RfaData> rfa; // Native family records, version is 0
 };
 enum class NwfOverrideProfile { native2013, native2017, native2026 };
 struct NwfRootState {

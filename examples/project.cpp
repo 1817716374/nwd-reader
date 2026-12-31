@@ -1,5 +1,6 @@
 #include <nwd/reader.hpp>
 #include <nwd/fbx.hpp>
+#include <nwd/rfa.hpp>
 #include <nwd/asset_values.hpp>
 #include <nwd/primitives.hpp>
 #include <nwd/text.hpp>
@@ -181,6 +182,11 @@ static int run(const std::filesystem::path &file) {
     for (const auto &source : project.sources) {
       if (source.nwf)
         inspect_assets(source.nwf->appearance_values);
+      if (source.rfa)
+        std::cout << "RFA " << source.rfa->title << ", parameters "
+                  << source.rfa->parameters.size() << ", elements "
+                  << source.rfa->elements.size() << ", partitions "
+                  << source.rfa->partitions.size() << '\n';
       if (source.fbx)
         std::cout << "FBX " << source.fbx->version << ", nodes "
                   << source.fbx->nodes.size() << ", meshes "

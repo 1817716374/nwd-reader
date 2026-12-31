@@ -377,6 +377,42 @@ for (const auto& item : saved.items) { // saved 是 nwd::SavedItems
 
 `animation_enum_name(AnimationEnum, value)` 查询播放起止、停止、变量、定时器和事件触发模式的稳定名称；未知值返回空视图。例如播放起点值2表示 `current_position`，终点值2表示 `specified_time`，须选择对应枚举域。原始数值保持不变。含非空脚本的原生文件验证仍不足，应检查每块状态。
 
+### Revit 族文件与 NWF 引用 / Revit families and NWF references
+
+包含 [nwd/rfa.hpp](include/nwd/rfa.hpp) 后，可用 `nwd::RfaData(file, options)` 直接读取 RFA，也可从 `load_project()` 的 `ProjectSource::rfa` 访问。原生 RFA 源的 `scene`、`nwf` 为空，`version` 为 0，族版本见 `product_version`。设置 `resolve_external_geometry = false` 可关闭 NWF 对原生 RFA 的加载。
+
+Include [nwd/rfa.hpp](include/nwd/rfa.hpp) to read a family with `nwd::RfaData(file, options)` or access `ProjectSource::rfa` from `load_project()`. Native RFA sources have empty `scene` and `nwf` pointers and a source version of zero. Read the family version from `product_version`. Set `resolve_external_geometry = false` to disable native RFA references in NWF projects.
+
+`streams` 保留复合文档流，`part_atom`、`categories`、`parameters` 提供族目录、类别和参数。二进制元素读取目前只验证过一种 2023 布局。其他版本仅尝试读取目录和原始流。检查 `diagnostics` 了解跳过的分区。每个分区的首个文档为主文档，后续文档按 `content_key` 区分。元素的三条记录依次为头、正文和图形。按需调用 `rfa_graph`，可沿对象引用和内嵌字段访问记录。
+
+`streams` preserves the compound document streams. Use `part_atom`, `categories` and `parameters` for the family catalog. Binary element decoding has been verified on one 2023 layout. Other versions attempt catalog and stream access only. Check `diagnostics` for skipped partitions. The first document in each partition is primary. Additional documents have a `content_key`. The three element records contain the header, body and graphics, respectively. Use `rfa_graph` on demand to follow object references and inline fields.
+
+```cpp
+#include <nwd/rfa.hpp>
+#include <iostream>
+
+void inspect_graphics(const nwd::RfaData &family, const nwd::RfaElement &element) {
+    const auto &record = element.records[2];
+    auto graph = nwd::rfa_graph(family, record);
+    for (const auto &obj : graph.objects) {
+        std::cout << family.classes.at(obj.class_id).name << '\n';
+        for (nwd::Id i = obj.first; i < obj.first + obj.count; ++i) {
+            const auto &value = graph.values.at(i);
+            const auto &field = family.classes.at(value.schema).fields.at(value.field);
+            std::cout << field.name << " " << graph.bytes(record, i).size() << '\n';
+        }
+    }
+}
+```
+
+字段偏移以当前记录为基准，字节视图依赖记录存活。引用的 `target` 指向本图的 `objects`，空引用和外部文档句柄没有本地目标。数组与内嵌类通过 `first` 和 `count` 访问子值。无法识别的布局会使 `rfa_graph` 抛出 `nwd::Error`，原始记录仍可读取。
+
+Field offsets are relative to the record. Keep it alive while using byte views. Reference targets index the graph's `objects`. Null references and external document handles have no local target. Use `first` and `count` for the children of arrays and inline classes. An unsupported layout raises `nwd::Error` from `rfa_graph` and leaves the original record available.
+
+`geometry` 只提取部分图形字段，包括包围盒、直线、圆弧、椭圆和部分实例变换。用 `consumed` 查看提取位置。`rfa_path_candidates(project, owner_node, path_index)` 按 NWF 引用和实体编号返回各分区主文档中的候选项。调用方需判断修订版本及坐标关系。原生 RFA 不提供转换后的 NWC 分区，工程的 `complete` 为假。
+
+`geometry` extracts selected fields including bounds, lines, arcs, ellipses and some instance transforms. Check `consumed` for the extent of this projection. `rfa_path_candidates(project, owner_node, path_index)` matches the NWF reference and entity ID against each partition's primary document. Callers must resolve revision and coordinate differences. Native RFA sources lack a converted NWC partition and leave the project incomplete.
+
 ### FBX 几何与引用 / FBX geometry and references
 
 包含 [nwd/fbx.hpp](include/nwd/fbx.hpp) 后，可直接构造 `nwd::FbxData(file, options)`，也可从 `load_project()` 返回的 `ProjectSource::fbx` 读取。NWF 的多次引用共享同一文件的 FBX 数据，各自保留引用节点。优先级仍遵循工程的重映射和 NWC 缓存规则。`resolve_external_geometry = false` 会关闭 NWF 中直接引用的 FBX 加载。原生 FBX 源的 `scene` 和 `nwf` 均为空，文件版本见 `fbx->version`。字符串和数组视图要求源对象保持存活。

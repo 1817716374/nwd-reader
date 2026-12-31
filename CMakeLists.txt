@@ -31,7 +31,7 @@ include(cmake/NwdExpat.cmake)
 add_library(nwd_reader STATIC src/container.cpp src/geometry.cpp src/primitives.cpp src/text.cpp src/billboard.cpp src/fragment_view.cpp src/attributes.cpp src/scene.cpp src/metadata.cpp src/viewpoints.cpp src/access.cpp src/partition_fields.cpp src/nwf.cpp src/project.cpp src/affine_factor.cpp src/view_transforms.cpp src/surface_frame.cpp src/clip_box.cpp src/clip_state.cpp src/clip_planes.cpp src/clip_loading.cpp src/assets.cpp src/asset_graph.cpp src/asset_values.cpp src/schema.cpp src/products.cpp src/clash.cpp src/annotations.cpp src/animation.cpp src/blowfish.cpp src/database.cpp src/lightworks.cpp src/selection.cpp src/property_index.cpp src/search_values.cpp src/saved_paths.cpp src/node_guids.cpp src/rcs.cpp src/rcp.cpp src/dwfx.cpp src/dwfx_text.cpp src/studio_normals.cpp third_party/tiny-aes/aes.c)
 set_source_files_properties(third_party/tiny-aes/aes.c PROPERTIES COMPILE_DEFINITIONS "CBC=0;CTR=0;AES_init_ctx=nwd_lwa_aes_init;AES_ECB_decrypt=nwd_lwa_aes_decrypt;AES_ECB_encrypt=nwd_lwa_aes_encrypt")
 add_library(nwd::reader ALIAS nwd_reader)
-target_sources(nwd_reader PRIVATE src/fbx.cpp src/fbx_decoder.c)
+target_sources(nwd_reader PRIVATE src/fbx.cpp src/fbx_decoder.c src/rfa.cpp)
 install(FILES third_party/ufbx/LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/nwd/licenses RENAME ufbx.txt)
 target_sources(nwd_reader PRIVATE src/path_dictionary.cpp src/grid.cpp src/grid_project.cpp src/redline.cpp src/spatial.cpp src/tagged_transform.cpp)
 target_sources(nwd_reader PRIVATE src/inline_partition.cpp src/inline_model.cpp src/protein_schema.cpp

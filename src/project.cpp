@@ -3,6 +3,7 @@
 #include "asset_textures.hpp"
 #include "nwd/studio.hpp"
 #include "nwd/fbx.hpp"
+#include "nwd/rfa.hpp"
 #include "studio_points.hpp"
 #include "dwfx_cache.hpp"
 #include "matrix4.hpp"
@@ -1314,7 +1315,12 @@ class Loader {
         require(!root || (selector.empty() && !options.root_sheet_id &&
                           !options.use_saved_default_sheet),
                 "external source has no NWF context or sheet");
-        if (native_ext == ".fbx") {
+        if (native_ext == ".rfa") {
+          src.rfa = std::make_shared<const RfaData>(file, options.reader);
+          for (const auto &diagnostic : src.rfa->diagnostics)
+            missing(utf8(file) + ": " + diagnostic);
+          missing(utf8(file) + ": partial RFA geometry and element bodies");
+        } else if (native_ext == ".fbx") {
           src.fbx = std::make_shared<const FbxData>(file, options.reader);
           for (const auto &warning : src.fbx->warnings)
             missing(utf8(file) + ": FBX: " + std::string(warning.description));
@@ -3713,20 +3719,20 @@ class Loader {
         if (c >= 'A' && c <= 'Z')
           c += 'a' - 'A';
       const bool cloud = ext == ".rcs" || ext == ".rcp";
-      const bool fbx = ext == ".fbx";
-      if ((!options.resolve_external_geometry && (cloud || (fbx && depth))) ||
+      const bool native = ext == ".fbx" || ext == ".rfa";
+      if ((!options.resolve_external_geometry && (cloud || (native && depth))) ||
           (cloud && !options.load_external_rcs) ||
           (ext == ".rcp" && !options.max_external_rcp_runtime_records)) {
         out.nodes[node].status = "disabled";
         out.nodes[node].placement_supported = false;
-        missing((fbx ? "FBX loading disabled: " : "point cloud loading disabled: ") +
+        missing((native ? "external model loading disabled: " : "point cloud loading disabled: ") +
                 utf8(file));
         return;
       }
       sid = source(file, depth ? std::string_view(partition)
                                : nwf_context_namespace,
                    studio_reference, depth == 0,
-                   cloud || fbx ? std::string_view(ext) : std::string_view{});
+                   cloud || native ? std::string_view(ext) : std::string_view{});
     } catch (const std::exception &e) {
       out.nodes[node].status = "parse_error";
       missing(utf8(file) + ": " + e.what());
@@ -3744,7 +3750,8 @@ class Loader {
     }
     out.nodes[node].source = sid;
     out.nodes[node].status = "loaded";
-    if (out.sources[sid].rcs || out.sources[sid].rcp || out.sources[sid].fbx)
+    if (out.sources[sid].rcs || out.sources[sid].rcp || out.sources[sid].fbx ||
+        out.sources[sid].rfa)
       return;
     if (scene) {
       for (const auto &w : scene->warnings)
@@ -3897,6 +3904,9 @@ class Loader {
                 ++placed_models;
               }
             require(placed_models != 0, "reference has no model partition");
+          } else if (cs.rfa) {
+            out.nodes[child].placement_supported = false;
+            missing(r.name + ": RFA records without converted NWC partition");
           } else if (cs.fbx) {
             // FBX matrices resolve the native hierarchy only. No converted
             // partition IDs or NWC base transform are available here.
