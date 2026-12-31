@@ -1,4 +1,6 @@
 #include "internal.hpp"
+#include <nwd/clash.hpp>
+#include <limits>
 #include <shared_mutex>
 
 namespace nwd {
@@ -615,4 +617,128 @@ ClashAnalysis ClashPathIndex::analyze(Id owner, Id block,
     detail::clash_annotations(*saved, version, out, options.max_annotations);
   return out;
 }
+ClashTestTiming clash_test_timing(const ClashTest &test, uint32_t version) noexcept {
+  ClashTestTiming out;
+  if (test.run_time && *test.run_time != 0)
+    out.last_run_unix_seconds = test.run_time;
+  if (test.type != 4) {
+    if (version >= 94)
+      out.stored_step_seconds = test.simulation_step;
+    out.effective_step_seconds = out.stored_step_seconds.value_or(0.1);
+  }
+  return out;
+}
+
+ClashIssueDates clash_issue_dates(const ClashResult &result) noexcept {
+  auto date = [](std::optional<int64_t> value) {
+    return value && *value == 0 ? std::nullopt : value;
+  };
+  return {date(result.created_time), date(result.approved_time),
+          date(result.resolved_time)};
+}
+
+std::optional<ClashEventTiming>
+clash_event_timing(const ClashSimulationEvent &event) noexcept {
+  const auto kind = event.kind();
+  if (!kind || *kind == ClashSimulationType::none)
+    return {};
+  const auto clock = *kind == ClashSimulationType::timeliner
+                         ? ClashClock::unix_utc
+                         : ClashClock::animation_elapsed;
+  return ClashEventTiming{clock, event.times[0], event.times[1],
+                          event.minimum_time_offset()};
+}
+
+std::optional<ClashInstant> ClashEventTiming::minimum() const noexcept {
+  if (!minimum_offset_seconds)
+    return {};
+  const double delta = *minimum_offset_seconds;
+  if (!(delta >= 0 && delta < 0x1p63))
+    return {};
+  const auto whole = static_cast<int64_t>(delta);
+  if (start_seconds > std::numeric_limits<int64_t>::max() - whole)
+    return {};
+  return ClashInstant{clock, start_seconds + whole, delta - double(whole)};
+}
+
+std::vector<ClashTimeline> clash_timelines(const ProductData &data, Id block,
+                                           uint64_t max_items) {
+  require(block < data.blocks.size(), "missing clash timeline block");
+  const auto &b = data.blocks[block];
+  const auto *saved = std::get_if<SavedItems>(&b.value);
+  require(b.status == ProductStatus::decoded && saved,
+          "expected decoded saved items for clash timelines");
+  const auto &items = saved->items;
+  require(items.size() <= max_items && items.size() < none,
+          "clash timeline item limit");
+  std::vector<ClashTimeline> out;
+  struct Frame {
+    Id item, row;
+  };
+  std::vector<Frame> stack;
+  auto merge = [](ClashTimeRange &to, const ClashTimeRange &from) {
+    if (!from.count)
+      return;
+    if (!to.count || from.start_seconds < to.start_seconds) {
+      to.first = from.first;
+      to.start_seconds = from.start_seconds;
+    }
+    if (!to.count || from.end_seconds > to.end_seconds) {
+      to.last = from.last;
+      to.end_seconds = from.end_seconds;
+    }
+    to.count += from.count;
+  };
+  auto close = [&] {
+    const Id row = stack.back().row;
+    stack.pop_back();
+    if (row != none && !stack.empty() && stack.back().row != none) {
+      const auto &child = out[row];
+      auto &parent = out[stack.back().row];
+      merge(parent.timeliner, child.timeliner);
+      merge(parent.animator, child.animator);
+      parent.no_event += child.no_event;
+    }
+  };
+  for (Id i = 0; i < items.size(); ++i) {
+    const auto &item = items[i];
+    while (!stack.empty() && stack.back().item != item.parent)
+      close();
+    require(!stack.empty() || item.parent == none, "invalid clash timeline parent");
+    const Id parent = stack.empty() ? none : stack.back().row;
+    if (const auto *result = std::get_if<ClashResult>(&item.clash)) {
+      require(parent != none, "orphan clash timeline result");
+      auto &row = out[parent];
+      const auto &e = result->simulation;
+      if (const auto time = clash_event_timing(e)) {
+        auto &range = time->clock == ClashClock::unix_utc ? row.timeliner
+                                                          : row.animator;
+        merge(range, {i, i, time->start_seconds, time->end_seconds, 1});
+      } else {
+        require(e.type == 0, "unknown clash timeline event");
+        ++row.no_event;
+      }
+      continue;
+    }
+    const bool test = std::holds_alternative<ClashTest>(item.clash);
+    if (!test && !std::holds_alternative<ClashResultGroup>(item.clash)) {
+      // TestRoot, FieldRoot, StatusRoot and their saved folders.
+      require(parent == none && (item.type == 4 || item.type == 53 ||
+                                 item.type == 54 || item.type == 55),
+              "unexpected clash timeline item");
+      stack.push_back({i, none});
+      continue;
+    }
+    require(!test || parent == none, "nested clash timeline test");
+    const Id owner = test ? i : parent == none ? none : out[parent].test;
+    stack.push_back({i, static_cast<Id>(out.size())});
+    auto &row = out.emplace_back();
+    row.item = i;
+    row.test = owner;
+  }
+  while (!stack.empty())
+    close();
+  return out;
+}
+
 } // namespace nwd

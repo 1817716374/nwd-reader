@@ -1,5 +1,6 @@
 #include <nwd/reader.hpp>
 #include <nwd/timeliner.hpp>
+#include <nwd/clash.hpp>
 #include <iostream>
 
 static const char *status_name(nwd::ProductStatus status) {
@@ -302,9 +303,17 @@ static int run(const std::filesystem::path &path) {
                     << '\n';
           if (item.selection)
             locate(*item.selection);
-          if (const auto *test = std::get_if<nwd::ClashTest>(&item.clash))
+          if (const auto *test = std::get_if<nwd::ClashTest>(&item.clash)) {
             for (const auto &selection : test->selections)
               locate(selection);
+            const auto timing = nwd::clash_test_timing(*test, data.version);
+            if (auto run = timing.last_run_unix_seconds)
+              std::cout << "    last run (Unix seconds)=" << *run << '\n';
+            if (auto step = timing.effective_step_seconds)
+              std::cout << "    step (seconds)=" << *step
+                        << (timing.stored_step_seconds ? " stored" : " default")
+                        << '\n';
+          }
           if (const auto *task =
                   std::get_if<nwd::TimeLinerTask>(&item.timeliner)) {
             if (task->implicit_selection)
@@ -321,8 +330,16 @@ static int run(const std::filesystem::path &path) {
               std::cout << "    task=" << event.name
                         << " source=" << event.task_source().value_or("")
                         << " sync ID=" << event.task_sync_id().value_or("") << '\n';
-            if (auto offset = event.minimum_time_offset())
-              std::cout << "    minimum time offset=" << *offset << '\n';
+            if (auto time = nwd::clash_event_timing(event)) {
+              std::cout << (time->clock == nwd::ClashClock::unix_utc
+                                ? "    Unix seconds "
+                                : "    animation seconds ")
+                        << time->start_seconds << " to " << time->end_seconds
+                        << '\n';
+              if (auto at = time->minimum())
+                std::cout << "    minimum distance at " << at->seconds
+                          << " + " << at->fraction << " s\n";
+            }
           }
           if (item.sheet_info)
             std::cout << "    sheet=" << item.sheet_info->sheet_id << '\n';

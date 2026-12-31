@@ -942,6 +942,27 @@ A TimeLiner event stores the task label in `name`. The borrowed views `task_sour
 | `clash_task_source` | 0 | 数据源名称 / source label |
 | `clash_task_sync_id` | 1 | 数据源名称和同步 ID / source label and synchronization ID |
 
+**碰撞时间 / Clash timing**
+
+引入 `<nwd/clash.hpp>`。用结果本身的事件类型选择时间基准。TimeLiner 的起止值是 UTC Unix 秒，Animator 的起止值是动画经过秒数。两个基准的零都有效。`minimum()` 把事件开始时间加上最小距离出现时的偏移秒数，分别保留整数秒和小数部分。偏移可能大于一秒。偏移缺失、负数、非有限或计算越界时返回空，原始字段仍可读。
+
+Include `<nwd/clash.hpp>`. Each result selects its own clock. TimeLiner uses UTC Unix seconds and Animator uses elapsed animation seconds. Zero is valid for both. `minimum()` adds the offset of the minimum distance sample to the event start, keeping whole and fractional seconds separate. The offset can exceed one second. Missing, negative, nonfinite or overflowing offsets yield no instant. Raw values remain available.
+
+```cpp
+auto timing = nwd::clash_test_timing(test, data.version);
+auto dates = nwd::clash_issue_dates(result);
+if (auto event = nwd::clash_event_timing(result.simulation)) {
+  if (auto at = event->minimum()) {
+    // at->clock, at->seconds, at->fraction
+  }
+}
+auto ranges = nwd::clash_timelines(data, block_id);
+```
+
+标准测试从文件版本 94 起保存步长，旧版缺失时有效值为 0.1 秒。自定义测试没有步长。测试上次运行和结果创建、批准、解决日期以 Unix 秒表示，零值按未设置处理。`clash_timelines` 对已解码的碰撞块按原顺序返回每个测试及结果组的汇总。两个时间范围分别统计，`count` 非零时 `first` 和 `last` 指向最早开始和最晚结束的结果。相同时间取首项，`no_event` 统计无模拟事件的结果。
+
+Standard tests store their step from wire version 94. Earlier standard tests default to 0.1 seconds. Custom tests have no step. Last run, creation, approval and resolution dates use Unix seconds with zero treated as unset. For a decoded clash block, `clash_timelines` returns each test and result group in saved order. Each clock has its own range. When `count` is nonzero, `first` and `last` identify the results with the earliest start and latest end. Ties select the first saved result. `no_event` counts results without simulation events.
+
 **Presenter 场景数据 / Presenter scene data**
 
 用 `Document::read_products()` 按块读取。先检查 `ProductBlock::status`，再对 `value` 使用 `std::get_if`。前景的 `PresenterForeground::foreground` 和灯光、背景共用实体结构。`mode_saved` 区分已保存的模式和省略的模式。模式 2 省略实体内容。渲染样式 `RenderStyleData` 可带归档或 `legacy_shader`。环境归档在 `PresenterEnvironment::archive`。RPC 的每个实体有一个归档索引和一组原始 XYZ 坐标，位置按文件顺序保存。
