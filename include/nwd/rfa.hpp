@@ -234,10 +234,16 @@ struct RfaGroup {
   std::optional<std::array<double, 3>> model_test;
   bool use_test = false, select_by_test = false;
 };
+struct RfaGraphicInfo {
+  Id object, tag, command, style,
+      flags; // GInfo.m_categoryId is a graphics style ID
+};
 struct RfaPlacement {
   Id object, info, embedded, forbidden_target, tag;
   bool resolve_in_view, has_scale;
   std::optional<RfaInstance> instance;
+  Id document_handle =
+      none; // InstanceInfo.m_cda.m_pDoc, 1 is the owning document
 };
 struct RfaFilling {
   Id object, face, data, pattern, color, flags;
@@ -290,6 +296,7 @@ struct RfaTopology {
     };
     Kind kind = Kind::other;
     Id index = none;
+    Id graphic_info = none; // index in graphic_info, independent of kind
   };
   std::vector<Index> by_object;
   std::vector<RfaProfile> profiles;
@@ -306,6 +313,7 @@ struct RfaTopology {
   std::vector<RfaLoop> loops;
   std::vector<RfaSurface> surfaces;
   std::vector<Id> unprojected_surfaces;
+  std::vector<RfaGraphicInfo> graphic_info;
 };
 RfaTopology rfa_topology(const RfaData &, const RfaElement &,
                          const Options & = {});

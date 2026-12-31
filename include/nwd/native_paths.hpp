@@ -1,5 +1,5 @@
 #pragma once
-#include "nwd/rfa.hpp"
+#include "nwd/rfa_assembly.hpp"
 
 namespace nwd {
 // Evidence for one native reference occurrence in a SceneSet PathMap.
@@ -31,5 +31,37 @@ struct NwfNativePaths {
   std::span<const NwfNativePath> find(Id path) const noexcept;
 };
 NwfNativePaths nwf_native_paths(const Project &, Id owner,
+                                const Options & = {});
+// A saved entity path can repeat the same symbol at successive levels.
+// Match whole ancestor chains to local placements in one explicit revision.
+struct NwfRfaAssembly {
+  struct Entity {
+    Id path, element; // path map ID and document element index
+    std::optional<bool> guid_match;
+  };
+  struct Target {
+    Id frame;                          // index in assembly.frames
+    std::optional<RfaMatrix> to_owner; // local feet to owning NWF units
+    std::optional<std::array<double, 6>> tight_bounds;
+    std::optional<double> max_bounds_error; // owning NWF units, comparison only
+  };
+  enum class Status {
+    matched,
+    file_mismatch,
+    missing_entity,
+    ambiguous_entity,
+    guid_mismatch,
+    no_frame
+  };
+  Status status = Status::no_frame;
+  Id node = none, owner = none, path = none, partition = none;
+  bool file_guid = false;
+  std::vector<Entity> entities; // root to leaf including repetitions
+  RfaAssembly assembly;
+  std::vector<Target> targets; // retain every matching placement
+};
+// Only an explicit, supported reference base produces owner coordinates.
+// Project placement, transform overrides and revision choice remain separate.
+NwfRfaAssembly nwf_rfa_assembly(const Project &, Id node, Id path, Id partition,
                                 const Options & = {});
 } // namespace nwd

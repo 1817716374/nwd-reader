@@ -497,6 +497,43 @@ void inspect_native(const nwd::Project& project, nwd::Id owner) {
 
 `corroborated_voxel()` applies only to directly referenced metric RCS files with an identity reference and translation-only scan placement. It requires matching file and scan GUIDs, an in-range voxel ordinal and agreement on all six bounds within 0.000001 m. Files without a saved GUID can yield exact name candidates. Group paths identify saved groups only. These queries leave NWC paths, project completeness and placement status unchanged.
 
+#### 族实例和路径坐标 / Family instances and path coordinates
+
+`rfa_assembly(family, partition, document, element)` 接受三个下标。每次调用只为同一元素读取一份拓扑。`occurrences` 按前序保留节点、父级、子槽和过滤组。每个实例通过 `frame` 找到共享定义和列主序变换 `to_root`，从定义局部英尺映射到根元素英尺。检查每个节点的 `status`。缺失、重复、错误类型、循环引用和不支持的放置分别报告。过滤条件保留在原分组上，调用方决定可见性。
+
+`rfa_assembly(family, partition, document, element)` takes three indices. Each call reads a given element's topology once. The preorder `occurrences` list preserves parents, child slots and filter groups. Each instance's `frame` identifies a shared definition and a column-major `to_root` matrix from local feet to root feet. Check each node's `status` for missing, ambiguous, mistyped, cyclic or unsupported references. Inspect group conditions separately for visibility.
+
+在 `topology.by_object[object]` 中读取 `graphic_info` 下标。若不等于 `nwd::none`，从 `topology.graphic_info` 获取标签、控制命令、样式编号和标志。用 `rfa_style_link` 解析样式，再用该样式所在文档和 `style->category` 调用 `rfa_category_link`。内建类别可能只有编号。
+
+Use the `graphic_info` index in `topology.by_object[object]` unless it is `nwd::none`. The corresponding `topology.graphic_info` entry holds the tag, control command, style ID and flags. Resolve the style with `rfa_style_link`, then pass its document and `style->category` to `rfa_category_link`. Some built-in categories have only a saved ID.
+
+```cpp
+#include <nwd/native_paths.hpp>
+
+void inspect_family_path(const nwd::Project& project, nwd::Id node,
+                         nwd::Id path, nwd::Id partition) {
+    auto result = nwd::nwf_rfa_assembly(project, node, path, partition);
+    if (result.status != nwd::NwfRfaAssembly::Status::matched) return;
+    for (const auto& target : result.targets) {
+        const auto& frame = result.assembly.frames.at(target.frame);
+        const auto& def = result.assembly.definitions.at(frame.definition);
+        if (!target.to_owner) continue;
+        auto edges = nwd::rfa_edge_bounds(def.topology, *target.to_owner);
+        if (edges.sides) {
+            // edges.bounds, edges.extrema, edges.unlocated
+        }
+    }
+}
+```
+
+传入原生 RFA 引用节点、所属 NWF 的实体路径和明确选择的分区下标。`entities` 保留路径中连续重复的符号，`targets` 保留匹配整条实体链的各次放置。只有支持的显式引用基变换才提供 `to_owner`，输出单位为所属 NWF 的长度单位。外层工程放置和变换覆盖需另行处理。匹配结果不能证明已选中正确修订或已恢复转换后的 NWC 路径。
+
+Pass the native RFA reference node, an entity path in its owning NWF and an explicit partition index. `entities` preserves repeated symbols along the path. `targets` retains every placement matching the entity chain. A supported explicit reference base provides `to_owner` in the owning NWF's units. Handle enclosing project placements and transform overrides separately. A match establishes neither the active revision nor the converted NWC path.
+
+`rfa_edge_point` 按边对象编号、采样序号和侧别（0 或 1）从已存 UV 恢复局部点。序号从起点开始，依次经过内部采样和终点。无相邻面时返回空。不支持的曲面或曲线求值会抛出异常。`rfa_edge_bounds` 仅统计本定义的边采样，保留极值来源。它不包含嵌套定义、独立曲线或未采样的曲面内部。另用 `target.tight_bounds` 读取变换后的存档包围盒。
+
+`rfa_edge_point` evaluates a saved UV pair by edge object, sample index and side (0 or 1). Samples run from the first endpoint through the interior to the last endpoint. A missing adjacent face yields an empty result. Unsupported surface or curve evaluation throws. `rfa_edge_bounds` reports sampled extrema and their sources for this definition only. Nested definitions, standalone curves and unsampled surface interiors are excluded. Read the transformed stored box separately from `target.tight_bounds`.
+
 ### FBX 几何与引用 / FBX geometry and references
 
 包含 [nwd/fbx.hpp](include/nwd/fbx.hpp) 后，可直接构造 `nwd::FbxData(file, options)`，也可从 `load_project()` 返回的 `ProjectSource::fbx` 读取。NWF 的多次引用共享同一文件的 FBX 数据，各自保留引用节点。优先级仍遵循工程的重映射和 NWC 缓存规则。`resolve_external_geometry = false` 会关闭 NWF 中直接引用的 FBX 加载。原生 FBX 源的 `scene` 和 `nwf` 均为空，文件版本见 `fbx->version`。字符串和数组视图要求源对象保持存活。

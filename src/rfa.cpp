@@ -1,5 +1,8 @@
 #include "nwd/rfa.hpp"
 #include "nwd/rfa_properties.hpp"
+#include "nwd/rfa_assembly.hpp"
+#include "nwd/native_paths.hpp"
+#include "matrix4.hpp"
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -1610,9 +1613,10 @@ Id rfa_content_document(const RfaPartition &partition, const RfaGuid &key) {
   }
   return index;
 }
-RfaMaterialLink rfa_material_link(const RfaData &f, Id partition, Id document,
-                                  Id id) {
-  using S = RfaMaterialLink::Status;
+namespace {
+RfaElementLink element_link(const RfaData &f, Id partition, Id document, Id id,
+                            std::string_view type) {
+  using S = RfaElementLink::Status;
   if (id == none)
     return {};
   auto &docs = f.partitions.at(partition).documents;
@@ -1626,17 +1630,30 @@ RfaMaterialLink rfa_material_link(const RfaData &f, Id partition, Id document,
   if (found.index == none)
     return {S::missing, id, none, none};
   auto tag = docs[document].elements.at(found.index).class_id;
-  return {f.classes.at(tag).name == "MaterialElem" ? S::resolved
-                                                   : S::wrong_type,
-          id, document, found.index};
+  return {f.classes.at(tag).name == type ? S::resolved : S::wrong_type, id,
+          document, found.index};
 }
 
+} // namespace
+RfaMaterialLink rfa_material_link(const RfaData &f, Id partition, Id document,
+                                  Id id) {
+  return element_link(f, partition, document, id, "MaterialElem");
+}
+RfaElementLink rfa_style_link(const RfaData &f, Id partition, Id document,
+                              Id id) {
+  return element_link(f, partition, document, id, "GStyleElem");
+}
+RfaElementLink rfa_category_link(const RfaData &f, Id partition, Id document,
+                                 Id id) {
+  return element_link(f, partition, document, id, "CategoryElem");
+}
 namespace {
 struct TopologyReader : Projection<RfaTopology> {
   using Kind = RfaTopology::Index::Kind;
   template <class T> T &add(std::vector<T> &items, Id id, Kind k) {
     b.take(1, sizeof(T));
-    result.by_object[id] = {k, static_cast<Id>(items.size())};
+    result.by_object[id].kind = k;
+    result.by_object[id].index = static_cast<Id>(items.size());
     auto &v = items.emplace_back();
     v.object = id;
     return v;
@@ -1678,6 +1695,10 @@ struct TopologyReader : Projection<RfaTopology> {
       v.kind = P::hermite;
       v.periodic = get<uint8_t>(o, "m_Periodic") != 0;
       v.nodes = items<RfaProfile::Node>(o, "m_NodeArray");
+      for (size_t j = 0; j < v.nodes.size(); ++j)
+        check(std::isfinite(v.nodes[j].parameter) &&
+                  (!j || v.nodes[j - 1].parameter < v.nodes[j].parameter),
+              "invalid RFA Hermite parameters");
     } else {
       v.kind = P::nurbs;
       v.degree = get(o, "m_Degree");
@@ -1699,6 +1720,28 @@ struct TopologyReader : Projection<RfaTopology> {
     auto &o = result.graph.objects[id];
     const auto &t = f.classes[o.class_id];
     const auto &name = t.name;
+    if (o.count) {
+      const auto &v = result.graph.values[o.first];
+      const auto &base = f.classes[v.schema];
+      if (base.name == "GNode" && base.fields[v.field].name == "m_GInfo") {
+        const auto &info = f.classes.at(base.fields[v.field].target);
+        check(info.name == "GInfo" && info.version == 12 &&
+                  v.kind == RfaValue::Kind::inline_class,
+              "unsupported RFA GInfo");
+        RfaObject g{base.fields[v.field].target,
+                    none,
+                    v.first,
+                    v.count,
+                    v.offset,
+                    v.end};
+        b.take(1, sizeof(RfaGraphicInfo));
+        result.by_object[id].graphic_info =
+            static_cast<Id>(result.graphic_info.size());
+        result.graphic_info.push_back(
+            {id, get(g, "m_tag"), get(g, "m_controlCommand"),
+             get(g, "m_categoryId"), get(g, "m_flags")});
+      }
+    }
     if ((name == "GLine" && t.version == 4) ||
         (name == "GArc" && t.version == 5) ||
         (name == "GEllipse" && t.version == 1) ||
@@ -1734,6 +1777,14 @@ struct TopologyReader : Projection<RfaTopology> {
           x.transform = get<std::array<double, 12>>(info, "m_Trf");
           x.symbol = get(info, "m_symbolId");
           x.representation = get(info, "m_GRepId");
+          const auto &cda = value(info, "m_cda");
+          check(cda.kind == RfaValue::Kind::inline_class && cda.count == 1,
+                "unsupported RFA document access");
+          const auto &doc = result.graph.values[cda.first];
+          check(doc.kind == RfaValue::Kind::reference &&
+                    f.classes[doc.schema].fields[doc.field].name == "m_pDoc",
+                "invalid RFA instance document");
+          v.document_handle = doc.wire_reference;
         }
       }
     } else if (name == "GFilling" && t.version == 6) {
@@ -1904,11 +1955,11 @@ struct TopologyReader : Projection<RfaTopology> {
       }
   }
 };
-} // namespace
-RfaTopology rfa_topology(const RfaData &f, const RfaElement &e,
-                         const Options &options) {
-  TopologyReader reader{
-      {f, e.records[2], {}, {options.max_objects, options.max_decoded_chunk}}};
+RfaTopology topology(const RfaData &f, const RfaElement &e, Budget &budget) {
+  TopologyReader reader{{f, e.records[2], {}, budget}};
+  Options options;
+  options.max_objects = budget.objects;
+  options.max_decoded_chunk = budget.remaining;
   reader.read_graph(options);
   auto &out = reader.result;
   reader.b.take(out.graph.objects.size(), sizeof(RfaTopology::Index));
@@ -1916,7 +1967,460 @@ RfaTopology rfa_topology(const RfaData &f, const RfaElement &e,
   for (Id i = 0; i < out.graph.objects.size(); i++)
     reader.project(i);
   reader.order();
+  budget = reader.b;
   return std::move(out);
+}
+} // namespace
+RfaTopology rfa_topology(const RfaData &f, const RfaElement &e,
+                         const Options &opts) {
+  Budget budget{opts.max_objects, opts.max_decoded_chunk};
+  return topology(f, e, budget);
+}
+
+namespace {
+void finite_matrix(const RfaMatrix &m) {
+  for (double v : m)
+    check(std::isfinite(v), "nonfinite RFA matrix");
+}
+using Point3 = std::array<double, 3>;
+Point3 profile_point(const RfaProfile &p, double t) {
+  using K = RfaProfile::Kind;
+  Point3 x = p.origin;
+  check(std::isfinite(t), "nonfinite RFA profile parameter");
+  if (p.kind == K::line) {
+    for (unsigned i = 0; i < 3; ++i)
+      x[i] += t * p.x_axis[i];
+  } else if (p.kind == K::arc || p.kind == K::ellipse) {
+    double a = std::cos(t) * p.radii[0], b = std::sin(t) * p.radii[1];
+    for (unsigned i = 0; i < 3; ++i)
+      x[i] += a * p.x_axis[i] + b * p.y_axis[i];
+  } else if (p.kind == K::hermite) {
+    check(!p.periodic && p.nodes.size() >= 2,
+          "unsupported RFA Hermite profile");
+    auto it = std::lower_bound(
+        p.nodes.begin() + 1, p.nodes.end() - 1, t,
+        [](auto &node, double u) { return node.parameter < u; });
+    const auto &a = *(it - 1), &b = *it;
+    const double span = b.parameter - a.parameter;
+    check(std::isfinite(span) && span > 0, "invalid RFA Hermite interval");
+    double u = (t - a.parameter) / span, v = 1 - u;
+    for (unsigned i = 0; i < 3; ++i)
+      x[i] = v * v * ((1 + 2 * u) * a.point[i] + u * span * a.tangent[i]) +
+             u * u * ((3 - 2 * u) * b.point[i] - v * span * b.tangent[i]);
+  } else {
+    // Only the clamped single-span rational quadratic has independent
+    // edge-side evidence. Other splines retain their native arrays.
+    const auto &kn = p.knots;
+    check(p.rational && !p.closed && p.degree == 2 && p.controls.size() == 3 &&
+              kn.size() == 6 && kn[0] == kn[1] && kn[1] == kn[2] &&
+              kn[3] == kn[4] && kn[4] == kn[5] && kn[3] > kn[2],
+          "unsupported RFA edge spline");
+    const double u = (t - kn[2]) / (kn[3] - kn[2]), v = 1 - u;
+    const double weights[] = {v * v, 2 * u * v, u * u};
+    x = {};
+    double den = 0;
+    for (unsigned j = 0; j < 3; ++j) {
+      const auto &c = p.controls[j];
+      double w = weights[j] * c.weight;
+      den += w;
+      for (unsigned i = 0; i < 3; ++i)
+        x[i] += w * c.point[i];
+    }
+    check(std::isfinite(den) && den != 0, "invalid RFA spline weight");
+    for (double &value : x)
+      value /= den;
+  }
+  for (double v : x)
+    check(std::isfinite(v), "nonfinite RFA edge profile");
+  return x;
+}
+Point3 surface_point(const RfaTopology &t, const RfaSurface &s,
+                     const std::array<double, 2> &uv) {
+  using S = RfaSurface::Kind;
+  const double u = uv[0], v = uv[1];
+  check(std::isfinite(u) && std::isfinite(v), "invalid RFA edge UV");
+  auto profile = [&](unsigned i) -> const RfaProfile & {
+    const auto &b = t.by_object.at(s.profiles[i]);
+    check(b.kind == RfaTopology::Index::Kind::profile,
+          "unsupported RFA edge profile");
+    return t.profiles.at(b.index);
+  };
+  Point3 pt = s.origin;
+  if (s.kind == S::ruled) {
+    auto side = [&](unsigned i) {
+      if (s.profiles[i] == none)
+        return s.points[i];
+      const auto &p = profile(i);
+      return profile_point(p, p.parameters[0] +
+                                  u * (p.parameters[1] - p.parameters[0]));
+    };
+    auto a = side(0), b = side(1);
+    for (unsigned i = 0; i < 3; ++i)
+      pt[i] = a[i] + v * (b[i] - a[i]);
+  } else if (s.kind == S::plane) {
+    for (unsigned i = 0; i < 3; ++i)
+      pt[i] += u * s.x_axis[i] + v * s.y_axis[i];
+  } else {
+    double r = s.radius, h = v;
+    if (s.kind == S::revolution) {
+      auto p = profile_point(profile(0), v);
+      r = p[0];
+      h = p[2];
+    }
+    const double a = std::cos(u), b = std::sin(u);
+    for (unsigned i = 0; i < 3; ++i)
+      pt[i] += r * (a * s.x_axis[i] + b * s.y_axis[i]) + h * s.z_axis[i];
+  }
+  for (double x : pt)
+    check(std::isfinite(x), "nonfinite RFA edge point");
+  return pt;
+}
+} // namespace
+std::optional<std::array<double, 3>>
+rfa_edge_point(const RfaTopology &t, Id object, Id sample, unsigned side) {
+  using K = RfaTopology::Index::Kind;
+  const auto &idx = t.by_object.at(object);
+  check(idx.kind == K::edge && side < 2, "invalid RFA edge or side");
+  const auto &edge = t.edges.at(idx.index);
+  check(sample <= edge.interior.size() + 1, "invalid RFA edge sample");
+  if (edge.faces[side] == none)
+    return {};
+  const auto &fi = t.by_object.at(edge.faces[side]);
+  check(fi.kind == K::face, "invalid RFA edge face");
+  auto surface = t.faces.at(fi.index).surface;
+  check(surface != none, "missing RFA edge surface");
+  const auto &si = t.by_object.at(surface);
+  check(si.kind == K::surface, "unsupported RFA edge surface");
+  const auto &uv = sample == 0                     ? edge.endpoints[0]
+                   : sample > edge.interior.size() ? edge.endpoints[1]
+                                                   : edge.interior[sample - 1];
+  return surface_point(t, t.surfaces.at(si.index), uv[side]);
+}
+RfaEdgeBounds rfa_edge_bounds(const RfaTopology &t, const RfaMatrix &m) {
+  finite_matrix(m);
+  check(m[3] == 0 && m[7] == 0 && m[11] == 0 && m[15] == 1,
+        "non-affine RFA matrix");
+  RfaEdgeBounds out;
+  for (auto &e : t.edges) {
+    check(e.interior.size() < none - 2, "RFA edge sample limit");
+    for (Id j = 0; j < e.interior.size() + 2; ++j) {
+      bool have = false;
+      for (unsigned side = 0; side < 2; ++side) {
+        auto pt = rfa_edge_point(t, e.object, j, side);
+        if (!pt)
+          continue;
+        have = true;
+        for (unsigned k = 0; k < 3; ++k) {
+          double x = m[12 + k];
+          for (unsigned i = 0; i < 3; ++i)
+            x += m[4 * i + k] * (*pt)[i];
+          check(std::isfinite(x), "nonfinite RFA transformed edge");
+          if (!out.sides || x < out.bounds[k]) {
+            out.bounds[k] = x;
+            out.extrema[k] = {e.object, j, side};
+          }
+          if (!out.sides || x > out.bounds[k + 3]) {
+            out.bounds[k + 3] = x;
+            out.extrema[k + 3] = {e.object, j, side};
+          }
+        }
+        ++out.sides;
+      }
+      if (!have)
+        ++out.unlocated;
+    }
+  }
+  return out;
+}
+RfaMatrix rfa_instance_matrix(const RfaInstance &instance) {
+  auto m = detail::matrix4::identity();
+  // Trf stores three rows and the origin, unlike NWF's row-vector affine.
+  for (unsigned row = 0; row < 3; ++row) {
+    for (unsigned col = 0; col < 3; ++col)
+      m[4 * col + row] = instance.transform[3 * row + col];
+    m[12 + row] = instance.transform[9 + row];
+  }
+  finite_matrix(m);
+  return m;
+}
+std::array<double, 6> rfa_transform_bounds(const RfaMatrix &m,
+                                           const std::array<double, 6> &box) {
+  finite_matrix(m);
+  check(m[3] == 0 && m[7] == 0 && m[11] == 0 && m[15] == 1,
+        "non-affine RFA matrix");
+  for (unsigned i = 0; i < 3; ++i)
+    check(std::isfinite(box[i]) && std::isfinite(box[i + 3]) &&
+              box[i] <= box[i + 3],
+          "invalid RFA bounds");
+  std::array<double, 6> out{};
+  for (unsigned row = 0; row < 3; ++row) {
+    double low = m[12 + row], high = low;
+    for (unsigned col = 0; col < 3; ++col) {
+      double a = m[4 * col + row] * box[col],
+             b = m[4 * col + row] * box[col + 3];
+      low += std::min(a, b);
+      high += std::max(a, b);
+    }
+    check(std::isfinite(low) && std::isfinite(high), "RFA bounds overflow");
+    out[row] = low;
+    out[row + 3] = high;
+  }
+  return out;
+}
+namespace {
+RfaAssembly read_assembly(const RfaData &f, Id partition, Id document,
+                          Id element, Budget &b) {
+  using K = RfaTopology::Index::Kind;
+  using S = RfaOccurrence::Status;
+  const auto &doc = f.partitions.at(partition).documents.at(document);
+  RfaAssembly out;
+  out.partition = partition;
+  out.document = document;
+
+  std::map<Id, Id> cache;
+  auto definition = [&](Id index) {
+    auto it = cache.find(index);
+    if (it != cache.end())
+      return it->second;
+    b.take(1, sizeof(RfaDefinition) + 64);
+    auto id = static_cast<Id>(out.definitions.size());
+    const auto &e = doc.elements.at(index);
+    RfaTopology t;
+    if (e.geometry)
+      t = topology(f, e, b);
+    out.definitions.push_back({index, std::move(t)});
+    cache.emplace(index, id);
+    return id;
+  };
+  auto frame = [&](Id def, Id placement, const RfaMatrix &m) {
+    finite_matrix(m);
+    b.take(1, sizeof(RfaFrame));
+    out.frames.push_back({def, placement, m});
+    return static_cast<Id>(out.frames.size() - 1);
+  };
+  struct Step {
+    Id occurrence, next;
+  };
+  std::vector<Step> stack;
+  std::set<std::pair<Id, Id>> active;
+  auto enter = [&](Id parent, Id slot, Id frame_id, Id obj) {
+    b.take(1, sizeof(RfaOccurrence) + sizeof(Step) + 64);
+    auto def = out.frames[frame_id].definition;
+    const auto &t = out.definitions[def].topology;
+    S status = S::projected;
+    if (t.by_object.empty())
+      status = S::no_graphics;
+    else if (obj == none)
+      status = S::null_link;
+    else if (t.by_object.at(obj).kind == K::other)
+      status = S::unsupported;
+    else if (!active.emplace(def, obj).second)
+      status = S::cycle;
+    Id id = static_cast<Id>(out.occurrences.size());
+    out.occurrences.push_back({status, parent, slot, def,
+                               t.by_object.empty() ? none : obj, frame_id});
+    if (status == S::projected)
+      stack.push_back({id, 0});
+  };
+  enter(none, none,
+        frame(definition(element), none, detail::matrix4::identity()), 0);
+  while (!stack.empty()) {
+    auto &step = stack.back();
+    Id id = step.occurrence;
+    auto &occ = out.occurrences[id];
+    const auto &t = out.definitions[occ.definition].topology;
+    const auto &index = t.by_object.at(occ.object);
+    if (index.kind == K::group) {
+      const auto &g = t.groups.at(index.index);
+      if (step.next < g.children.size()) {
+        auto slot = step.next++;
+        enter(id, slot, occ.frame, g.children[slot]);
+        continue;
+      }
+    } else if (index.kind == K::placement && !step.next) {
+      ++step.next;
+      const auto &p = t.placements.at(index.index);
+      auto resolve = [&]() -> S {
+        if (!p.instance || p.document_handle != 1 || p.embedded != none ||
+            p.instance->representation != 0 || p.resolve_in_view)
+          return S::unsupported_placement;
+        auto found = lookup(doc, p.instance->symbol);
+        if (found.ambiguous)
+          return S::ambiguous_symbol;
+        if (found.index == none)
+          return S::missing_symbol;
+        const auto &e = doc.elements[found.index];
+        const auto &name = f.classes.at(e.class_id).name;
+        if (name != "FamilySymbol" && name != "MasterImportSymbol" &&
+            name != "SlaveImportSymbol")
+          return S::wrong_type;
+        auto m = detail::matrix4::multiply(out.frames[occ.frame].to_root,
+                                           rfa_instance_matrix(*p.instance));
+        auto target = definition(found.index);
+        if (active.contains({target, 0}))
+          return S::cycle;
+        enter(id, none, frame(target, id, m), 0);
+        return S::projected;
+      };
+      // Both definition() and enter() can reallocate the indexed arrays.
+      auto status = resolve();
+      if (status == S::projected)
+        continue;
+      occ.status = status;
+    }
+    active.erase({occ.definition, occ.object});
+    stack.pop_back();
+  }
+  return out;
+}
+} // namespace
+RfaAssembly rfa_assembly(const RfaData &f, Id partition, Id document,
+                         Id element, const Options &opts) {
+  Budget budget{opts.max_objects, opts.max_decoded_chunk};
+  return read_assembly(f, partition, document, element, budget);
+}
+NwfRfaAssembly nwf_rfa_assembly(const Project &p, Id node, Id path,
+                                Id partition, const Options &opts) {
+  using S = NwfRfaAssembly::Status;
+  const auto &child = p.nodes.at(node);
+  auto entity_path = [](const NwfPath &s) {
+    return (s.flags & 8) && s.entity && s.entity < none;
+  };
+  const auto &parent_source = p.sources.at(p.nodes.at(child.parent).source);
+  check(bool(parent_source.nwf), "expected SceneSet owner");
+  const auto &nwf = *parent_source.nwf;
+  const auto &ref = nwf.references.at(child.reference);
+  const auto &data = p.sources.at(child.source).rfa;
+  if (!data || ref.plugin != "LcNwcLoaderPlugin:lcldrevit" ||
+      !entity_path(nwf.paths.at(path)))
+    throw Error("expected NWF family occurrence and entity path");
+  const auto &doc = data->partitions.at(partition).documents.at(0);
+  NwfRfaAssembly out;
+  out.node = node;
+  out.owner = child.parent;
+  out.partition = partition;
+  out.path = path;
+  Budget budget{opts.max_objects, opts.max_decoded_chunk};
+  auto current = path;
+  while (nwf.paths[current].type != 32) {
+    const auto &saved = nwf.paths[current];
+    if (saved.flags & 8) {
+      budget.take(1, sizeof(NwfRfaAssembly::Entity));
+      if (!entity_path(saved)) {
+        out.status = S::missing_entity;
+        return out;
+      }
+      out.entities.push_back({current, none, {}});
+    }
+    if (saved.parent >= current) {
+      out.status = S::file_mismatch;
+      return out;
+    }
+    current = saved.parent;
+  }
+  const auto &file = nwf.paths[current];
+  out.file_guid = file.guid != RfaGuid{};
+  if (out.file_guid
+          ? (file.guid != ref.source_guid && file.guid != ref.reference_guid)
+          : (file.name.empty() || file.name != ref.name)) {
+    out.status = S::file_mismatch;
+    return out;
+  }
+  std::reverse(out.entities.begin(), out.entities.end());
+  for (auto &part : out.entities) {
+    const auto &saved = nwf.paths[part.path];
+    const auto id = static_cast<Id>(saved.entity);
+    auto found = lookup(doc, id);
+    if (found.ambiguous) {
+      out.status = S::ambiguous_entity;
+      return out;
+    }
+    if (found.index == none) {
+      out.status = S::missing_entity;
+      return out;
+    }
+    part.element = found.index;
+    if (saved.guid != RfaGuid{}) {
+      if (auto guid = rfa_element_guid(*data, id)) {
+        part.guid_match = *guid == saved.guid;
+        if (!*part.guid_match) {
+          out.status = S::guid_mismatch;
+          return out;
+        }
+      }
+    }
+  }
+  if (out.entities.empty()) {
+    out.status = S::missing_entity;
+    return out;
+  }
+  out.assembly =
+      read_assembly(*data, partition, 0, out.entities.front().element, budget);
+  const auto &assembly = out.assembly;
+  std::optional<RfaMatrix> base;
+  if ((ref.load_flags & 2) && !(ref.load_flags & ~3u) &&
+      !ref.orientation_flag) {
+    base = detail::reference_unit_transform(3, detail::matrix4::identity(), ref,
+                                            nwf.linear_units)
+               .matrix;
+  }
+  // A frame can advance the prefix only through its own placement parent.
+  budget.take(assembly.frames.size(), sizeof(Id));
+  std::vector<Id> matched(assembly.frames.size());
+  // Repeated links for the same symbol consume one placement. Compute
+  // each run once, even for many occurrences of a shared definition.
+  budget.take(out.entities.size(), sizeof(Id));
+  std::vector<Id> after(out.entities.size());
+  for (size_t end = after.size(); end; --end) {
+    after[end - 1] = end < after.size() && out.entities[end - 1].element ==
+                                               out.entities[end].element
+                         ? after[end]
+                         : static_cast<Id>(end);
+  }
+  for (Id i = 0; i < assembly.frames.size(); ++i) {
+    const auto &fr = assembly.frames[i];
+    Id from = 0;
+    if (fr.placement != none) {
+      auto parent = assembly.occurrences.at(fr.placement).frame;
+      from = matched.at(parent);
+      if (!from)
+        continue;
+    }
+    const auto &def = assembly.definitions.at(fr.definition);
+    if (from >= out.entities.size() ||
+        out.entities[from].element != def.element)
+      continue;
+    from = after[from];
+    matched[i] = from;
+    if (from != out.entities.size())
+      continue;
+    budget.take(1, sizeof(NwfRfaAssembly::Target));
+    auto &t = out.targets.emplace_back();
+    t.frame = i;
+    if (!base)
+      continue;
+    t.to_owner = detail::matrix4::multiply(*base, fr.to_root);
+    for (double v : *t.to_owner)
+      if (!std::isfinite(v))
+        throw Error("nonfinite NWF family placement");
+    const auto &geometry = doc.elements.at(def.element).geometry;
+    if (!geometry)
+      continue;
+    t.tight_bounds = rfa_transform_bounds(*t.to_owner, geometry->tight_bounds);
+    if (const auto &box = nwf.paths[path].bounds_bit16) {
+      double err = 0;
+      for (unsigned j = 0; j < 6; ++j) {
+        auto delta = std::abs((*box)[j] - (*t.tight_bounds)[j]);
+        if (!std::isfinite(delta))
+          throw Error("invalid NWF family bounds difference");
+        err = std::max(err, delta);
+      }
+      t.max_bounds_error = err;
+    }
+  }
+  if (!out.targets.empty())
+    out.status = S::matched;
+  return out;
 }
 std::optional<RfaGuid> rfa_element_guid(const RfaData &data, Id entity) {
   auto it = std::lower_bound(data.elements.begin(), data.elements.end(), entity,

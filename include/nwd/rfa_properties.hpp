@@ -206,6 +206,11 @@ struct RfaMaterialLink {
   Status status = Status::unset;
   Id id = none, document = none, element = none;
 };
+using RfaElementLink = RfaMaterialLink;
+RfaElementLink rfa_style_link(const RfaData &, Id partition, Id document,
+                              Id style);
+RfaElementLink rfa_category_link(const RfaData &, Id partition, Id document,
+                                 Id category);
 // Search the local document first, then the primary document only if
 // the ID is absent. The target must be a MaterialElem.
 RfaMaterialLink rfa_material_link(const RfaData &, Id partition, Id document,
