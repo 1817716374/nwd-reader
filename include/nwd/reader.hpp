@@ -3721,6 +3721,20 @@ struct TimeLinerSchedule {
   // Compares present endpoints independently of the enable switches.
   TimeLinerTaskStatus status() const noexcept;
 };
+struct TimeLinerCosts {
+  // Material, labor, equipment, subcontractor. The numeric slots and
+  // their presence flags are independent, including in the native total.
+  std::array<double, 4> values{};
+  std::array<bool, 4> present{};
+  bool complete() const noexcept {
+    return present[0] && present[1] && present[2] && present[3];
+  }
+  std::optional<double> total() const noexcept {
+    if (!present[0] && !present[1] && !present[2] && !present[3])
+      return std::nullopt;
+    return values[1] + values[0] + values[2] + values[3];
+  }
+};
 struct TimeLinerTask {
   bool enabled = false;
   std::string synchronization_id, display_id, task_type, data_source;
@@ -3742,6 +3756,11 @@ struct TimeLinerTask {
   std::optional<std::pair<std::string, double>> legacy_cost;
   bool task_type_is_null = false, data_source_is_null = false;
   std::array<bool, 2> animation_path_nulls{}, script_path_nulls{};
+  bool is_data_source_root() const noexcept;
+  TimeLinerCosts saved_costs() const noexcept { return {costs, cost_flags}; }
+  std::optional<double> progress() const noexcept {
+    return progress_flag ? std::optional<double>(progress_percent) : std::nullopt;
+  }
 };
 struct TimeLinerCsv {
   std::array<std::string, 4> fields; // source strings in serialized order
@@ -4402,6 +4421,22 @@ struct LegacyTimeLinerTaskLinks {
 std::vector<LegacyTimeLinerTaskLinks>
 legacy_timeliner_links(const ProductData &, Id task_block,
                        uint64_t max_tasks = 20000000);
+struct TimeLinerTaskSummary {
+  // All IDs are SavedItems.items slots in this block, never output offsets.
+  Id item = none, parent = none, child_count = 0;
+  LegacyTimeLinerLinkStatus parent_status = LegacyTimeLinerLinkStatus::absent;
+  // Nearest source root in the stored tree, including this row. A different
+  // explicit source is reported without rewriting either task's identity.
+  Id source_root = none;
+  bool source_conflict = false, unlinked_root = false;
+  TimeLinerSchedule schedule;
+  TimeLinerCosts costs;
+};
+// One row per task in file order. Folders and definitions have no rows.
+// Aggregates only verified task edges, without inserting runtime parents.
+std::vector<TimeLinerTaskSummary>
+timeliner_task_summaries(const ProductData &, Id task_block,
+                         uint64_t max_items = 20000000);
 struct LegacyTimeLinerState {
   bool flag = false;
   // Serialized parameters, without applying native runtime conversion.

@@ -851,6 +851,30 @@ For a fully decoded type-61 task, `saved.timeliner_schedule(item_id)` returns th
 
 Pass a legacy task type or default status block ID to `legacy_timeliner_appearance_links(products, block_id)`. Rows follow the stored state order. The default status has `nwd::none` for both `task_type` and `state`. Only mode 3 references a local appearance table. Use `appearance.block` and `appearance.index` when the link is `resolved`. Legacy `normalized()` divides each RGB component by 255. For both TimeLiner appearance formats, `transparency()` returns the stored transparency. The historical `opacity` field retains that same raw value.
 
+**任务树汇总 / Task hierarchy summaries**
+
+把已解码的 `LcTlTimelinerElement` 或 `LcTlTasksElement` 块号传给 `timeliner_task_summaries`。返回值按文件顺序只列任务。`item`、`parent` 和 `source_root` 都是该块 `SavedItems::items` 的下标。`child_count` 只计直接子任务。旧表中缺失、重名或成环的父项会保留 `parent_status`，汇总时跳过这些边。`source_root` 指向最近的数据源根任务，`source_conflict` 表示显式数据源与上层根不一致。此查询保留文件树，不添加运行时生成的父项。
+
+Pass the decoded `LcTlTimelinerElement` or `LcTlTasksElement` block ID to `timeliner_task_summaries`. The result includes only tasks in file order. `item`, `parent` and `source_root` index the block's `SavedItems::items`. `child_count` counts direct task children. Missing, ambiguous and cyclic legacy parent links retain their `parent_status` and are excluded from aggregation. `source_root` identifies the nearest data source root task. `source_conflict` flags an explicit source that differs from the enclosing root. The query preserves the saved hierarchy without creating runtime parents.
+
+```cpp
+// products is nwd::ProductData, b is a decoded TimeLiner task block ID.
+const auto& saved = std::get<nwd::SavedItems>(products.blocks.at(b).value);
+for (const auto& row : nwd::timeliner_task_summaries(products, b)) {
+    const auto& task = std::get<nwd::TimeLinerTask>(
+        saved.items.at(row.item).timeliner);
+    auto stored = task.saved_costs();
+    auto progress = task.progress();
+    auto summary = row.schedule.status();
+    auto total = row.costs.total();
+    bool all_costs_present = row.costs.complete();
+}
+```
+
+父任务的实际和计划日期分别取子树中可用的最早开始和最晚结束，保留父任务的启用标记。材料、人工、设备和分包成本按子任务顺序相加，父任务原值保留在 `saved_costs()`。金额与存在标记独立。任一子项有该类成本时，该类汇总包含所有子项的数值，否则该类清零。四类均缺失时 `total()` 为空，四类齐全时 `complete()` 为真。版本 248 前保存的旧成本对仍由 `legacy_cost` 返回。
+
+Actual and planned ranges independently take the earliest available start and latest available end in the subtree, preserving the parent's enable switches. Material, labor, equipment and subcontractor amounts are summed in child order. `saved_costs()` retains the original parent values. Numeric slots and presence flags are independent. When any child marks a category present, its sum includes all child values for that category. Otherwise the category is zeroed. `total()` is empty when all four are absent. `complete()` requires all four categories. The older cost pair stored before version 248 remains in `legacy_cost`.
+
 **保存项的跨模块引用 / Cross-module saved item references**
 
 需要从任务、碰撞或脚本追踪到具体保存项时，按源文件构造一次索引。索引仅读取已解码块。每行保留来源块、保存项、序列化槽位和脚本对象 ID，缺省 ID 为 `nwd::none`。同一个动作被多次引用时会保留每次出现。路径对的 `nulls` 区分空值与空字符串。两个字段都存在且元素有效时，空路径可指向元素根。区域选择沿用其旧版路径规则。

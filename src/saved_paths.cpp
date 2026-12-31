@@ -681,6 +681,181 @@ legacy_timeliner_links(const ProductData &data, Id task_block,
   }
   return out;
 }
+namespace {
+constexpr std::string_view tl_root_id = "ROOT-375208E7-EBD5-4FDD-A620-982BA3C05030";
+
+void merge_dates(TimeLinerDateRange &parent, const TimeLinerDateRange &child) {
+  if (child.start && (!parent.start || *child.start < *parent.start))
+    parent.start = child.start;
+  if (child.end && (!parent.end || *child.end > *parent.end))
+    parent.end = child.end;
+}
+void finish_dates(TimeLinerDateRange &range) {
+  if (range.start && range.end && *range.start > *range.end) {
+    range.start = range.end;
+    range.start_adjusted = true;
+  }
+}
+} // namespace
+bool TimeLinerTask::is_data_source_root() const noexcept {
+  return synchronization_id == tl_root_id && !data_source_is_null &&
+         !data_source.empty() && data_source.front() != '\0';
+}
+std::vector<TimeLinerTaskSummary>
+timeliner_task_summaries(const ProductData &data, Id task_block,
+                         uint64_t max_items) {
+  using detail::require;
+  using Status = LegacyTimeLinerLinkStatus;
+  require(data.blocks.size() == data.chunks.size() && task_block < data.blocks.size(),
+          "TimeLiner summary block ID");
+  const auto &block = data.blocks[task_block];
+  const auto *saved = std::get_if<SavedItems>(&block.value);
+  const bool legacy = tl_element(data, task_block) == "LcTlTasksElement";
+  require(block.status == ProductStatus::decoded && saved &&
+              (legacy || tl_element(data, task_block) == "LcTlTimelinerElement") &&
+              bool(saved->legacy_timeliner) == legacy,
+          "expected decoded TimeLiner task block");
+  const auto &items = saved->items;
+  require(items.size() < none && items.size() <= max_items,
+          "TimeLiner summary item limit");
+  std::vector<LegacyTimeLinerTaskLinks> links;
+  if (legacy)
+    links = legacy_timeliner_links(data, task_block, max_items);
+
+  // Keep compact task rows even when definitions and folders dominate.
+  std::vector<Id> row(items.size(), none);
+  Id count = 0;
+  for (Id i = 0; i < items.size(); ++i) {
+    const auto &item = items[i];
+    require(item.complete && (item.parent == none || item.parent < i),
+            "invalid TimeLiner item order");
+    if (item.type == 61)
+      row[i] = count++;
+    else
+      require(!legacy && (item.parent == none || row[item.parent] == none),
+              "non-task child in TimeLiner task hierarchy");
+  }
+  std::vector<TimeLinerTaskSummary> out(count);
+  struct Edges {
+    Id parent = none, first = none, next = none;
+  };
+  std::vector<Edges> edges(count);
+  for (Id i = 0; i < items.size(); ++i) {
+    if (row[i] == none)
+      continue;
+    auto &summary = out[row[i]];
+    summary.item = i;
+    if (legacy) {
+      summary.parent_status = links[i].parent.status;
+      if (summary.parent_status == Status::resolved)
+        summary.parent = links[i].parent.index;
+    } else if (items[i].parent != none && row[items[i].parent] != none) {
+      summary.parent = items[i].parent;
+      summary.parent_status = Status::resolved;
+    }
+  }
+  // Prepend in reverse file order so floating-point sums use sibling order.
+  for (Id i = count; i-- > 0;) {
+    if (out[i].parent == none)
+      continue;
+    auto &edge = edges[i];
+    edge.parent = row[out[i].parent];
+    edge.next = edges[edge.parent].first;
+    edges[edge.parent].first = i;
+    ++out[edge.parent].child_count;
+  }
+  auto task = [&](Id item) -> const TimeLinerTask & {
+    return std::get<TimeLinerTask>(items[item].timeliner);
+  };
+  auto enter = [&](Id i) {
+    auto &v = out[i];
+    const Id id = v.item;
+    v.schedule = saved->timeliner_schedule(id);
+    const auto &t = task(id);
+    if (!v.child_count) {
+      v.costs = t.saved_costs();
+    } else {
+      // Summary dates replace the parent's endpoints, not its enable flags.
+      const bool actual = v.schedule.actual.enabled;
+      const bool planned = v.schedule.planned.enabled;
+      v.schedule = {};
+      v.schedule.actual.enabled = actual;
+      v.schedule.planned.enabled = planned;
+    }
+    if (v.parent != none)
+      v.source_root = out[edges[i].parent].source_root;
+    bool root = t.is_data_source_root();
+    if (legacy) {
+      const auto &source = links[id].data_source;
+      const bool marker = items[id].name == "LcTlLinkRoot" &&
+                          t.synchronization_id == "LcTlLinkRoot";
+      v.unlinked_root = marker && source.status == Status::absent;
+      root = false;
+      if (source.status == Status::resolved) {
+        const auto &table = std::get<SavedItems>(data.blocks[source.block].value);
+        const auto &name = table.items[source.index].name;
+        root = (marker || t.synchronization_id == tl_root_id) &&
+               !table.items[source.index].name_is_null && !name.empty() &&
+               name.front() != '\0';
+        v.unlinked_root = marker && !root;
+        if (v.source_root != none && !t.synchronization_id.empty())
+          v.source_conflict = links[v.source_root].data_source.index != source.index;
+      }
+    } else if (v.source_root != none && !t.data_source_is_null &&
+               !t.data_source.empty()) {
+      v.source_conflict = t.data_source != task(v.source_root).data_source;
+    }
+    if (root)
+      v.source_root = id;
+    else if (v.unlinked_root)
+      v.source_root = none;
+  };
+  auto leave = [&](Id i) {
+    auto &v = out[i];
+    if (v.child_count)
+      for (size_t k = 0; k < 4; ++k)
+        if (!v.costs.present[k])
+          v.costs.values[k] = 0;
+    if (v.parent != none) {
+      auto &p = out[edges[i].parent];
+      merge_dates(p.schedule.actual, v.schedule.actual);
+      merge_dates(p.schedule.planned, v.schedule.planned);
+      for (size_t k = 0; k < 4; ++k) {
+        p.costs.values[k] += v.costs.values[k];
+        p.costs.present[k] |= v.costs.present[k];
+      }
+    }
+    // The recursive reader passes the unclamped extrema up the tree,
+    // then writes the locally ordered pair into each summary task.
+    if (v.child_count) {
+      finish_dates(v.schedule.actual);
+      finish_dates(v.schedule.planned);
+    }
+  };
+  // Walk both forward and backward legacy references without recursion.
+  for (Id root = 0; root < count; ++root) {
+    if (edges[root].parent != none)
+      continue;
+    Id i = root;
+    for (;;) {
+      enter(i);
+      if (edges[i].first != none) {
+        i = edges[i].first;
+        continue;
+      }
+      for (;;) {
+        leave(i);
+        if (i == root || edges[i].next != none)
+          break;
+        i = edges[i].parent;
+      }
+      if (i == root)
+        break;
+      i = edges[i].next;
+    }
+  }
+  return out;
+}
 struct SavedReferenceIndex::Impl {
   std::vector<SavedReference> rows;
   std::vector<std::vector<SavedItemLocation>> groups;

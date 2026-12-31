@@ -180,6 +180,25 @@ static int run(const std::filesystem::path &path) {
                     << " interval=" << settings.interval_size
                     << " unit=" << settings.interval_unit_code << '\n';
         }
+        const std::string_view name = data.chunks[i].name;
+        const auto kind = name.substr(name.rfind('\\') + 1);
+        if (kind == "LcTlTimelinerElement" || kind == "LcTlTasksElement") {
+          const auto summaries =
+              nwd::timeliner_task_summaries(data, static_cast<nwd::Id>(i));
+          for (const auto &row : summaries) {
+            std::cout << "  task item=" << row.item
+                      << " children=" << row.child_count
+                      << " summary status=" << static_cast<int>(row.schedule.status());
+            if (row.source_root != nwd::none)
+              std::cout << " source root=" << row.source_root;
+            if (row.source_conflict)
+              std::cout << " source conflict";
+            if (auto cost = row.costs.total())
+              std::cout << " cost=" << *cost
+                        << " complete=" << row.costs.complete();
+            std::cout << '\n';
+          }
+        }
         if (auto rows = std::get_if<nwd::SavedItems>(&block.value);
             rows && rows->legacy_timeliner &&
             !rows->legacy_timeliner->tasks.empty()) {
