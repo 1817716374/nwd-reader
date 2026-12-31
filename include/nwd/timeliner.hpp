@@ -51,4 +51,55 @@ struct TimeLinerSourceTree {
 // max_items limits both the input table and the resulting node count.
 TimeLinerSourceTree timeliner_source_tree(const ProductData &, Id task_block,
                                           uint64_t max_items = 20000000);
+
+enum class TimeLinerAnimationBehavior : uint32_t { scale, start, end };
+enum class TimeLinerCsvColumnStatus : uint8_t {
+  undefined, invalid_index, no_catalog, out_of_range, resolved
+};
+struct TimeLinerCsvColumn {
+  // fields[label_slot] and fields[id_slot] in the raw TimeLinerCsv record.
+  Id label_slot = none, id_slot = none;
+  TimeLinerCsvColumnStatus status = TimeLinerCsvColumnStatus::undefined;
+  // The stored position can be known even if the catalog is unavailable.
+  Id position = none, available = none;
+  bool label_differs = false, id_differs = false;
+};
+struct TimeLinerCsvMapping {
+  TimeLinerCsvColumn task_name, display_id;
+};
+// Interpret CSV positions against the saved catalog. No external file I/O.
+std::optional<TimeLinerCsvMapping>
+timeliner_csv_mapping(const TimeLinerDataSource &);
+
+struct TimeLinerUserColumn {
+  Id row = none; // TimeLinerGui.columns, first record with this user index
+  bool duplicate = false;
+};
+struct TimeLinerUserColumns {
+  LegacyTimeLinerLinkStatus status = LegacyTimeLinerLinkStatus::missing;
+  Id block = none;
+  // User1..User10 also index task.user_data and source.user_fields when present.
+  std::array<TimeLinerUserColumn, 10> slots{};
+  Id unknown_rows = 0;
+};
+struct TimeLinerNodeSummary {
+  TimeLinerSchedule schedule;
+  TimeLinerCosts costs;
+  // Absent on generated nodes and older layouts. Unknown codes stay raw.
+  std::optional<uint32_t> animation_code;
+  std::optional<TimeLinerAnimationBehavior> animation_behavior() const noexcept {
+    if (!animation_code || *animation_code > 2)
+      return {};
+    return static_cast<TimeLinerAnimationBehavior>(*animation_code);
+  }
+};
+struct TimeLinerSourceReport {
+  TimeLinerSourceTree tree;
+  // One result for every tree.nodes index, including generated roots.
+  std::vector<TimeLinerNodeSummary> summaries;
+  TimeLinerUserColumns user_columns;
+};
+// Aggregate after source grouping. The original saved hierarchy is unchanged.
+TimeLinerSourceReport timeliner_source_report(const ProductData &, Id task_block,
+                                              uint64_t max_items = 20000000);
 } // namespace nwd

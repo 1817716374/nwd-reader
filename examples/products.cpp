@@ -192,6 +192,12 @@ static int run(const std::filesystem::path &path) {
                 data, static_cast<nwd::Id>(i), j,
                 nwd::TimeLinerProviderProfile::manage_2026);
             std::cout << "  provider=" << info.provider_id << '\n';
+            const auto &source = std::get<nwd::TimeLinerDataSource>(
+                saved.items[j].timeliner);
+            if (auto csv = nwd::timeliner_csv_mapping(source);
+                csv && csv->task_name.position != nwd::none)
+              std::cout << "    CSV task name column="
+                        << csv->task_name.position << '\n';
             for (const auto &f : info.fields)
               if (f.status == nwd::TimeLinerFieldStatus::resolved)
                 std::cout << "    field role=" << static_cast<int>(f.role)
@@ -199,13 +205,17 @@ static int run(const std::filesystem::path &path) {
           }
         }
         if (kind == "LcTlTimelinerElement" || kind == "LcTlTasksElement") {
-          const auto tree =
-              nwd::timeliner_source_tree(data, static_cast<nwd::Id>(i));
+          const auto report =
+              nwd::timeliner_source_report(data, static_cast<nwd::Id>(i));
+          const auto &tree = report.tree;
           for (auto r = tree.first_root; r != nwd::none;
-               r = tree.nodes[r].next_sibling)
+               r = tree.nodes[r].next_sibling) {
             if (tree.nodes[r].item == nwd::none)
               std::cout << "  generated root for source slot="
                         << tree.nodes[r].source.index << '\n';
+            if (auto cost = report.summaries[r].costs.total())
+              std::cout << "  root node=" << r << " cost=" << *cost << '\n';
+          }
           const auto summaries =
               nwd::timeliner_task_summaries(data, static_cast<nwd::Id>(i));
           for (const auto &row : summaries) {

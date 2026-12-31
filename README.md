@@ -865,6 +865,20 @@ Include `<nwd/timeliner.hpp>` and call `timeliner_source_info(products, block, i
 
 `timeliner_source_tree(products, block)` returns a separate task forest. Traverse `nodes` via `first_root`, `first_child` and `next_sibling`. Tree links are node indices. `item` identifies the saved item or equals `nwd::none` for a generated root. Legacy grouping uses source table slots and preserves existing child order. `clears_sync`, `clears_name` and `clears_source` describe conversion effects. Unresolved parent edges retain their `stored_parent` status. Modern source names give block-local candidates only.
 
+**按数据源汇总与 CSV 列 / Source summaries and CSV columns**
+
+`timeliner_source_report(products, block)` 一次返回转换后的 `tree`、每个节点的 `summaries` 和同一模型范围内的 `user_columns`。用节点下标查询日期与四类成本，补建的根也有汇总值。旧表没存的金额不会自动折算。`animation_behavior()` 返回 `scale`、`start` 或 `end`。未知值保留在 `animation_code`，未存储时为空。
+
+`timeliner_source_report(products, block)` returns the projected `tree`, per-node `summaries` and model-scoped `user_columns`. Use node indices to retrieve date and cost summaries, including generated roots. Missing legacy cost categories stay absent. `animation_behavior()` recognizes `scale`, `start` and `end`. The optional `animation_code` preserves unknown codes and stays empty for omitted fields.
+
+用户列 User1 至 User10 对应下标 0 至 9，可分别查询任务的 `user_data` 和数据源的 `user_fields`。数组可能较短。仅当 `user_columns.status` 为 `resolved` 时，按 `block` 查找 `TimeLinerGui`。每个 `slots[i].row` 指向 `columns` 中首个匹配项，未保存时为 `nwd::none`。重复索引和超出范围的记录保留诊断。
+
+User1 through User10 use indices 0 through 9 in task `user_data` and source `user_fields`. Check each array's size before indexing. When `user_columns.status` is `resolved`, use `block` to find the `TimeLinerGui`. Each `slots[i].row` indexes the first matching entry in `columns`, or equals `nwd::none` if absent. Duplicate indices and out-of-range records are reported.
+
+`timeliner_csv_mapping(source)` 从保存的 CSV 设置提取任务名称和显示 ID 两个列位置。它按从零开始的十进制列号查询 `available_fields`，单独报告标签和 ID 差异。即使字段表缺失，合法列号仍可从 `position` 取得。查询不会打开外部 CSV。保存的 `row_count` 可能包含表头。
+
+`timeliner_csv_mapping(source)` reads the task name and display ID positions from saved CSV settings. It indexes `available_fields` by zero-based decimal column number and flags label and ID mismatches separately. A valid `position` remains available without a field catalog. The query performs no external CSV access. The saved `row_count` can include a header line.
+
 **任务树汇总 / Task hierarchy summaries**
 
 把已解码的 `LcTlTimelinerElement` 或 `LcTlTasksElement` 块号传给 `timeliner_task_summaries`。返回值按文件顺序只列任务。`item`、`parent` 和 `source_root` 都是该块 `SavedItems::items` 的下标。`child_count` 只计直接子任务。旧表中缺失、重名或成环的父项会保留 `parent_status`，汇总时跳过这些边。`source_root` 指向最近的数据源根任务，`source_conflict` 表示显式数据源与上层根不一致。此查询保留文件树，不添加运行时生成的父项。

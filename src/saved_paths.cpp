@@ -753,6 +753,40 @@ void finish_dates(TimeLinerDateRange &range) {
     range.start_adjusted = true;
   }
 }
+void tl_begin_summary(TimeLinerSchedule &schedule, TimeLinerCosts &costs,
+                      const SavedItems &saved, Id item, bool has_children) {
+  const auto original = saved.timeliner_schedule(item);
+  if (has_children) {
+    // Start with empty endpoints but retain the parent's enable flags.
+    schedule.actual.enabled = original.actual.enabled;
+    schedule.planned.enabled = original.planned.enabled;
+  } else {
+    schedule = original;
+    costs = std::get<TimeLinerTask>(saved.items[item].timeliner).saved_costs();
+  }
+}
+template <class Row>
+void tl_end_summary(Row &v, bool has_children, Row *parent) {
+  if (has_children)
+    for (size_t k = 0; k < 4; ++k)
+      if (!v.costs.present[k])
+        v.costs.values[k] = 0;
+  if (parent) {
+    auto &p = *parent;
+    merge_dates(p.schedule.actual, v.schedule.actual);
+    merge_dates(p.schedule.planned, v.schedule.planned);
+    for (size_t k = 0; k < 4; ++k) {
+      p.costs.values[k] += v.costs.values[k];
+      p.costs.present[k] |= v.costs.present[k];
+    }
+  }
+  // The recursive reader passes the unclamped extrema up the tree,
+  // then writes the locally ordered pair into each summary task.
+  if (has_children) {
+    finish_dates(v.schedule.actual);
+    finish_dates(v.schedule.planned);
+  }
+}
 } // namespace
 bool TimeLinerTask::is_data_source_root() const noexcept {
   return synchronization_id == tl_root_id && !data_source_is_null &&
@@ -801,18 +835,8 @@ timeliner_task_summaries(const ProductData &data, Id task_block,
   auto enter = [&](Id i) {
     auto &v = out[i];
     const Id id = v.item;
-    v.schedule = saved->timeliner_schedule(id);
+    tl_begin_summary(v.schedule, v.costs, *saved, id, v.child_count != 0);
     const auto &t = task(id);
-    if (!v.child_count) {
-      v.costs = t.saved_costs();
-    } else {
-      // Summary dates replace the parent's endpoints, not its enable flags.
-      const bool actual = v.schedule.actual.enabled;
-      const bool planned = v.schedule.planned.enabled;
-      v.schedule = {};
-      v.schedule.actual.enabled = actual;
-      v.schedule.planned.enabled = planned;
-    }
     if (v.parent != none)
       v.source_root = out[edges[i].parent].source_root;
     bool root = t.is_data_source_root();
@@ -839,25 +863,8 @@ timeliner_task_summaries(const ProductData &data, Id task_block,
   };
   auto leave = [&](Id i) {
     auto &v = out[i];
-    if (v.child_count)
-      for (size_t k = 0; k < 4; ++k)
-        if (!v.costs.present[k])
-          v.costs.values[k] = 0;
-    if (v.parent != none) {
-      auto &p = out[edges[i].parent];
-      merge_dates(p.schedule.actual, v.schedule.actual);
-      merge_dates(p.schedule.planned, v.schedule.planned);
-      for (size_t k = 0; k < 4; ++k) {
-        p.costs.values[k] += v.costs.values[k];
-        p.costs.present[k] |= v.costs.present[k];
-      }
-    }
-    // The recursive reader passes the unclamped extrema up the tree,
-    // then writes the locally ordered pair into each summary task.
-    if (v.child_count) {
-      finish_dates(v.schedule.actual);
-      finish_dates(v.schedule.planned);
-    }
+    tl_end_summary(v, v.child_count != 0,
+                   v.parent == none ? nullptr : &out[edges[i].parent]);
   };
   // Walk both forward and backward legacy references without recursion.
   for (Id root = 0; root < count; ++root) {
@@ -1142,6 +1149,153 @@ TimeLinerSourceTree timeliner_source_tree(const ProductData &data, Id block,
     }
   }
   return tree;
+}
+
+namespace {
+std::optional<Id> csv_position(std::string_view id) {
+  auto space = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
+  while (!id.empty() && space(id.front()))
+    id.remove_prefix(1);
+  while (!id.empty() && space(id.back()))
+    id.remove_suffix(1);
+  if (id.starts_with('+'))
+    id.remove_prefix(1);
+  if (id.empty())
+    return {};
+  Id value = 0;
+  for (char c : id) {
+    if (c < '0' || c > '9')
+      return {};
+    const Id digit = static_cast<Id>(c - '0');
+    if (value > (static_cast<Id>(INT32_MAX) - digit) / 10)
+      return {};
+    value = value * 10 + digit;
+  }
+  return value;
+}
+} // namespace
+std::optional<TimeLinerCsvMapping>
+timeliner_csv_mapping(const TimeLinerDataSource &source) {
+  if (!source.csv)
+    return {};
+  using Status = TimeLinerCsvColumnStatus;
+  const auto &fields = source.csv->fields;
+  const auto &catalog = source.available_fields;
+  auto column = [&](Id label, Id id) {
+    TimeLinerCsvColumn out;
+    out.label_slot = label;
+    out.id_slot = id;
+    if (fields[id].empty())
+      return out;
+    const auto position = csv_position(fields[id]);
+    if (!position) {
+      out.status = Status::invalid_index;
+      return out;
+    }
+    out.position = *position;
+    if (catalog.empty())
+      out.status = Status::no_catalog;
+    else if (out.position >= catalog.size())
+      out.status = Status::out_of_range;
+    else {
+      out.status = Status::resolved;
+      out.available = out.position;
+      const auto &[key, name] = catalog[out.available];
+      out.label_differs = fields[label] != name;
+      out.id_differs = fields[id] != key;
+    }
+    return out;
+  };
+  return TimeLinerCsvMapping{column(0, 2), column(1, 3)};
+}
+
+namespace {
+TimeLinerUserColumns tl_user_columns(const ProductData &data, Id block,
+                                    uint64_t max_items) {
+  using Status = LegacyTimeLinerLinkStatus;
+  TimeLinerUserColumns out;
+  const auto scope = namespace_of(data.chunks[block].name);
+  detail::require(data.blocks.size() < none, "TimeLiner block limit");
+  for (Id b = 0; b < data.blocks.size(); ++b) {
+    if (tl_element(data, b) != "LcTlGUISettingsElement" ||
+        namespace_of(data.chunks[b].name) != scope)
+      continue;
+    if (out.block != none) {
+      out.block = none;
+      out.status = Status::ambiguous;
+      return out;
+    }
+    out.block = b;
+  }
+  if (out.block == none)
+    return out;
+  const auto &b = data.blocks[out.block];
+  const auto *gui = std::get_if<TimeLinerGui>(&b.value);
+  if (!gui || b.status != ProductStatus::decoded) {
+    out.status = Status::unavailable;
+    return out;
+  }
+  out.status = Status::resolved;
+  detail::require(gui->columns.size() < none && gui->columns.size() <= max_items,
+                  "TimeLiner user column limit");
+  for (Id i = 0; i < gui->columns.size(); ++i) {
+    const int32_t key = gui->columns[i].second;
+    if (key < 0 || static_cast<size_t>(key) >= out.slots.size()) {
+      ++out.unknown_rows;
+      continue;
+    }
+    auto &column = out.slots[static_cast<size_t>(key)];
+    if (column.row == none)
+      column.row = i;
+    else
+      column.duplicate = true;
+  }
+  return out;
+}
+} // namespace
+
+TimeLinerSourceReport timeliner_source_report(const ProductData &data, Id block,
+                                              uint64_t max_items) {
+  TimeLinerSourceReport report;
+  report.tree = timeliner_source_tree(data, block, max_items);
+  report.user_columns = tl_user_columns(data, block, max_items);
+  const auto &saved = std::get<SavedItems>(data.blocks[block].value);
+  const auto &legacy = saved.legacy_timeliner;
+  const bool has_animation = !legacy ||
+      (data.version >= 95 && legacy->module_version.value_or(8) >= 5);
+  const auto &nodes = report.tree.nodes;
+  auto &rows = report.summaries;
+  rows.resize(nodes.size());
+  // Postorder in projected sibling order. Generated roots may have a higher
+  // array index than their children, and old parent IDs can point forward.
+  for (Id i = report.tree.first_root; i != none;) {
+    const auto &n = nodes[i];
+    auto &v = rows[i];
+    if (n.item == none) {
+      v.schedule.actual.enabled = v.schedule.planned.enabled = true;
+    } else {
+      const auto &t = std::get<TimeLinerTask>(saved.items[n.item].timeliner);
+      if (has_animation)
+        v.animation_code = t.animation_behavior;
+      tl_begin_summary(v.schedule, v.costs, saved, n.item,
+                       n.first_child != none);
+    }
+    if (n.first_child != none) {
+      i = n.first_child;
+      continue;
+    }
+    while (i != none) {
+      const auto &node = nodes[i];
+      tl_end_summary(rows[i], node.first_child != none,
+                     node.parent == none ? nullptr : &rows[node.parent]);
+      if (node.next_sibling != none) {
+        i = node.next_sibling;
+        break;
+      }
+      i = node.parent;
+    }
+  }
+  return report;
 }
 
 struct SavedReferenceIndex::Impl {
