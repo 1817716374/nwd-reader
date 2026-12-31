@@ -1,0 +1,301 @@
+#include "nwd/native_paths.hpp"
+#include <algorithm>
+#include <cmath>
+#include <map>
+
+namespace nwd {
+namespace {
+using Guid = std::array<uint8_t, 16>;
+struct Budget {
+  uint64_t count, bytes;
+  void take(size_t n, size_t width) {
+    if (n >= none || n > count || n > bytes / width)
+      throw Error("native path limit");
+    count -= n;
+    bytes -= n * width;
+  }
+};
+bool entity_path(const NwfPath &s) {
+  return (s.flags & 8) && s.entity && s.entity < none;
+}
+void append_elements(const RfaData &data, const NwfPath &saved, Id node,
+                     std::vector<RfaPathCandidate> &result, Budget &budget) {
+  std::optional<bool> guid_match;
+  if (saved.guid != Guid{}) {
+    if (auto candidate = rfa_element_guid(data, static_cast<Id>(saved.entity)))
+      guid_match = *candidate == saved.guid;
+  }
+  budget.take(data.partitions.size(), 1);
+  for (Id j = 0; j < data.partitions.size(); ++j) {
+    if (data.partitions[j].documents.empty())
+      continue;
+    const auto &doc = data.partitions[j].documents.front();
+    auto it = std::lower_bound(
+        doc.by_id.begin(), doc.by_id.end(), saved.entity,
+        [&](Id k, uint64_t key) { return doc.elements[k].id < key; });
+    for (; it != doc.by_id.end() && doc.elements[*it].id == saved.entity;
+         ++it) {
+      budget.take(1, sizeof(RfaPathCandidate));
+      result.push_back({node, j, *it, guid_match});
+    }
+  }
+}
+const NwfData &context(const ProjectSource &source) {
+  if (!source.nwf)
+    throw Error("native binding requires a SceneSet owner");
+  return *source.nwf;
+}
+void cloud_path(NwfNativePath &out, const NwfData &nwf, const NwfReference &ref,
+                const RcsFileIndex &index) {
+  const auto &p = nwf.paths[out.path];
+  const auto &parent = nwf.paths[p.parent];
+  const bool voxel =
+      p.type == 22 && parent.type == 53 && parent.parent == out.file_path;
+  if (!voxel && !(p.type == 53 && p.parent == out.file_path))
+    return;
+  const auto &scan = voxel ? parent : p;
+  out.kind =
+      voxel ? NwfNativePath::Kind::rcs_voxel : NwfNativePath::Kind::rcs_scan;
+  if (scan.guid != Guid{} && index.scan_guid && *index.scan_guid != Guid{})
+    out.scan_guid_match = scan.guid == *index.scan_guid;
+  if (!voxel || !(p.flags & 64) || p.sibling < 0 ||
+      static_cast<size_t>(p.sibling) >= index.voxels.size())
+    return;
+  out.voxel = static_cast<Id>(p.sibling);
+  const auto &h = index.header;
+  // Direct metric scans with translation only. No inference about
+  // registration from a rotated box or a converted model's placement.
+  if (!p.bounds_bit16 || nwf.linear_units || ref.linear_units ||
+      ref.orientation_flag || ref.load_flags ||
+      ref.affine !=
+          std::array<double, 12>{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0} ||
+      h.rotation != std::array<double, 3>{} ||
+      h.scale != std::array<double, 3>{1, 1, 1})
+    return;
+  const auto &box = index.voxels[out.voxel].primary_bounds;
+  const auto &saved = *p.bounds_bit16;
+  double error = 0;
+  for (size_t i = 0; i < 6; ++i) {
+    const double delta = std::abs(box[i] + h.translation[i % 3] - saved[i]);
+    if (!std::isfinite(delta) ||
+        (i < 3 && (box[i] > box[i + 3] || saved[i] > saved[i + 3])))
+      return;
+    error = std::max(error, delta);
+  }
+  out.max_bounds_error = error;
+  out.bounds_match = error <= 1e-6;
+}
+std::span<const Id> selector(const ProductBlock &block,
+                             const ProductBinding &b) {
+  return std::visit(
+      [&](const auto &v) -> std::span<const Id> {
+        using T = std::decay_t<decltype(v)>;
+        if constexpr (std::is_same_v<T, PresenterData>) {
+          if (!v.implicit_node_map)
+            return {};
+          if (b.kind == ProductBindingKind::presenter_material &&
+              !v.material_map)
+            return v.material_bindings.at(b.record).paths;
+          if (b.kind == ProductBindingKind::presenter_texture && !v.texture_map)
+            return v.texture_bindings.at(b.record).paths;
+        } else if constexpr (std::is_same_v<T, TextureSpaceOverrides> ||
+                             std::is_same_v<T, PropertyOverrides>) {
+          if (v.implicit_node_map && !v.embedded_map)
+            return v.records.at(b.record).paths;
+        } else if constexpr (std::is_same_v<T, NodeOverrides> ||
+                             std::is_same_v<T, HyperlinkOverrides>) {
+          if (!v.implicit_node_map || v.embedded_map)
+            return {};
+          if (b.node_scope)
+            return v.nodes.at(b.record).paths;
+          return {&v.paths.at(b.record).path_link, 1};
+        }
+        return {};
+      },
+      block.value);
+}
+void collect_uses(NwfNativePaths &out, const Project &p,
+                  const ProjectSource &source, Budget &budget) {
+  const auto &nwf = *source.nwf;
+  const auto *products = source.products.get();
+  using K = NwfNativeUse::Kind;
+  auto block = [&](Id id) -> const ProductBlock * {
+    if (!products || id >= products->blocks.size() ||
+        id >= products->chunks.size())
+      return nullptr;
+    const auto &b = products->blocks[id];
+    if (b.status != ProductStatus::decoded)
+      return nullptr;
+    std::string_view name = products->chunks[id].name;
+    auto sep = name.rfind('\\');
+    auto ns = sep == name.npos ? std::string_view{} : name.substr(0, sep);
+    return ns == nwf.path_map_namespace ? &b : nullptr;
+  };
+  auto use = [&](K k, Id i, Id slot, Id path) {
+    if (!path || path == none || out.find(path).empty())
+      return;
+    budget.take(1, sizeof(NwfNativeUse));
+    out.uses.push_back({k, i, slot, path});
+  };
+  auto each = [&](const auto &list, auto visit) {
+    for (size_t i = 0; i < list.size(); ++i) {
+      const auto &b = list[i];
+      if (b.owner != out.owner || b.status == ProductBindingStatus::empty)
+        continue;
+      if (i >= none)
+        throw Error("native binding index");
+      visit(static_cast<Id>(i), b);
+    }
+  };
+  each(p.saved_path_bindings, [&](Id i, const auto &b) {
+    if (auto *v = block(b.block))
+      if (auto *s = std::get_if<SavedItems>(&v->value);
+          s && s->implicit_node_map && !s->embedded_path_map())
+        use(K::saved, i, none, b.path_link);
+  });
+  each(p.product_bindings, [&](Id i, const auto &b) {
+    if (auto *v = block(b.block)) {
+      auto links = selector(*v, b);
+      if (links.size() >= none)
+        throw Error("native selector index");
+      bool scalar =
+          !b.node_scope && (b.kind == ProductBindingKind::hyperlink ||
+                            b.kind == ProductBindingKind::node_override);
+      for (Id j = 0; j < links.size(); ++j)
+        use(K::product, i, scalar ? none : j, links[j]);
+    }
+  });
+  each(p.appearance_bindings, [&](Id i, const auto &b) {
+    const auto &sel = nwf.appearance_overrides.at(b.selection);
+    if (!sel.implicit_set && b.slot < sel.paths.size())
+      use(K::appearance, i, b.slot, sel.paths[b.slot]);
+  });
+  each(p.transform_bindings, [&](Id i, const auto &b) {
+    use(K::transform, i, none, nwf.transform_overrides.at(b.record).path);
+  });
+}
+} // namespace
+std::span<const NwfNativePath> NwfNativePaths::find(Id path) const noexcept {
+  auto first =
+      std::lower_bound(paths.begin(), paths.end(), path,
+                       [](const auto &a, Id key) { return a.path < key; });
+  auto last =
+      std::upper_bound(first, paths.end(), path,
+                       [](Id key, const auto &a) { return key < a.path; });
+  return {first, last};
+}
+NwfNativePaths nwf_native_paths(const Project &p, Id owner,
+                                const Options &opts) {
+  const auto &source = p.sources.at(p.nodes.at(owner).source);
+  const auto &nwf = context(source);
+  NwfNativePaths out;
+  out.owner = owner;
+  Budget budget{opts.max_objects, opts.max_decoded_chunk};
+  std::map<Guid, std::vector<Id>> guids;
+  std::map<std::string_view, std::vector<Id>> names;
+  if (p.nodes.size() >= none)
+    throw Error("native node index");
+  for (Id i = 0; i < p.nodes.size(); ++i) {
+    const auto &node = p.nodes[i];
+    if (node.parent != owner || node.reference == none || node.source == none)
+      continue;
+    const auto &s = p.sources.at(node.source);
+    if (!s.rcs && !s.rfa && !s.fbx && !s.rcp)
+      continue;
+    const auto &ref = nwf.references.at(node.reference);
+    auto add = [&](auto &map, const auto &key) {
+      budget.take(1, 128);
+      map[key].push_back(i);
+    };
+    if (ref.reference_guid != Guid{})
+      add(guids, ref.reference_guid);
+    if (ref.source_guid != Guid{} && ref.source_guid != ref.reference_guid)
+      add(guids, ref.source_guid);
+    if (!ref.name.empty())
+      add(names, ref.name);
+  }
+  if (guids.empty() && names.empty())
+    return out;
+  // Propagate file membership once in parent-before-child wire order.
+  struct File {
+    Id path = none;
+    const std::vector<Id> *nodes = nullptr;
+  };
+  budget.take(nwf.paths.size(), sizeof(File));
+  std::vector<File> files(nwf.paths.size());
+  for (Id i = 1; i < nwf.paths.size(); ++i) {
+    const auto &path = nwf.paths[i];
+    auto &file = files[i];
+    if (path.type == 32) {
+      file.path = i;
+      if (path.guid != Guid{}) {
+        if (auto it = guids.find(path.guid); it != guids.end())
+          file.nodes = &it->second;
+      } else if (auto it = names.find(path.name); it != names.end())
+        file.nodes = &it->second;
+    } else if (path.parent < i)
+      file = files[path.parent];
+    if (!file.nodes)
+      continue;
+    budget.take(file.nodes->size(), sizeof(NwfNativePath));
+    for (Id id : *file.nodes) {
+      auto &entry = out.paths.emplace_back();
+      entry.path = i;
+      entry.node = id;
+      entry.file_path = file.path;
+      entry.file_guid = nwf.paths[file.path].guid != Guid{};
+      const auto &node = p.nodes[id];
+      const auto &s = p.sources[node.source];
+      const auto &ref = nwf.references[node.reference];
+      if (i == file.path)
+        entry.kind = NwfNativePath::Kind::file;
+      else if (s.rcs && ref.plugin == "LcNwcLoaderPlugin:lcldrc")
+        cloud_path(entry, nwf, ref, s.rcs->index());
+      else if (s.rfa && ref.plugin == "LcNwcLoaderPlugin:lcldrevit" &&
+               entity_path(path)) {
+        entry.kind = NwfNativePath::Kind::rfa_entity;
+        append_elements(*s.rfa, path, id, entry.elements, budget);
+      }
+    }
+  }
+  if (!out.paths.empty())
+    collect_uses(out, p, source, budget);
+  return out;
+}
+std::vector<RfaPathCandidate> rfa_path_candidates(const Project &p, Id owner,
+                                                  Id path) {
+  const auto &root = p.nodes.at(owner);
+  const auto *nwf = &context(p.sources.at(root.source));
+  Budget budget{UINT64_MAX, UINT64_MAX};
+  const auto &saved = nwf->paths.at(path);
+  if (!entity_path(saved))
+    return {};
+  auto link = path;
+  while (nwf->paths[link].type != 32) {
+    auto parent = nwf->paths[link].parent;
+    if (parent >= link)
+      return {};
+    link = parent;
+  }
+  const auto &file = nwf->paths[link];
+  const bool guid = std::any_of(file.guid.begin(), file.guid.end(),
+                                [](auto x) { return x != 0; });
+  if (!guid && file.name.empty())
+    return {};
+  std::vector<RfaPathCandidate> result;
+  for (Id i = 0; i < p.nodes.size(); i++) {
+    const auto &node = p.nodes[i];
+    if (node.parent != owner || node.reference == none || node.source == none)
+      continue;
+    const auto &ref = nwf->references.at(node.reference);
+    const auto &data = p.sources.at(node.source).rfa;
+    if (!data || ref.plugin != "LcNwcLoaderPlugin:lcldrevit")
+      continue;
+    if (guid ? (file.guid != ref.reference_guid && file.guid != ref.source_guid)
+             : file.name != ref.name)
+      continue;
+    append_elements(*data, saved, i, result, budget);
+  }
+  return result;
+}
+} // namespace nwd

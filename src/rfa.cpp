@@ -1,4 +1,5 @@
 #include "nwd/rfa.hpp"
+#include "nwd/rfa_properties.hpp"
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -1011,10 +1012,10 @@ std::span<const uint8_t> RfaGraph::bytes(const RfaRecord &record,
   return View(record.data).subspan(v.offset, v.end - v.offset);
 }
 namespace {
-struct TopologyReader {
+template <class Result> struct Projection {
   const RfaData &f;
   const RfaRecord &record;
-  RfaTopology result;
+  Result result;
   Budget b;
   const RfaValue &value(const RfaObject &o, std::string_view name) const {
     for (Id i = o.first; i < o.first + o.count; i++) {
@@ -1022,10 +1023,10 @@ struct TopologyReader {
       if (f.classes[v.schema].fields[v.field].name == name)
         return v;
     }
-    throw Error("missing RFA topology field: " + std::string(name));
+    throw Error("missing RFA schema field: " + std::string(name));
   }
   template <class T> T raw(const RfaValue &v) const {
-    check(v.end - v.offset == sizeof(T), "RFA topology field width");
+    check(v.end - v.offset == sizeof(T), "RFA field width");
     return Cursor{record.data, v.offset}.get<T>();
   }
   template <class T = Id>
@@ -1033,14 +1034,14 @@ struct TopologyReader {
     return raw<T>(value(o, name));
   }
   Id target(const RfaValue &v) const {
-    check(v.kind == RfaValue::Kind::reference, "RFA topology reference");
+    check(v.kind == RfaValue::Kind::reference, "RFA field reference");
     return v.target;
   }
   Id ref(const RfaObject &o, std::string_view name) const {
     return target(value(o, name));
   }
   const RfaValue &child(const RfaValue &a, Id i) const {
-    check(a.kind == RfaValue::Kind::array && i < a.count, "RFA topology array");
+    check(a.kind == RfaValue::Kind::array && i < a.count, "RFA field array");
     return result.graph.values[a.first + i];
   }
   std::array<Id, 2> pair(const RfaObject &o, std::string_view name) const {
@@ -1050,7 +1051,7 @@ struct TopologyReader {
   }
   std::vector<Id> links(const RfaObject &o, std::string_view name) {
     const auto &a = value(o, name);
-    check(a.kind == RfaValue::Kind::array, "RFA topology links");
+    check(a.kind == RfaValue::Kind::array, "RFA reference array");
     b.take(a.count, sizeof(Id));
     std::vector<Id> ids;
     ids.reserve(a.count);
@@ -1058,6 +1059,580 @@ struct TopologyReader {
       ids.push_back(target(child(a, i)));
     return ids;
   }
+  void read_graph(const Options &options) {
+    result.graph = rfa_graph(f, record, options);
+    b.take(result.graph.objects.size(), sizeof(RfaObject));
+    b.take(result.graph.values.size(), sizeof(RfaValue));
+  }
+};
+struct PropertyReader : Projection<RfaProperties> {
+  using K = RfaValue::Kind;
+  const RfaClass &cls(const RfaObject &o) const {
+    return f.classes.at(o.class_id);
+  }
+  const RfaObject &object(Id id) const {
+    check(id < result.graph.objects.size(), "invalid RFA property object");
+    return result.graph.objects[id];
+  }
+  RfaObject nested(const RfaValue &v) const {
+    check(v.kind == K::inline_class, "expected inline RFA property");
+    auto tag = f.classes.at(v.schema).fields.at(v.field).target;
+    return {tag, none, v.first, v.count, v.offset, v.end};
+  }
+  std::u16string text(const RfaObject &o, std::string_view name) {
+    auto &v = value(o, name);
+    check(v.kind == K::utf16, "expected RFA property string");
+    b.bytes(v.end - v.offset);
+    std::u16string s(v.count, u'\0');
+    if (v.count)
+      std::memcpy(s.data(), record.data.data() + v.offset, v.end - v.offset);
+    return s;
+  }
+  std::u16string type_id(const RfaObject &o, std::string_view name) {
+    return text(nested(value(o, name)), "m_typeId");
+  }
+  bool bit(const RfaObject &o, std::string_view name) const {
+    return get<uint8_t>(o, name) != 0;
+  }
+  template <class T> T &push(std::vector<T> &v) {
+    b.take(1, sizeof(T));
+    return v.emplace_back();
+  }
+  template <class Fn>
+  void each(const RfaObject &o, std::string_view name, Fn fn) const {
+    auto &v = value(o, name);
+    check(v.kind == K::array, "expected RFA property array");
+    for (Id i = 0; i < v.count; i++)
+      fn(nested(child(v, i)), i);
+  }
+  std::vector<Id> ids(const RfaObject &o, std::string_view name) {
+    auto &v = value(o, name);
+    check(v.kind == K::array, "expected RFA property IDs");
+    b.take(v.count, sizeof(Id));
+    std::vector<Id> a;
+    a.reserve(v.count);
+    for (Id i = 0; i < v.count; i++)
+      a.push_back(raw<Id>(child(v, i)));
+    return a;
+  }
+  void group(Id id, const RfaObject &o, Id index = none) {
+    auto &g = push(result.groups);
+    g.object = id;
+    g.type_index = index;
+    each(o, "m_params", [&](const RfaObject &item, Id) {
+      auto &v = push(g.values);
+      v.parameter = get(item, "m_paramId");
+      v.element = get(item, "m_elemId");
+      v.expression = ref(item, "m_oExpression");
+      if (v.expression != none) {
+        auto &expr = object(v.expression);
+        if (cls(expr).name == "ParameterExpression")
+          v.expression_parameter = get(expr, "m_paramId");
+      }
+      v.number = get<double>(item, "m_value");
+      v.integer = get<int32_t>(item, "m_int");
+      v.text = text(item, "m_str");
+      v.instance = bit(item, "m_instance");
+      v.reporting = bit(item, "m_reporting");
+    });
+  }
+  void definition(const RfaObject &root) {
+    auto id = ref(root, "m_pParamDef");
+    if (id == none)
+      return;
+    auto &o = object(id);
+    auto &p = result.definition.emplace();
+    p.object = id;
+    p.parameter = get(o, "m_paramElemId");
+    p.group = get(o, "m_groupElemId");
+    p.caption = text(o, "m_caption");
+    p.description = text(root, "m_description");
+    p.dynamic_group = text(o, "m_dynamicGroupName");
+    p.type_id = type_id(o, "m_typeId");
+    p.variable = bit(o, "m_allowVaryBetweenGroups");
+    p.read_only = bit(o, "m_readOnly");
+    p.visible = bit(o, "m_userVisible");
+    p.instance =
+        cls(root).name == "ParamElemFamily" && bit(root, "m_instanceParam");
+    p.material = cls(o).name == "ParamDefMaterialBrowse";
+    if (cls(o).name == "ParamDefValue") {
+      p.spec_id = type_id(o, "m_specTypeId");
+      p.restriction = get(o, "m_restriction");
+      p.boundless = bit(o, "m_boundless");
+    }
+  }
+  void family(const RfaObject &o) {
+    auto &v = result.family.emplace();
+    v.name = text(o, "m_name");
+    v.document_guid = get<RfaGuid>(o, "m_famDocGUID");
+    v.dependencies = links(o, "m_fsdos");
+    v.category = get(o, "m_categoryId");
+    v.surrogate = get(o, "m_surrogateId");
+    auto types = ref(o, "m_pFamilyTypes");
+    if (types != none)
+      v.active_type = get(object(types), "m_idx");
+    auto doc = ref(o, "m_oFamDoc");
+    if (doc == none)
+      return;
+    auto &d = object(doc);
+    check(cls(d).name == "FamilyDocument", "RFA family document type");
+    v.content_key = get<RfaGuid>(d, "m_contentDocGUID");
+    each(d, "m_big2SmallMap2", [&](const RfaObject &item, Id) {
+      push(v.mappings) = {get(item, "first"), get(item, "second")};
+    });
+    v.core_ids = ids(d, "m_coreIds");
+  }
+  void material(Id id) {
+    auto &o = object(id);
+    check(cls(o).name == "Material", "RFA material type");
+    auto &m = result.material.emplace();
+    m.object = id;
+    m.name = text(o, "m_name");
+    m.color = get(o, "m_color");
+    m.transparency = get<float>(o, "m_transparency");
+    m.smoothness = get<float>(o, "m_smoothness");
+    m.shininess = get(o, "m_shininess");
+    m.glow = bit(o, "m_glow");
+    m.use_render_appearance = bit(o, "m_bUseRenderAppearance");
+    m.appearance = get(o, "m_appearanceAssetId");
+    m.structural_set = get(o, "m_structuralPropertySetId");
+    m.physical = ref(o, "m_oStructuralPropertySet");
+    m.physical_new = ref(o, "m_oStructuralPropertySetNew");
+    m.material_class = text(o, "m_sMaterialClass");
+    m.category = text(o, "m_sCategory");
+    m.keywords = text(o, "m_keywords");
+    m.legacy_library = text(o, "m_accuRenderLib");
+    m.legacy_name = text(o, "m_accuRenderName");
+    m.cut = {get(o, "m_cutPatternId"), get(o, "m_cutPatternColor")};
+    m.cut_background = {get(o, "m_cutBackgroundPatternId"),
+                        get(o, "m_cutBackgroundPatternColor")};
+    m.surface = {get(o, "m_surfacePatternId"), get(o, "m_surfacePatternColor")};
+    m.surface_background = {get(o, "m_surfaceBackgroundPatternId"),
+                            get(o, "m_surfaceBackgroundPatternColor")};
+    auto map = nested(value(o, "m_assetMap"));
+    auto keys = [&](std::string_view name, auto &list) {
+      each(map, name, [&](const RfaObject &item, Id) {
+        push(list) = {get<RfaGuid>(item, "first"), get(item, "second")};
+      });
+    };
+    keys("m_ownedAssetIndexMap", m.owned_indices);
+    keys("m_sharedAssetIdMap", m.shared_ids);
+    m.owned_objects = links(map, "m_ownedAssets");
+    asset(id, nested(value(o, "m_asset")));
+  }
+  void asset(Id id, const RfaObject &o) {
+    check(cls(o).name == "Asset", "invalid RFA asset");
+    auto &a = push(result.assets);
+    a.object = id;
+    a.offset = o.offset;
+    a.name = text(o, "m_sName");
+    a.library = text(o, "m_sLibrary");
+    a.scene = text(o, "m_sScene");
+    a.type = get(o, "m_eAssetType");
+    a.image = ref(o, "m_oImage");
+    a.child = ref(o, "m_aChild");
+    a.connected = links(o, "m_aConnected");
+    a.properties = links(o, "m_aAProperties");
+  }
+  void property(Id id, const RfaObject &o) {
+    auto &p = push(result.properties);
+    p.object = id;
+    p.name = text(o, "m_sName");
+    p.child = ref(o, "m_aChild");
+    p.connected = links(o, "m_aConnected");
+    const auto &name = cls(o).name;
+    if (name == "APropertyString")
+      p.value = text(o, "m_value");
+    else if (name == "APropertyInteger" || name == "APropertyEnum")
+      p.value = get<int32_t>(o, "m_value");
+    else if (name == "APropertyBoolean")
+      p.value = bit(o, "m_value");
+    else if (name == "APropertyReference")
+      p.value = ref(o, "m_value");
+    else if (name == "APropertyDistance") {
+      p.unit = type_id(o, "m_unitTypeId");
+      p.value = get<double>(o, "m_value");
+    } else if (name == "APropertyDouble1" || name == "APropertyTime")
+      p.value = get<double>(o, "m_value");
+    else if (name == "APropertyFloat")
+      p.value = get<float>(o, "m_value");
+    else if (name == "APropertyDouble2" || name == "APropertyDouble3" ||
+             name == "APropertyDouble4" || name == "APropertyDouble44") {
+      auto &v = value(o, "m_value");
+      check(v.count <= 16 && v.end - v.offset == v.count * sizeof(double),
+            "invalid RFA property vector");
+      b.take(v.count, sizeof(double));
+      std::vector<double> a(v.count);
+      if (v.count)
+        std::memcpy(a.data(), record.data.data() + v.offset, v.end - v.offset);
+      p.value = std::move(a);
+    } else
+      push(result.unprojected_properties) = id;
+  }
+  void physical(Id id, const RfaObject &o) {
+    auto &v = push(result.physical);
+    v.object = id;
+    v.grade = text(o, "m_grade");
+    v.name = text(o, "m_name");
+    v.species = text(o, "m_species");
+    v.subclass = text(o, "m_subClass");
+    v.bending = get<double>(o, "m_bending");
+    v.bending_reinforcement = get<double>(o, "m_bendingReinforcement");
+    v.compression_parallel = get<double>(o, "m_compressionParallel");
+    v.compression_perpendicular = get<double>(o, "m_compressionPerpendicular");
+    v.concrete_compression = get<double>(o, "m_concreteCompression");
+    v.minimum_tensile_strength = get<double>(o, "m_minimumTensileStrength");
+    v.minimum_yield_stress = get<double>(o, "m_minimumYieldStress");
+    v.reduction_factor = get<double>(o, "m_reductionFactor");
+    v.resistance_calc_strength = get<double>(o, "m_resistanceCalcStrength");
+    v.shear_parallel = get<double>(o, "m_shearParallel");
+    v.shear_perpendicular = get<double>(o, "m_shearPerpendicular");
+    v.shear_reinforcement = get<double>(o, "m_shearReinforcement");
+    v.shear_strength_reduction = get<double>(o, "m_shearStrengthReduction");
+    v.unit_weight = get<double>(o, "m_unitWeight");
+    using Vec = std::array<double, 3>;
+    v.poisson_modulus = get<Vec>(o, "m_poissonModulus");
+    v.shear_modulus = get<Vec>(o, "m_shearModulus");
+    v.thermal_expansion = get<Vec>(o, "m_thermalExpansionCoefficient");
+    v.young_modulus = get<Vec>(o, "m_youngModulus");
+    v.behavior = get(o, "m_behavior2");
+    v.material_type = get(o, "m_structuralMaterialType");
+    v.lightweight = bit(o, "m_lightweight");
+    v.thermally_treated = bit(o, "m_thermallyTreated");
+  }
+  void view(const RfaObject &o) {
+    auto &v = result.view.emplace();
+    v.name = text(o, "m_viewName");
+    v.description = text(o, "m_viewDescription");
+    v.custom_scale = text(o, "m_strCustomScaleName");
+    using Vec = std::array<double, 3>;
+    v.origin = get<Vec>(o, "m_origin");
+    v.horizontal = get<Vec>(o, "m_horzDir");
+    v.vertical = get<Vec>(o, "m_vertDir");
+    v.direction = get<Vec>(o, "m_viewDir");
+    v.scale = get<double>(o, "m_scale");
+    v.drawing = get(o, "m_dbDrawingId");
+    v.type = get(o, "m_dbViewTypeId");
+    v.extent = get(o, "m_extentElemId");
+    v.primary = get(o, "m_primaryViewId");
+    v.viewer = get(o, "m_viewerId");
+    v.view_template = get(o, "m_viewTemplateId");
+    v.default_template = get(o, "m_defaultTemplateId");
+    v.viewport = get(o, "m_sheetViewportElemId");
+    v.model_display = get(o, "m_modelDisplayMode");
+    v.parts_visibility = get(o, "m_partsVisibility");
+    v.back_clipping = get(o, "m_backClipping");
+    v.light_scheme = get(o, "m_lightSchemeId");
+    v.is_template = bit(o, "m_isTemplate");
+    v.named = bit(o, "m_named");
+    v.dependent = ids(o, "m_dependentViewIds");
+    v.hidden = ids(o, "m_explicitlyHiddenElements");
+    v.draw_filters = links(o, "m_oaDrawFilters");
+    v.display = ref(o, "m_pViewDisplayMgr");
+    v.filter_overrides = ref(o, "m_oFilterOverrides");
+    v.graphic_overrides = ref(o, "m_oGraphicOverrides");
+    v.hidden_settings = ref(o, "m_oHiddenElementsViewSettings");
+    if (v.display == none)
+      return;
+    auto &mgr = object(v.display);
+    check(cls(mgr).name == "ViewDisplayMgr",
+          "invalid RFA view display manager");
+    auto &d = result.display.emplace();
+    d.object = v.display;
+    d.raytrace = ref(mgr, "m_oRaytraceSettings");
+    d.static_render = ref(mgr, "m_oStaticRRTRenderSettings");
+    d.watercolor = get(mgr, "m_waterColorType");
+    d.hidden_line = bit(mgr, "m_hlr");
+    d.lighting = bit(mgr, "m_lighting");
+    d.use_gdi = bit(mgr, "m_useGDI");
+    auto sh = nested(value(mgr, "m_shadows"));
+    d.ambient_shadows = bit(sh, "m_ambientShadows");
+    d.cast_shadows = bit(sh, "m_castShadows");
+    auto bg = nested(value(mgr, "m_background"));
+    d.image_path = text(bg, "m_imagePath");
+    d.offsets = get<std::array<double, 2>>(bg, "m_bkImageOffsets");
+    d.scales = get<std::array<double, 2>>(bg, "m_bkImageScales");
+    d.background = get(bg, "m_backgroundColor");
+    d.ground = get(bg, "m_groundColor");
+    d.sky = get(bg, "m_skyColor");
+    d.image_flags = get(bg, "m_imageFlags");
+    d.background_type = get(bg, "m_type");
+    auto fog = nested(value(mgr, "m_fog"));
+    d.fog_color = get(fog, "m_color");
+    d.fog_density = get(fog, "m_density");
+    d.fog_start = get(fog, "m_start");
+    d.fog_end = get(fog, "m_end");
+    d.fog_enabled = bit(fog, "m_enable");
+    auto model = nested(value(mgr, "m_model"));
+    d.edges = get(model, "m_edges");
+    d.hidden_lines = get(model, "m_showHiddenLinesVal");
+    d.silhouette_style = get(model, "m_silhouetteEdgesGStyleId");
+    d.surfaces = get(model, "m_surfaces");
+    d.transparency = get(model, "m_transparency");
+    d.silhouettes = bit(model, "m_enableSilhouettes");
+    d.surface_patterns = bit(model, "m_bShowSurfacePatterns");
+    d.smooth_edges = bit(model, "m_smoothEdges");
+    auto sketch = nested(value(mgr, "m_sketchyLines"));
+    d.extension = get(sketch, "m_extension");
+    d.jitter = get(sketch, "m_jitter");
+    d.sketchy = bit(sketch, "m_enableSketchyLines");
+    auto ex = nested(value(mgr, "m_exposure"));
+    d.burn = get<double>(ex, "m_burnHighlights");
+    d.crush = get<double>(ex, "m_crushBlacks");
+    d.gamma = get<double>(ex, "m_gamma");
+    d.exposure = get<double>(ex, "m_exposureDouble");
+    d.physical_scale = get<double>(ex, "m_physicalScale");
+    d.saturation = get<double>(ex, "m_saturation");
+    d.vignetting = get<double>(ex, "m_vignetting");
+    d.white_point = get<double>(ex, "m_whitePoint");
+    d.rpc_appearance = get(ex, "m_RPCAppearance");
+    d.exposure_type = get(ex, "m_type");
+    auto lights = nested(value(mgr, "m_lights"));
+    d.ambient = get(lights, "m_ambientLightIntensity");
+    d.shadow = get(lights, "m_shadowIntensity");
+    d.sun_settings = get(lights, "m_sunAndShadowSettingsId");
+    d.sunlight = get(lights, "m_sunlightIntensity");
+  }
+  void render(Id id, const RfaObject &o) {
+    auto &s = push(result.render_settings);
+    s.object = id;
+    s.light_scheme = ref(o, "m_oLightScheme");
+    s.visibility_distance = get<float>(o, "m_fVisibilityDistance");
+    s.resolution = get(o, "m_iResolution");
+    s.page_width = get(o, "m_iPrintPageWidth");
+    s.quality = get(o, "m_eQuality");
+    s.lighting = get(o, "m_eLighting");
+    s.background = get(o, "m_eBackground");
+    s.color = get(o, "m_clrBackground");
+    s.screen_resolution = bit(o, "m_screenResolution");
+    auto bg = nested(value(o, "m_BkIamgeSettings"));
+    s.image = text(bg, "m_ImageFileName");
+    s.offset_width = get<double>(bg, "m_OffsetWidth");
+    s.offset_height = get<double>(bg, "m_OffsetHeight");
+    s.fit = get(bg, "m_FitType");
+    auto add_asset = [&](std::string_view key) {
+      auto &v = value(o, key);
+      asset(id, nested(v));
+      return static_cast<Id>(result.assets.size() - 1);
+    };
+    s.environment_asset = add_asset("m_oEnvironmentAssets");
+    s.quality_asset = add_asset("m_customQualityAsset");
+    s.exposure_asset = add_asset("m_oExposureAssets");
+  }
+  void project(Id entity) {
+    auto &o = object(0);
+    auto &root = cls(o).name;
+    auto &r = result;
+    check(derived(o, "Element"), "RFA body is not an element");
+    r.element = get(o, "m_id");
+    check(r.element == entity, "RFA element body ID mismatch");
+    r.owner_family = get(o, "m_famId");
+    r.level = get(o, "m_assocLevelId");
+    std::array<Id, 4> direct = {
+        ref(o, "m_pParamValueSetDouble"), ref(o, "m_pParamValueSetInt"),
+        ref(o, "m_pParamValueSetAString"), ref(o, "m_pParamValueSetElementId")};
+    if (root == "Family")
+      family(o);
+    else if (root == "FamilySymbol") {
+      r.symbol_family = get(o, "m_familyId");
+      each(o, "m_geomTag2MaterialId", [&](const RfaObject &item, Id) {
+        push(r.tag_materials) = {get(item, "first"), get(item, "second")};
+      });
+    } else if (root == "FamilyInstance")
+      r.symbol = get(o, "m_masterSymbolId");
+    else if (root == "GStyleElem") {
+      auto id = ref(o, "m_pGStyle");
+      if (id != none) {
+        auto &style = object(id);
+        check(cls(style).name == "GStyle", "RFA graphics style type");
+        r.style = RfaStyle{
+            get(o, "m_categoryId"),         get(o, "m_ownerId"),
+            get(o, "m_gstyleType"),         get(style, "m_penNumber"),
+            get(style, "m_color"),          get(style, "m_linePatternId"),
+            get(style, "m_materialElemId"), bit(style, "m_isScreenSized")};
+      }
+    } else if (root == "CategoryElem") {
+      auto id = ref(o, "m_pCategory");
+      if (id != none) {
+        auto &cat = object(id);
+        check(cls(cat).name == "Category", "RFA category type");
+        r.category = RfaCategory{text(cat, "m_name"),
+                                 get(o, "m_ownerId"),
+                                 get(cat, "m_parentCategoryId"),
+                                 get(cat, "m_categoryType"),
+                                 get(cat, "m_flags"),
+                                 ids(o, "m_gstyleIds")};
+      }
+    } else if (root == "MaterialElem" || root == "AppearanceAssetElem") {
+      r.thumbnail = ref(o, "m_pThumbnail");
+      each(o, "m_materialPathMap", [&](const RfaObject &item, Id) {
+        auto pair = nested(value(item, "second"));
+        push(r.material_paths) = {get<int32_t>(item, "first"),
+                                  text(pair, "first"),
+                                  get<int32_t>(pair, "second")};
+      });
+      if (root == "MaterialElem") {
+        auto id = ref(o, "m_pMaterial");
+        if (id != none)
+          material(id);
+      } else {
+        auto id = ref(o, "m_pAppearanceAsset");
+        if (id != none) {
+          auto &a = object(id);
+          check(cls(a).name == "AppearanceAsset", "RFA appearance type");
+          r.appearance =
+              RfaAppearance{id, get(a, "m_color"),
+                            get<float>(a, "m_transparency"), text(a, "m_Name")};
+          asset(id, nested(value(a, "m_Asset")));
+        }
+      }
+    }
+    if (derived(o, "DBView"))
+      view(o);
+    if (derived(o, "ParamElem"))
+      definition(o);
+    for (Id i = 1; i < r.graph.objects.size(); i++) {
+      auto &obj = object(i);
+      auto &name = cls(obj).name;
+      if (name == "ParamValueSetDouble" || name == "ParamValueSetInt" ||
+          name == "ParamValueSetAString" || name == "ParamValueSetElementId") {
+        each(obj, "m_paramSet", [&](const RfaObject &item, Id) {
+          auto &p = push(r.parameters);
+          p.object = i;
+          p.parameter = get(item, "m_paramId");
+          p.direct = std::find(direct.begin(), direct.end(), i) != direct.end();
+          if (name == "ParamValueSetDouble")
+            p.value = get<double>(item, "m_value");
+          else if (name == "ParamValueSetInt")
+            p.value = get<int32_t>(item, "m_value");
+          else if (name == "ParamValueSetAString")
+            p.value = text(item, "m_value");
+          else
+            p.value = get(item, "m_value");
+        });
+      } else if (name == "FamilyParams")
+        group(i, obj);
+      else if (name == "FamilyTypeTable") {
+        each(obj, "m_pairs", [&](const RfaObject &pair, Id index) {
+          group(i, nested(value(pair, "params")), index);
+          r.groups.back().type_name = text(pair, "name");
+        });
+      } else if (derived(obj, "ParametrizedElemParamsCellBase")) {
+        each(obj, "m_paramDrivenData", [&](const RfaObject &item, Id) {
+          push(r.bindings) = {i, get(item, "m_famParamId"),
+                              get(item, "m_elemPropId"), get(item, "m_geomTag"),
+                              bit(item, "m_bIsSymbol")};
+        });
+      } else if (name == "FamilyParamsOrderCell") {
+        each(obj, "m_sortedParams", [&](const RfaObject &item, Id) {
+          push(r.parameter_order) = {i, get(item, "m_groupId"),
+                                     ids(item, "m_paramIds")};
+        });
+      } else if (name == "MaterialFSDO") {
+        push(r.material_dependencies) = {i, get(obj, "m_categoryId"),
+                                         get(obj, "m_materialId"),
+                                         get(obj, "m_famParamId")};
+      } else if (name == "PhysicalParamSet") {
+        physical(i, obj);
+      } else if (name == "GRenderSettings") {
+        render(i, obj);
+      } else if (name == "DecalSymbolData") {
+        asset(i, nested(value(obj, "m_decalAsset")));
+      } else if (name == "ARasterImage") {
+        auto &v = value(obj, "m_compressedImage");
+        check(v.kind == K::scalar_array && v.end - v.offset == v.count,
+              "invalid RFA raster data");
+        push(r.rasters) = {i,
+                           get(obj, "m_width"),
+                           get(obj, "m_height"),
+                           static_cast<Id>(&v - r.graph.values.data()),
+                           get<double>(obj, "m_dpiX"),
+                           get<double>(obj, "m_dpiY"),
+                           get<double>(obj, "m_widthInFeet"),
+                           get<double>(obj, "m_heightInFeet")};
+      } else if (name == "Asset")
+        asset(i, obj);
+      else if (derived(obj, "AProperty"))
+        property(i, obj);
+    }
+  }
+  bool derived(const RfaObject &o, std::string_view name) const {
+    for (Id t = o.class_id; t != none; t = f.classes.at(t).base)
+      if (f.classes.at(t).name == name)
+        return true;
+    return false;
+  }
+};
+} // namespace
+RfaProperties rfa_properties(const RfaData &f, const RfaElement &e,
+                             const Options &options) {
+  PropertyReader reader{
+      {f, e.records[1], {}, {options.max_objects, options.max_decoded_chunk}}};
+  reader.read_graph(options);
+  check(reader.result.graph.objects.front().class_id == e.class_id,
+        "RFA body class mismatch");
+  reader.project(e.id);
+  return std::move(reader.result);
+}
+std::span<const uint8_t> RfaRaster::bytes(const RfaElement &e,
+                                          const RfaGraph &graph) const {
+  return graph.bytes(e.records[1], bytes_value);
+}
+namespace {
+struct Lookup {
+  Id index = none;
+  bool ambiguous = false;
+};
+Lookup lookup(const RfaDocument &doc, Id id) {
+  if (id == none)
+    return {};
+  auto it = std::lower_bound(
+      doc.by_id.begin(), doc.by_id.end(), id,
+      [&](Id i, Id key) { return doc.elements.at(i).id < key; });
+  if (it == doc.by_id.end() || doc.elements.at(*it).id != id)
+    return {};
+  if (it + 1 != doc.by_id.end() && doc.elements.at(*(it + 1)).id == id)
+    return {none, true};
+  return {*it, false};
+}
+} // namespace
+Id rfa_element_index(const RfaDocument &doc, Id id) {
+  return lookup(doc, id).index;
+}
+Id rfa_content_document(const RfaPartition &partition, const RfaGuid &key) {
+  Id index = none;
+  for (Id i = 0; i < partition.documents.size(); i++) {
+    if (partition.documents[i].content_key != key)
+      continue;
+    if (index != none)
+      return none;
+    index = i;
+  }
+  return index;
+}
+RfaMaterialLink rfa_material_link(const RfaData &f, Id partition, Id document,
+                                  Id id) {
+  using S = RfaMaterialLink::Status;
+  if (id == none)
+    return {};
+  auto &docs = f.partitions.at(partition).documents;
+  auto found = lookup(docs.at(document), id);
+  if (document && found.index == none && !found.ambiguous) {
+    document = 0;
+    found = lookup(docs.at(0), id);
+  }
+  if (found.ambiguous)
+    return {S::ambiguous, id, document, none};
+  if (found.index == none)
+    return {S::missing, id, none, none};
+  auto tag = docs[document].elements.at(found.index).class_id;
+  return {f.classes.at(tag).name == "MaterialElem" ? S::resolved
+                                                   : S::wrong_type,
+          id, document, found.index};
+}
+
+namespace {
+struct TopologyReader : Projection<RfaTopology> {
   using Kind = RfaTopology::Index::Kind;
   template <class T> T &add(std::vector<T> &items, Id id, Kind k) {
     b.take(1, sizeof(T));
@@ -1333,11 +1908,9 @@ struct TopologyReader {
 RfaTopology rfa_topology(const RfaData &f, const RfaElement &e,
                          const Options &options) {
   TopologyReader reader{
-      f, e.records[2], {}, {options.max_objects, options.max_decoded_chunk}};
+      {f, e.records[2], {}, {options.max_objects, options.max_decoded_chunk}}};
+  reader.read_graph(options);
   auto &out = reader.result;
-  out.graph = rfa_graph(f, e.records[2], options);
-  reader.b.take(out.graph.objects.size(), sizeof(RfaObject));
-  reader.b.take(out.graph.values.size(), sizeof(RfaValue));
   reader.b.take(out.graph.objects.size(), sizeof(RfaTopology::Index));
   out.by_object.resize(out.graph.objects.size());
   for (Id i = 0; i < out.graph.objects.size(); i++)
@@ -1362,57 +1935,5 @@ std::optional<RfaGuid> rfa_element_guid(const RfaData &data, Id entity) {
   for (unsigned j = 0; j < 4; j++)
     guid[15 - j] ^= static_cast<uint8_t>(it->original >> (8 * j));
   return guid;
-}
-std::vector<RfaPathCandidate> rfa_path_candidates(const Project &p, Id owner,
-                                                  Id path) {
-  const auto &root = p.nodes.at(owner);
-  const auto &nwf = p.sources.at(root.source).nwf;
-  check(bool(nwf), "RFA binding requires a SceneSet owner");
-  const auto &saved = nwf->paths.at(path);
-  if (!(saved.flags & 8) || !saved.entity || saved.entity >= none)
-    return {};
-  auto link = path;
-  while (nwf->paths[link].type != 32) {
-    auto parent = nwf->paths[link].parent;
-    if (parent >= link)
-      return {};
-    link = parent;
-  }
-  const auto &file = nwf->paths[link];
-  const bool guid = std::any_of(file.guid.begin(), file.guid.end(),
-                                [](auto x) { return x != 0; });
-  if (!guid && file.name.empty())
-    return {};
-  std::vector<RfaPathCandidate> result;
-  for (Id i = 0; i < p.nodes.size(); i++) {
-    const auto &node = p.nodes[i];
-    if (node.parent != owner || node.reference == none || node.source == none)
-      continue;
-    const auto &ref = nwf->references.at(node.reference);
-    const auto &data = p.sources.at(node.source).rfa;
-    if (!data || ref.plugin != "LcNwcLoaderPlugin:lcldrevit")
-      continue;
-    if (guid ? (file.guid != ref.reference_guid && file.guid != ref.source_guid)
-             : file.name != ref.name)
-      continue;
-    std::optional<bool> guid_match;
-    if (saved.guid != RfaGuid{}) {
-      if (auto candidate =
-              rfa_element_guid(*data, static_cast<Id>(saved.entity)))
-        guid_match = *candidate == saved.guid;
-    }
-    for (Id j = 0; j < data->partitions.size(); j++) {
-      if (data->partitions[j].documents.empty())
-        continue;
-      const auto &doc = data->partitions[j].documents.front();
-      auto it = std::lower_bound(
-          doc.by_id.begin(), doc.by_id.end(), saved.entity,
-          [&](Id k, uint64_t key) { return doc.elements[k].id < key; });
-      for (; it != doc.by_id.end() && doc.elements[*it].id == saved.entity;
-           ++it)
-        result.push_back({i, j, *it, guid_match});
-    }
-  }
-  return result;
 }
 } // namespace nwd

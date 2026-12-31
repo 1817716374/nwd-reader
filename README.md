@@ -451,6 +451,52 @@ void inspect_loops(const nwd::RfaData &family, const nwd::RfaElement &element) {
 
 Pass a `globals` entry's `record` to `rfa_graph` and use `stream` to identify its source. Match nested documents to partition documents by `content_key`. Read creation episodes and save increments through `history` and `increment_table`. For the primary document, `rfa_element_guid` derives a candidate GUID from the original element ID and a contiguous, unpermuted episode sequence. The optional `guid_match` returned by `rfa_path_candidates` distinguishes matches, mismatches and unavailable comparisons. It cannot select a partition revision by itself.
 
+#### 族参数和材质 / Family parameters and materials
+
+用 `rfa_properties(family, element)` 按需读取元素主体。用 `parameters` 的 `direct` 区分元素自身与附属对象的参数值。用 `definition` 读取类型和规格标识，按 `groups`、`bindings` 和 `parameter_order` 查询族类型值、绑定和顺序。公式保留引用，不执行计算。用 `rfa_content_document` 在当前分区内按内容键查找嵌套文档，再用 `family->mappings` 对照宿主和嵌套元素编号。缺失或重复时，文档和元素查找函数都返回 `nwd::none`。
+
+Call `rfa_properties(family, element)` on demand. The `direct` flag distinguishes the element's own parameters from secondary sets. Inspect `definition` for type and specification IDs, and `groups`, `bindings` and `parameter_order` for family type values, bindings and order. Expressions retain their references without evaluation. Locate nested documents by content key with `rfa_content_document` in the same partition, then use `family->mappings` for host and nested element IDs. Document and element lookups return `nwd::none` for missing or ambiguous keys.
+
+把面上的 `render_style` 传给 `rfa_material_link(family, partition, document, id)`。仅当本地文档没有该编号时才查询同一分区的主文档。检查 `status`，仅在 `resolved` 时使用返回的文档和元素下标。材质、外观、物理属性和视图显示设置分别读取。资产属性的对象引用指向同一主体的 `graph`，内联资产还需按 `offset` 区分。用 `raster.bytes(element, body.graph)` 访问原记录中的图像，保持源记录存活。缩略图不能证明存在纹理文件。
+
+Pass a face's `render_style` to `rfa_material_link(family, partition, document, id)`. The primary document in that partition is consulted only if the ID is absent locally. Use the returned document and element indices only for `resolved` links. Materials, appearances, physical properties and view display settings are separate. Asset property references use the same body's `graph`. Use `offset` to distinguish inline assets. The image span from `raster.bytes(element, body.graph)` borrows the source record. A thumbnail does not establish the presence of a texture file.
+
+#### 原生引用路径 / Native reference paths
+
+加载工程时启用 `ProjectOptions::index_nwf_paths` 和 `reader.products`。传入 NWF 所属的工程节点编号。每条 `use` 通过 `kind` 和 `binding` 回指工程的保存路径、产品、外观或变换绑定。只索引相同命名空间中的公共路径表。查询可能返回多个引用实例，重复访问同一元素时可按源、分区、文档和元素下标缓存属性。
+
+Enable `ProjectOptions::index_nwf_paths` and `reader.products` when loading the project. Pass the project node ID of the NWF owner. Each use identifies a saved path, product, appearance or transform binding by `kind` and `binding`. Only links into the shared path map in that namespace are indexed. A lookup may return multiple occurrences. Cache repeated property reads by source, partition, document and element index.
+
+```cpp
+#include <nwd/native_paths.hpp>
+#include <nwd/rfa_properties.hpp>
+
+void inspect_native(const nwd::Project& project, nwd::Id owner) {
+    auto table = nwd::nwf_native_paths(project, owner);
+    for (const auto& use : table.uses) {
+        for (const auto& hit : table.find(use.path)) {
+            const auto& source = project.sources.at(project.nodes.at(hit.node).source);
+            if (hit.corroborated_voxel()) {
+                const auto& voxel = source.rcs->index().voxels.at(hit.voxel);
+                // voxel.point_count, voxel.point_data_offset
+            }
+            for (const auto& candidate : hit.elements) {
+                if (candidate.guid_match == false) continue;
+                const auto& family = *source.rfa;
+                const auto& doc = family.partitions.at(candidate.partition).documents.at(0);
+                const auto& element = doc.elements.at(candidate.element);
+                auto body = nwd::rfa_properties(family, element);
+                // body.symbol, body.parameters, body.bindings, body.material
+            }
+        }
+    }
+}
+```
+
+`corroborated_voxel()` 仅适用于直接引用的米制 RCS、无引用变换且扫描仅平移的情况。文件和扫描 GUID、体素序号以及六个边界值必须吻合，边界容差为 0.000001 米。没有文件 GUID 时可按完整文件名匹配候选。组路径仅标识保存的分组。以上查询不生成 NWC 路径，不修改工程的 `complete` 或放置状态。
+
+`corroborated_voxel()` applies only to directly referenced metric RCS files with an identity reference and translation-only scan placement. It requires matching file and scan GUIDs, an in-range voxel ordinal and agreement on all six bounds within 0.000001 m. Files without a saved GUID can yield exact name candidates. Group paths identify saved groups only. These queries leave NWC paths, project completeness and placement status unchanged.
+
 ### FBX 几何与引用 / FBX geometry and references
 
 包含 [nwd/fbx.hpp](include/nwd/fbx.hpp) 后，可直接构造 `nwd::FbxData(file, options)`，也可从 `load_project()` 返回的 `ProjectSource::fbx` 读取。NWF 的多次引用共享同一文件的 FBX 数据，各自保留引用节点。优先级仍遵循工程的重映射和 NWC 缓存规则。`resolve_external_geometry = false` 会关闭 NWF 中直接引用的 FBX 加载。原生 FBX 源的 `scene` 和 `nwf` 均为空，文件版本见 `fbx->version`。字符串和数组视图要求源对象保持存活。
