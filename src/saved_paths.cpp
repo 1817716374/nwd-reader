@@ -1210,32 +1210,37 @@ timeliner_csv_mapping(const TimeLinerDataSource &source) {
 }
 
 namespace {
-TimeLinerUserColumns tl_user_columns(const ProductData &data, Id block,
-                                    uint64_t max_items) {
+template <class T>
+LegacyTimeLinerLink tl_block(const ProductData &data, Id block,
+                             std::string_view kind) {
   using Status = LegacyTimeLinerLinkStatus;
-  TimeLinerUserColumns out;
+  LegacyTimeLinerLink out{Status::missing};
   const auto scope = namespace_of(data.chunks[block].name);
   detail::require(data.blocks.size() < none, "TimeLiner block limit");
   for (Id b = 0; b < data.blocks.size(); ++b) {
-    if (tl_element(data, b) != "LcTlGUISettingsElement" ||
-        namespace_of(data.chunks[b].name) != scope)
+    if (tl_element(data, b) != kind || namespace_of(data.chunks[b].name) != scope)
       continue;
-    if (out.block != none) {
-      out.block = none;
-      out.status = Status::ambiguous;
-      return out;
-    }
+    if (out.block != none)
+      return {Status::ambiguous};
     out.block = b;
   }
-  if (out.block == none)
-    return out;
-  const auto &b = data.blocks[out.block];
-  const auto *gui = std::get_if<TimeLinerGui>(&b.value);
-  if (!gui || b.status != ProductStatus::decoded) {
-    out.status = Status::unavailable;
-    return out;
+  if (out.block != none) {
+    const auto &b = data.blocks[out.block];
+    out.status = b.status == ProductStatus::decoded && std::holds_alternative<T>(b.value)
+                     ? Status::resolved : Status::unavailable;
   }
-  out.status = Status::resolved;
+  return out;
+}
+
+TimeLinerUserColumns tl_user_columns(const ProductData &data, Id block,
+                                    uint64_t max_items) {
+  TimeLinerUserColumns out;
+  const auto link = tl_block<TimeLinerGui>(data, block, "LcTlGUISettingsElement");
+  out.block = link.block;
+  out.status = link.status;
+  if (link.status != LegacyTimeLinerLinkStatus::resolved)
+    return out;
+  const auto *gui = &std::get<TimeLinerGui>(data.blocks[link.block].value);
   detail::require(gui->columns.size() < none && gui->columns.size() <= max_items,
                   "TimeLiner user column limit");
   for (Id i = 0; i < gui->columns.size(); ++i) {
@@ -1297,6 +1302,235 @@ TimeLinerSourceReport timeliner_source_report(const ProductData &data, Id block,
   }
   return report;
 }
+
+namespace {
+using Endpoint = TimeLinerEndpoint;
+using Milestone = TimeLinerMilestoneKind;
+
+std::optional<int64_t> tl_delta(int64_t value, int64_t origin) {
+  if ((origin < 0 && value > INT64_MAX + origin) ||
+      (origin > 0 && value < INT64_MIN + origin))
+    return {};
+  return value - origin;
+}
+
+template <class Emit>
+bool task_milestones(const TimeLinerSchedule &s, TimeLinerView view,
+                     bool simple, Emit emit) {
+  using V = TimeLinerView;
+  using S = TimeLinerTaskStatus;
+  const auto &a = s.actual;
+  const auto &p = s.planned;
+  const bool actual = a.enabled && a.start && a.end;
+  const bool planned = p.enabled && p.start && p.end;
+  const bool both = view == V::actual_vs_planned;
+  const bool use_actual = (both || view == V::actual ||
+                           view == V::actual_difference) && actual;
+  const bool use_planned = (both || view == V::planned ||
+                            view == V::planned_difference) && planned;
+  if (!use_actual && !use_planned)
+    return false;
+
+  const bool start_a = use_actual && (!use_planned || *a.start < *p.start);
+  const bool end_a = use_actual && (!use_planned || *a.end > *p.end);
+  emit(Milestone::start, start_a ? Endpoint::actual_start : Endpoint::planned_start,
+       start_a ? *a.start : *p.start);
+
+  // Status uses the four presence flags independently of the switches
+  // above. Difference views can use dates on the opposite, disabled side.
+  const bool diff_a = view == V::actual_difference;
+  const bool diff_p = view == V::planned_difference;
+  if (diff_a || diff_p || (both && !simple)) {
+    const auto status = s.status();
+    auto extra = [&](Endpoint which, bool second = false) {
+      const auto &v = which == Endpoint::actual_start ? a.start
+                      : which == Endpoint::actual_end ? a.end
+                      : which == Endpoint::planned_start ? p.start : p.end;
+      emit(second ? Milestone::extra_end : Milestone::extra_start, which, *v);
+    };
+    switch (status) {
+    case S::early_start_late_finish:
+      if (!diff_p) {
+        extra(Endpoint::planned_start);
+        extra(Endpoint::planned_end, true);
+      }
+      break;
+    case S::late_start_early_finish:
+      if (!diff_a) {
+        extra(Endpoint::actual_start);
+        extra(Endpoint::actual_end, true);
+      }
+      break;
+    case S::early_start:
+    case S::both_early:
+      if (!diff_p)
+        extra(Endpoint::planned_start);
+      if (status == S::both_early && !diff_a)
+        extra(Endpoint::actual_end, both);
+      break;
+    case S::late_finish:
+    case S::both_late:
+      if (status == S::both_late && !diff_a)
+        extra(Endpoint::actual_start);
+      if (!diff_p)
+        extra(Endpoint::planned_end, both && status == S::both_late);
+      break;
+    case S::early_finish:
+      if (!diff_a)
+        extra(Endpoint::actual_end);
+      break;
+    case S::late_start:
+      if (!diff_a)
+        extra(Endpoint::actual_start);
+      break;
+    default:
+      break;
+    }
+  }
+  emit(Milestone::end, end_a ? Endpoint::actual_end : Endpoint::planned_end,
+       end_a ? *a.end : *p.end);
+  return true;
+}
+} // namespace
+
+TimeLinerPlayback timeliner_playback(const ProductData &data, Id block,
+                                     TimeLinerPlaybackOptions options) {
+  using detail::require;
+  using L = LegacyTimeLinerLinkStatus;
+  using State = TimeLinerPlaybackStatus;
+  using Mode = TimeLinerPlaybackMode;
+  using V = TimeLinerView;
+  require(options.mode == Mode::detailed || options.mode == Mode::simple_comparison ||
+              options.mode == Mode::clash, "invalid TimeLiner playback mode");
+  TimeLinerPlayback out;
+  out.source = timeliner_source_report(data, block, options.max_items);
+  const auto &saved = std::get<SavedItems>(data.blocks[block].value);
+  out.clock = tl_block<TimeLinerClock>(data, block, "LcTlSimulateTimeElement");
+  if (out.clock.status == L::resolved)
+    out.saved_time = std::get<TimeLinerClock>(data.blocks[out.clock.block].value).time;
+  out.settings = tl_block<TimeLinerSimulation>(data, block, "LcTlSimulateDurationElement");
+  if (out.settings.status != L::resolved)
+    return out;
+  const auto &record =
+      std::get<TimeLinerSimulation>(data.blocks[out.settings.block].value);
+  const auto settings = record.settings();
+  out.date_override = settings.override_dates.value_or(false);
+  out.view = settings.view;
+  if (record.wire_version < 56 || record.module_version.value_or(8) < 7)
+    out.view = V::actual;
+  if (!out.view) {
+    out.status = State::unknown_view;
+    return out;
+  }
+  const bool planned = *out.view != V::actual && *out.view != V::actual_difference;
+  if (options.mode == Mode::clash)
+    out.view = planned ? V::planned : V::actual;
+  const auto &tree = out.source.tree;
+  const auto &nodes = tree.nodes;
+  auto &events = out.milestones;
+  auto emit = [&](Id node, Milestone kind, Endpoint endpoint, int64_t time) {
+    require(events.size() < options.max_milestones && events.size() < none,
+            "TimeLiner milestone limit");
+    events.push_back({node, kind, endpoint, time});
+    if (!out.start || time < *out.start)
+      out.start = time;
+    if (!out.end || time > *out.end)
+      out.end = time;
+  };
+
+  // Iterate projected siblings, since a generated root may follow its children
+  // in storage. The first disabled ancestor suppresses the entire subtree.
+  Id disabled = none;
+  for (Id i = tree.first_root; i != none;) {
+    const auto &n = nodes[i];
+    const auto &summary = out.source.summaries[i];
+    const auto *task = n.item == none ? nullptr :
+        &std::get<TimeLinerTask>(saved.items[n.item].timeliner);
+    if (disabled == none && task && !task->enabled)
+      disabled = i;
+    if (disabled != none) {
+      ++out.inactive_nodes;
+    } else {
+      const auto &s = summary.schedule;
+      if (!task_milestones(s, *out.view, options.mode == Mode::simple_comparison,
+                           [&](Milestone kind, Endpoint end, int64_t time) {
+                             emit(i, kind, end, time);
+                           }))
+        ++out.undated_nodes;
+      // Linked animation and script paths use date presence, not the
+      // actual/planned enable flag. Comparison mode selects planned dates.
+      const auto &dates = planned ? s.planned : s.actual;
+      if (task && summary.animation_code && dates.start && dates.end) {
+        const bool animation = !task->animation_path_nulls[1];
+        const bool script = !task->script_path_nulls[1];
+        if (animation || script)
+          out.windows.push_back({i, planned, animation, script, *dates.start, *dates.end});
+      }
+    }
+    if (n.first_child != none) {
+      i = n.first_child;
+      continue;
+    }
+    while (i != none) {
+      if (disabled == i)
+        disabled = none;
+      if (nodes[i].next_sibling != none) {
+        i = nodes[i].next_sibling;
+        break;
+      }
+      i = nodes[i].parent;
+    }
+  }
+  if (events.empty()) {
+    out.status = State::no_dated_tasks;
+    out.windows.clear();
+    return out;
+  }
+  if (out.date_override) {
+    out.start = settings.start_time;
+    out.end = settings.end_time;
+  }
+  out.span_seconds = tl_delta(*out.end, *out.start);
+  if (*out.start > *out.end || !out.span_seconds) {
+    out.status = *out.start > *out.end ? State::inverted_dates : State::span_overflow;
+    out.span_seconds.reset();
+    events.clear();
+    out.windows.clear();
+    return out;
+  }
+  out.status = State::ready;
+  out.step_seconds = settings.step_seconds(out.span_seconds);
+  if (out.saved_time)
+    out.current_time = *out.saved_time < *out.start || *out.saved_time > *out.end
+                           ? *out.start : *out.saved_time;
+  auto last = events.begin();
+  for (auto event : events) {
+    if (event.time > *out.end)
+      continue;
+    event.offset_seconds = std::max(*out.start, event.time) - *out.start;
+    *last++ = event;
+  }
+  out.omitted_after_end = static_cast<Id>(events.end() - last);
+  events.erase(last, events.end());
+  std::stable_sort(events.begin(), events.end(), [](const auto &a, const auto &b) {
+    return a.offset_seconds < b.offset_seconds;
+  });
+  auto &windows = out.windows;
+  auto end = windows.begin();
+  for (auto w : windows) {
+    const auto start = tl_delta(w.start_offset, *out.start);
+    const auto finish = tl_delta(w.end_offset, *out.start);
+    if (!start || !finish)
+      continue;
+    w.start_offset = *start;
+    w.end_offset = *finish;
+    *end++ = w;
+  }
+  out.window_overflows = static_cast<Id>(windows.end() - end);
+  windows.erase(end, windows.end());
+  return out;
+}
+
 
 struct SavedReferenceIndex::Impl {
   std::vector<SavedReference> rows;

@@ -206,8 +206,17 @@ static int run(const std::filesystem::path &path) {
           }
         }
         if (kind == "LcTlTimelinerElement" || kind == "LcTlTasksElement") {
-          const auto report =
-              nwd::timeliner_source_report(data, static_cast<nwd::Id>(i));
+          const auto playback =
+              nwd::timeliner_playback(data, static_cast<nwd::Id>(i));
+          const auto &report = playback.source;
+          if (playback.status == nwd::TimeLinerPlaybackStatus::ready) {
+            std::cout << "  playback start=" << *playback.start
+                      << " end=" << *playback.end
+                      << " milestones=" << playback.milestones.size();
+            if (playback.step_seconds)
+              std::cout << " step=" << *playback.step_seconds;
+            std::cout << '\n';
+          }
           const auto &tree = report.tree;
           for (auto r = tree.first_root; r != nwd::none;
                r = tree.nodes[r].next_sibling) {

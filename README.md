@@ -871,6 +871,32 @@ Include `<nwd/timeliner.hpp>` and call `timeliner_source_info(products, block, i
 
 `timeliner_source_report(products, block)` returns the projected `tree`, per-node `summaries` and model-scoped `user_columns`. Use node indices to retrieve date and cost summaries, including generated roots. Missing legacy cost categories stay absent. `animation_behavior()` recognizes `scale`, `start` and `end`. The optional `animation_code` preserves unknown codes and stays empty for omitted fields.
 
+**任务日期与模拟范围 / Task dates and simulation range**
+
+`timeliner_playback(products, task_block)` 返回 `source` 汇总，并在同一模型范围内查找模拟设置和时钟。先检查 `status`。当值为 `ready` 时，`start` 和 `end` 是有效范围的 Unix 秒数。默认从任务事件求范围，只有启用日期覆盖时才使用保存的起止日期。`step_seconds` 可为空。缺少时钟时 `current_time` 为空，保存时间越界时回到起点。原值保留在 `saved_time`。
+
+`timeliner_playback(products, task_block)` returns the `source` report and looks up settings and a clock in the same model scope. Check `status` first. When it is `ready`, `start` and `end` give the effective range in Unix seconds. Task events determine the range unless the saved date override is active. The step in `step_seconds` is optional. A missing clock leaves `current_time` empty. An out-of-range clock resets to the start while `saved_time` retains its original value.
+
+```cpp
+nwd::TimeLinerPlaybackOptions options;
+options.mode = nwd::TimeLinerPlaybackMode::detailed;
+const auto run = nwd::timeliner_playback(products, task_block, options);
+if (run.status == nwd::TimeLinerPlaybackStatus::ready) {
+  for (const auto &event : run.milestones) {
+    const auto &node = run.source.tree.nodes[event.node];
+    std::cout << event.offset_seconds << " s  item=" << node.item << '\n';
+  }
+}
+```
+
+五种视图均支持。`detailed` 保留差异事件，`simple_comparison` 在实际与计划比较时只给出外侧的起止事件，`clash` 将前两种视图映射到实际日期，其余三种映射到计划日期。禁用任务会跳过整个子树。每个事件保留原始 `time` 和日期来源 `endpoint`。早于起点的事件偏移为零，晚于终点的事件计入 `omitted_after_end`。相同偏移按树遍历和事件生成顺序排列。补建根的 `node.item` 为 `nwd::none`。
+
+All five views are supported. `detailed` retains difference events. `simple_comparison` keeps only the outer endpoints in the actual-versus-planned view. `clash` maps the two actual views to actual dates and the other three to planned dates. Disabled tasks suppress their subtrees. Events retain the original `time` and source `endpoint`. Early events have zero offset, and late events are counted in `omitted_after_end`. Equal offsets preserve tree traversal and emission order. Generated roots have `node.item == nwd::none`.
+
+`windows` 提供动画或脚本路径第二段非空指针所对应的候选时间范围，保留未裁剪的有符号秒数。请用 `SavedReferenceIndex` 核对目标。结果只描述任务日期，不执行动画、选择集或场景模拟。
+
+`windows` gives candidate time ranges for animation or script paths with a non-null second component. Offsets are signed and unclipped. Use `SavedReferenceIndex` to check targets. The report describes task dates only. It does not execute animations, evaluate selections or simulate the scene.
+
 用户列 User1 至 User10 对应下标 0 至 9，可分别查询任务的 `user_data` 和数据源的 `user_fields`。数组可能较短。仅当 `user_columns.status` 为 `resolved` 时，按 `block` 查找 `TimeLinerGui`。每个 `slots[i].row` 指向 `columns` 中首个匹配项，未保存时为 `nwd::none`。重复索引和超出范围的记录保留诊断。
 
 User1 through User10 use indices 0 through 9 in task `user_data` and source `user_fields`. Check each array's size before indexing. When `user_columns.status` is `resolved`, use `block` to find the `TimeLinerGui`. Each `slots[i].row` indexes the first matching entry in `columns`, or equals `nwd::none` if absent. Duplicate indices and out-of-range records are reported.

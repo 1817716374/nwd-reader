@@ -102,4 +102,54 @@ struct TimeLinerSourceReport {
 // Aggregate after source grouping. The original saved hierarchy is unchanged.
 TimeLinerSourceReport timeliner_source_report(const ProductData &, Id task_block,
                                               uint64_t max_items = 20000000);
+
+enum class TimeLinerPlaybackMode : uint8_t {
+  detailed, simple_comparison, clash
+};
+enum class TimeLinerMilestoneKind : uint8_t {
+  start, end, extra_start, extra_end
+};
+enum class TimeLinerEndpoint : uint8_t {
+  actual_start, actual_end, planned_start, planned_end
+};
+struct TimeLinerMilestone {
+  Id node = none; // source.tree.nodes index, including generated roots
+  TimeLinerMilestoneKind kind{};
+  TimeLinerEndpoint endpoint{};
+  int64_t time = 0; // original Unix second, before any date override
+  int64_t offset_seconds = 0; // from playback start, after clipping
+};
+struct TimeLinerAnimationWindow {
+  Id node = none;
+  // Non-null second path components flag candidates. Resolve separately.
+  bool planned = false, animation = false, script = false;
+  // Signed seconds relative to the simulation origin, before clipping.
+  int64_t start_offset = 0, end_offset = 0;
+};
+enum class TimeLinerPlaybackStatus : uint8_t {
+  ready, settings_unavailable, unknown_view, no_dated_tasks,
+  inverted_dates, span_overflow
+};
+struct TimeLinerPlaybackOptions {
+  TimeLinerPlaybackMode mode = TimeLinerPlaybackMode::detailed;
+  uint64_t max_items = 20000000, max_milestones = 20000000;
+};
+struct TimeLinerPlayback {
+  TimeLinerSourceReport source;
+  LegacyTimeLinerLink settings, clock; // block links in the task namespace
+  TimeLinerPlaybackStatus status = TimeLinerPlaybackStatus::settings_unavailable;
+  std::optional<TimeLinerView> view; // effective view, including mode selection
+  bool date_override = false;
+  std::optional<int64_t> start, end, span_seconds, step_seconds;
+  std::optional<int64_t> saved_time, current_time;
+  // Inactive nodes include descendants of disabled tasks.
+  Id inactive_nodes = 0, undated_nodes = 0, omitted_after_end = 0;
+  Id window_overflows = 0;
+  // Task date events only. Equal offsets preserve tree and emission order.
+  std::vector<TimeLinerMilestone> milestones;
+  // Inputs to the animation and script links, not evaluated keyframes.
+  std::vector<TimeLinerAnimationWindow> windows;
+};
+TimeLinerPlayback timeliner_playback(const ProductData &, Id task_block,
+                                     TimeLinerPlaybackOptions = {});
 } // namespace nwd
