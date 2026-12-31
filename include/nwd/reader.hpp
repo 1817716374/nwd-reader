@@ -3690,7 +3690,36 @@ struct TimeLinerTaskType {
 }; // start,end,underrun,overrun,simulation-start
 struct TimeLinerAppearance {
   std::array<double, 3> color{};
-  double opacity = 0;
+  double opacity = 0; // historical field name; the wire value is transparency
+  double transparency() const noexcept { return opacity; }
+};
+// Numeric values match the task status returned by the native reader.
+// Early/late comparisons are relative to the corresponding planned endpoint.
+enum class TimeLinerTaskStatus : int32_t {
+  incomplete = -1,
+  on_schedule = 0,
+  entirely_before = 1,
+  entirely_after = 2,
+  early_start_late_finish = 3,
+  late_start_early_finish = 4,
+  early_start = 5,
+  late_finish = 6,
+  both_early = 7,
+  both_late = 8,
+  actual_only = 9,
+  planned_only = 10,
+  early_finish = 11,
+  late_start = 12
+};
+struct TimeLinerDateRange {
+  std::optional<int64_t> start, end;
+  bool enabled = false;
+  bool start_adjusted = false; // legacy conversion only
+};
+struct TimeLinerSchedule {
+  TimeLinerDateRange actual, planned;
+  // Compares present endpoints independently of the enable switches.
+  TimeLinerTaskStatus status() const noexcept;
 };
 struct TimeLinerTask {
   bool enabled = false;
@@ -4109,6 +4138,9 @@ struct SavedItems {
   // after the common partition root. No on-disk PathLink is synthesized.
   std::shared_ptr<const LegacyClashMap> inline_clash_map;
   std::shared_ptr<const LegacyTimeLinerTable> legacy_timeliner;
+  // Derived dates for a complete type-61 task. Preserves the raw date
+  // arrays and flags, including zero-valued modern timestamps.
+  TimeLinerSchedule timeliner_schedule(Id item) const;
   const LegacySelectionMap *embedded_path_map() const noexcept {
     if (legacy_selection_map)
       return legacy_selection_map.get();
@@ -4381,7 +4413,11 @@ struct LegacyTimeLinerState {
 struct LegacyTimeLinerAppearance {
   std::string name;
   std::array<int32_t, 3> color{};
-  double opacity = 0;
+  double opacity = 0; // historical field name; the wire value is transparency
+  double transparency() const noexcept { return opacity; }
+  TimeLinerAppearance normalized() const noexcept {
+    return {{color[0] / 255.0, color[1] / 255.0, color[2] / 255.0}, opacity};
+  }
 };
 struct LegacyTimeLinerTaskType {
   std::string name, legacy_name;
@@ -4397,6 +4433,16 @@ struct LegacyTimeLinerDefinitions {
   std::vector<LegacyTimeLinerTaskType> task_types;
   std::optional<LegacyTimeLinerState> default_status;
 };
+struct LegacyTimeLinerAppearanceLink {
+  Id task_type = none, state = none; // both none for the default status
+  std::optional<uint32_t> mode;      // empty for unknown state combinations
+  LegacyTimeLinerLink appearance;   // indexes the appearances in its block
+};
+// Pass a decoded task type or default status block. One row per stored
+// state, in wire order. Built-in modes have no appearance table target.
+std::vector<LegacyTimeLinerAppearanceLink>
+legacy_timeliner_appearance_links(const ProductData &, Id definition_block,
+                                  uint64_t max_states = 20000000);
 enum class TextureMapping : uint32_t {
   box,
   plane,

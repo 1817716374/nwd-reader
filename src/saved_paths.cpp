@@ -405,22 +405,172 @@ std::optional<uint32_t> LegacyTimeLinerState::appearance_mode() const noexcept {
     return 3;
   return {};
 }
+TimeLinerSchedule SavedItems::timeliner_schedule(Id item) const {
+  using detail::require;
+  require(item < items.size() && items[item].complete && items[item].type == 61,
+          "expected a complete TimeLiner task");
+  const auto *task = std::get_if<TimeLinerTask>(&items[item].timeliner);
+  require(task, "missing TimeLiner task data");
+  if (legacy_timeliner)
+    require(legacy_timeliner->tasks.size() == items.size(),
+            "legacy TimeLiner task count");
+  auto range = [&](const std::array<int64_t, 2> &dates,
+                   const std::array<bool, 3> &flags) {
+    TimeLinerDateRange out;
+    if (legacy_timeliner) {
+      if (dates[0])
+        out.start = dates[0];
+      if (dates[1])
+        out.end = dates[1];
+      out.enabled = out.start && out.end;
+      if (out.enabled && *out.start > *out.end) {
+        out.start = out.end;
+        out.start_adjusted = true;
+      }
+    } else {
+      out.enabled = flags[0];
+      if (flags[1])
+        out.start = dates[0];
+      if (flags[2])
+        out.end = dates[1];
+    }
+    return out;
+  };
+  TimeLinerSchedule out;
+  out.actual = range(task->actual_dates, task->actual_flags);
+  if (!legacy_timeliner || legacy_timeliner->tasks[item].outline_level)
+    out.planned = range(task->planned_dates, task->planned_flags);
+  return out;
+}
+TimeLinerTaskStatus TimeLinerSchedule::status() const noexcept {
+  using S = TimeLinerTaskStatus;
+  const bool has_plan = planned.start && planned.end;
+  if (!actual.start || !actual.end)
+    return has_plan ? S::planned_only : S::incomplete;
+  if (!has_plan)
+    return S::actual_only;
+  if (*actual.end < *planned.start)
+    return S::entirely_before;
+  if (*actual.start > *planned.end)
+    return S::entirely_after;
+  if (*actual.start < *planned.start) {
+    if (*actual.end < *planned.end)
+      return S::both_early;
+    return *actual.end > *planned.end ? S::early_start_late_finish
+                                      : S::early_start;
+  }
+  if (*actual.start > *planned.start) {
+    if (*actual.end < *planned.end)
+      return S::late_start_early_finish;
+    return *actual.end > *planned.end ? S::both_late : S::late_start;
+  }
+  if (*actual.end < *planned.end)
+    return S::early_finish;
+  return *actual.end > *planned.end ? S::late_finish : S::on_schedule;
+}
+namespace {
+std::string_view tl_element(const ProductData &data, Id b) {
+  std::string_view name = data.chunks[b].name;
+  return name.substr(name.rfind('\\') + 1);
+}
+struct LegacyTableTarget {
+  using Status = LegacyTimeLinerLinkStatus;
+  Id block = none;
+  size_t size = 0;
+  Status status = Status::missing;
+  void add(const ProductData &data, Id b, std::string_view kind) {
+    if (status != Status::missing) {
+      *this = {none, 0, Status::ambiguous};
+      return;
+    }
+    block = b;
+    status = Status::unavailable;
+    const auto &candidate = data.blocks[b];
+    if (candidate.status != ProductStatus::decoded)
+      return;
+    if (kind == "LcTlExternalLinksElement") {
+      auto *links = std::get_if<SavedItems>(&candidate.value);
+      if (!links || !links->legacy_timeliner ||
+          links->legacy_timeliner->sources.size() != links->items.size())
+        return;
+      size = links->items.size();
+    } else {
+      auto *defs = std::get_if<LegacyTimeLinerDefinitions>(&candidate.value);
+      if (!defs)
+        return;
+      size = kind == "LcTlTaskTypeDefinitionsElement" ? defs->task_types.size()
+                                                      : defs->appearances.size();
+    }
+    status = Status::resolved;
+  }
+  LegacyTimeLinerLink at(int32_t index) const {
+    if (index == -1)
+      return {};
+    if (status != Status::resolved)
+      return {status, block};
+    if (index < 0 || size_t(index) >= size)
+      return {Status::missing, block};
+    return {Status::resolved, block, static_cast<Id>(index)};
+  }
+};
+} // namespace
+std::vector<LegacyTimeLinerAppearanceLink>
+legacy_timeliner_appearance_links(const ProductData &data, Id definition_block,
+                                  uint64_t max_states) {
+  using detail::require;
+  require(data.chunks.size() == data.blocks.size() &&
+              data.blocks.size() < none && definition_block < data.blocks.size(),
+          "legacy TimeLiner definition block ID");
+  const auto &block = data.blocks[definition_block];
+  const auto kind = tl_element(data, definition_block);
+  const bool single = kind == "LcTlDefaultStatusElement";
+  const auto *defs = std::get_if<LegacyTimeLinerDefinitions>(&block.value);
+  require(block.status == ProductStatus::decoded && defs &&
+              (single || kind == "LcTlTaskTypeDefinitionsElement") &&
+              defs->default_status.has_value() == single,
+          "expected decoded legacy TimeLiner status definitions");
+  const auto scope = namespace_of(data.chunks[definition_block].name);
+  LegacyTableTarget appearances;
+  for (Id b = 0; b < data.blocks.size(); ++b) {
+    const auto name = tl_element(data, b);
+    if (name == "LcTlAppearanceDefinitionsElement" &&
+        namespace_of(data.chunks[b].name) == scope)
+      appearances.add(data, b, name);
+  }
+  std::vector<LegacyTimeLinerAppearanceLink> out;
+  auto add = [&](const LegacyTimeLinerState &s, Id type, Id slot) {
+    require(out.size() < max_states, "legacy TimeLiner status limit");
+    auto &row = out.emplace_back();
+    row.task_type = type;
+    row.state = slot;
+    row.mode = s.appearance_mode();
+    if (row.mode == 3)
+      row.appearance = appearances.at(s.parameters[2]);
+  };
+  if (single) {
+    add(*defs->default_status, none, none);
+  } else {
+    require(defs->task_types.size() < none, "legacy TimeLiner task type count");
+    for (Id i = 0; i < defs->task_types.size(); ++i) {
+      const auto &states = defs->task_types[i].states;
+      require(states.size() <= 5, "legacy TimeLiner state count");
+      for (Id j = 0; j < states.size(); ++j)
+        add(states[j], i, j);
+    }
+  }
+  return out;
+}
 std::vector<LegacyTimeLinerTaskLinks>
 legacy_timeliner_links(const ProductData &data, Id task_block,
                        uint64_t max_tasks) {
   using Status = LegacyTimeLinerLinkStatus;
-  using Link = LegacyTimeLinerLink;
   using detail::require;
   require(data.chunks.size() == data.blocks.size() &&
               data.blocks.size() < none && task_block < data.blocks.size(),
           "legacy TimeLiner block ID");
-  auto element = [&](Id b) {
-    std::string_view name = data.chunks[b].name;
-    return name.substr(name.rfind('\\') + 1);
-  };
   const auto &block = data.blocks[task_block];
   auto *saved = std::get_if<SavedItems>(&block.value);
-  require(element(task_block) == "LcTlTasksElement" &&
+  require(tl_element(data, task_block) == "LcTlTasksElement" &&
               block.status == ProductStatus::decoded && saved &&
               saved->legacy_timeliner,
           "expected decoded legacy task table");
@@ -429,49 +579,15 @@ legacy_timeliner_links(const ProductData &data, Id task_block,
               tasks.size() < none,
           "legacy TimeLiner task count");
   const auto scope = namespace_of(data.chunks[task_block].name);
-  struct Table {
-    Id block = none;
-    size_t size = 0;
-    Status status = Status::missing;
-    Link at(int32_t index) const {
-      if (index == -1)
-        return {};
-      if (status != Status::resolved)
-        return {status, block};
-      if (index < 0 || size_t(index) >= size)
-        return {Status::missing, block};
-      return {Status::resolved, block, static_cast<Id>(index)};
-    }
-  } types, sources;
+  LegacyTableTarget types, sources;
   for (Id b = 0; b < data.blocks.size(); ++b) {
     if (namespace_of(data.chunks[b].name) != scope)
       continue;
-    auto kind = element(b);
-    bool source = kind == "LcTlExternalLinksElement";
-    if (!source && kind != "LcTlTaskTypeDefinitionsElement")
-      continue;
-    auto &table = source ? sources : types;
-    if (table.status != Status::missing) {
-      table = {none, 0, Status::ambiguous};
-      continue;
-    }
-    table = {b, 0, Status::unavailable};
-    const auto &candidate = data.blocks[b];
-    if (candidate.status != ProductStatus::decoded)
-      continue;
-    if (source) {
-      auto *links = std::get_if<SavedItems>(&candidate.value);
-      if (!links || !links->legacy_timeliner ||
-          links->legacy_timeliner->sources.size() != links->items.size())
-        continue;
-      table.size = links->items.size();
-    } else {
-      auto *defs = std::get_if<LegacyTimeLinerDefinitions>(&candidate.value);
-      if (!defs)
-        continue;
-      table.size = defs->task_types.size();
-    }
-    table.status = Status::resolved;
+    auto kind = tl_element(data, b);
+    if (kind == "LcTlExternalLinksElement")
+      sources.add(data, b, kind);
+    else if (kind == "LcTlTaskTypeDefinitionsElement")
+      types.add(data, b, kind);
   }
   std::vector<LegacyTimeLinerTaskLinks> out(tasks.size());
   std::map<int32_t, Id> ids;

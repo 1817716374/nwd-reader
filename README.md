@@ -841,6 +841,16 @@ if (auto saved = std::get_if<nwd::SavedItems>(&value);
 
 Legacy task and external link tables use normalized item types 61 and 60. `SavedItems.items` retains file order. The parallel `legacy_timeliner` rows carry original indices, legacy fields and source mapping presence. Defaults for modern-only fields do not imply they were serialized. `legacy_timeliner_links` resolves parent rows from outline depth before wire version 84 and IDs thereafter. It also checks task types, data sources and pre-81 selection set names within the same source. Use links with status `resolved` only. For legacy status mode 3, bounds-check `parameters[2]` against the appearance table before use.
 
+**任务日期和外观 / Task dates and appearances**
+
+对已完整读取的类型 61 任务，调用 `saved.timeliner_schedule(item_id)` 获取单行的 `actual` 和 `planned`。现代记录由各端点的存在标志决定日期是否有效，零时间也可以有效。旧表的零表示缺失，起点晚于终点时，返回的起点取终点并标记 `start_adjusted`。原始时间保持不变。`status()` 按两组日期的有效端点比较工期，独立保留 `enabled`。它不汇总子任务，也不执行模拟。
+
+For a fully decoded type-61 task, `saved.timeliner_schedule(item_id)` returns the row's `actual` and `planned` ranges. Modern presence flags can make a zero timestamp valid. In a legacy table, zero means absent. If the start exceeds the end, the derived start is set to the end and `start_adjusted` is set. Raw dates are preserved. `status()` compares the available endpoints independently of `enabled`. This is a per-row comparison without child rollup or simulation.
+
+将旧任务类型块或默认状态块的编号传给 `legacy_timeliner_appearance_links(products, block_id)`。结果按原始状态顺序排列，默认状态的 `task_type` 和 `state` 均为 `nwd::none`。仅模式 3 引用同一命名空间内的外观表。使用 `resolved` 结果的 `appearance.block` 和 `appearance.index` 访问外观。旧外观的 `normalized()` 将 RGB 分量除以 255。两代 TimeLiner 外观均用 `transparency()` 读取透明度，兼容字段 `opacity` 保留原值。
+
+Pass a legacy task type or default status block ID to `legacy_timeliner_appearance_links(products, block_id)`. Rows follow the stored state order. The default status has `nwd::none` for both `task_type` and `state`. Only mode 3 references a local appearance table. Use `appearance.block` and `appearance.index` when the link is `resolved`. Legacy `normalized()` divides each RGB component by 255. For both TimeLiner appearance formats, `transparency()` returns the stored transparency. The historical `opacity` field retains that same raw value.
+
 **保存项的跨模块引用 / Cross-module saved item references**
 
 需要从任务、碰撞或脚本追踪到具体保存项时，按源文件构造一次索引。索引仅读取已解码块。每行保留来源块、保存项、序列化槽位和脚本对象 ID，缺省 ID 为 `nwd::none`。同一个动作被多次引用时会保留每次出现。路径对的 `nulls` 区分空值与空字符串。两个字段都存在且元素有效时，空路径可指向元素根。区域选择沿用其旧版路径规则。

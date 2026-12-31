@@ -187,7 +187,10 @@ static int run(const std::filesystem::path &path) {
               nwd::legacy_timeliner_links(data, static_cast<nwd::Id>(i));
           for (std::size_t j = 0; j < tasks.size(); ++j) {
             const auto &task = tasks[j];
-            std::cout << "  task=" << rows->items[j].name;
+            const auto schedule =
+                rows->timeliner_schedule(static_cast<nwd::Id>(j));
+            std::cout << "  task=" << rows->items[j].name
+                      << " date status=" << static_cast<int>(schedule.status());
             if (task.parent.status == nwd::LegacyTimeLinerLinkStatus::resolved)
               std::cout << " parent row=" << task.parent.index;
             if (task.selection_set.status ==
@@ -204,6 +207,19 @@ static int run(const std::filesystem::path &path) {
                   << " task types=" << definitions->task_types.size()
                   << " default status="
                   << definitions->default_status.has_value() << '\n';
+        if (block.status == nwd::ProductStatus::decoded &&
+            (!definitions->task_types.empty() || definitions->default_status)) {
+          const auto links = nwd::legacy_timeliner_appearance_links(
+              data, static_cast<nwd::Id>(i));
+          for (const auto &link : links)
+            if (link.appearance.status == nwd::LegacyTimeLinerLinkStatus::resolved) {
+              const auto &table = std::get<nwd::LegacyTimeLinerDefinitions>(
+                  data.blocks[link.appearance.block].value);
+              const auto &a = table.appearances[link.appearance.index];
+              std::cout << "    appearance=" << a.name
+                        << " transparency=" << a.transparency() << '\n';
+            }
+        }
         for (const auto &task : definitions->task_types)
           std::cout << "    task type=" << task.name
                     << " states=" << task.states.size() << '\n';
