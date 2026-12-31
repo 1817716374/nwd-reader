@@ -800,7 +800,17 @@ For type 71 (wire version 23 onwards), `metadata_geometry_result(object)` return
 
 In inline partitions, types 62, 80 and 81 combine a reference and an anonymous triangle strip, point set or line strip. `Object::type` retains the original type. The reference and primitive entries in the geometry arena have the same `owner`. The primitive has no separate object ID, so `inline_geometry` is `nwd::none`. Use `model.geometry_references[instance.geometry_reference].geometry` to find the shared geometry. Its projected type is 94, 96 or 95 respectively. Cache node 87 retains its identity with an empty body.
 
+**第三方缓存几何 / Third-party cache geometry**
+
+对于带零目录指针、64 KiB 分页标记和三个缓存块的 `lizlib` 448 文件，读取器可直接解码坐标表、压缩条带长度和索引。文件未保存压缩设置时，`Model::geometry_compression` 仍为空。缺少分区或逻辑层级时，请检查 `Scene::warnings`，保留实例中的原始路径 ID，仅在 `Model::paths` 非空时构造 `ModelIndex`。
+
+For the three-chunk `lizlib` 448 cache layout with a zero directory pointer and a 64 KiB page marker, the reader decodes coordinate palettes, packed strip lengths and index commands. `Model::geometry_compression` stays empty when no settings were stored. If partition or hierarchy data is missing, check `Scene::warnings`, preserve the raw instance path IDs and construct a `ModelIndex` only when `Model::paths` is populated.
+
 **TimeLiner 模拟与旧版任务 / Simulation and legacy schedules**
+
+在文件版本 56、57 的旧任务表中，模块 5 至 8 可能省略计划起止时间和层级深度。请先检查 `LegacyTimeLinerTask::outline_level` 是否有值。若两种布局均能完整解析，块状态为 `partial`，原始表保留在 `unparsed_tail` 中。
+
+In wire versions 56 and 57, legacy task modules 5 through 8 may omit the planned dates and outline depth. Check `LegacyTimeLinerTask::outline_level` for presence before using these fields. If both layouts fit the entire table, the block is marked `partial` and `unparsed_tail` retains the original table.
 
 `TimeLinerSimulation::settings()` 提供播放总秒数、步长、视图、动画方式、日期覆盖、区间任务显示和叠加文字。百分比步长使用工程时间跨度，和播放时长是两个不同的量。未保存的字段和未知枚举返回空可选值，原始数组仍然可用。字符串视图借用原记录，读取期间须保持记录有效且不变。
 

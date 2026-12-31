@@ -232,6 +232,7 @@ struct Document::Impl {
   std::span<const uint8_t> file;
   std::string header;
   uint32_t version = 0;
+  bool lizlib_mesh = false;
   std::vector<Chunk> chunks;
   double container_ms = 0;
 #ifdef _WIN32
@@ -424,6 +425,18 @@ Document::Document(const std::filesystem::path &path, Options options)
   }
   require(previous == at, "directory gap at end");
   r.exact();
+  // This v448 cache writer omits LcOpNwdGeometryCompress. Bind its
+  // implicit encoding only to the observed zero-pointer, three-chunk layout.
+  if (lizlib_directory && d.chunks.size() == 3 &&
+      d.header == "#LcUStream-V1.1 binary double release utf8 navisworks:448 lizlib") {
+    const auto &cache = d.chunks[0], &mesh = d.chunks[1], &fragments = d.chunks[2];
+    d.lizlib_mesh =
+        cache.name == "LcOpDBCache" && cache.flags == 1 && !cache.prefix_bytes &&
+        mesh.name == "cache\\LcOpNwdGeometry" && mesh.flags == 1 &&
+        mesh.prefix_bytes == 4 && mesh.index_bytes &&
+        fragments.name == "cache\\LcOpNwdFragments" && fragments.flags == 1 &&
+        !fragments.prefix_bytes && Cursor(d.file.subspan(mesh.offset, 4)).u32() == 65536;
+  }
   d.container_ms = elapsed(start);
 }
 uint32_t Document::version() const { return impl_->version; }
@@ -645,6 +658,10 @@ Scene Document::read_scene_impl(std::optional<std::string_view> selected) const 
         context.paged = true;
         context.schemas = out.schemas;
         context.use_shared_nodes = use_shared;
+        if (impl_->lizlib_mesh)
+          // Palette coordinates, packed lengths and index commands. Leave
+          // saved_compression empty: no settings were serialized.
+          context.compression.flags = 0x01 | 0x10 | 0x20;
         read_geometry(m, impl_->file, c, impl_->options, &context, version(),
                       use_shared);
         context.geometry_record_count = static_cast<Id>(m.geometries.size());

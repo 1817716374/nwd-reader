@@ -5,6 +5,7 @@
 #include "geometry_stream.hpp"
 #include "blowfish.hpp"
 #include <cctype>
+#include <exception>
 #include <map>
 #include <zlib.h>
 namespace nwd {
@@ -1072,7 +1073,8 @@ void legacy_tl_source(Cursor &r, TimeLinerDataSource &v,
 }
 void legacy_tl_task(Cursor &r, SavedItem &item, LegacyTimeLinerTask &legacy,
                     int module, uint32_t version, ObjectReader &objects,
-                    const Options &options, uint64_t &budget) {
+                    const Options &options, uint64_t &budget,
+                    bool omit_planned_fields) {
   auto &v = item.timeliner.emplace<TimeLinerTask>();
   item.name = r.string(&item.name_is_null);
   v.synchronization_id = r.string(&legacy.synchronization_id_is_null);
@@ -1110,7 +1112,7 @@ void legacy_tl_task(Cursor &r, SavedItem &item, LegacyTimeLinerTask &legacy,
     return;
   if (boolean(r))
     v.legacy_view = read_viewpoint(r, version);
-  if (version < 56)
+  if (version < 56 || omit_planned_fields)
     return;
   dates(v.planned_dates);
   legacy.outline_level = r.read<int32_t>();
@@ -1135,9 +1137,10 @@ void legacy_tl_task(Cursor &r, SavedItem &item, LegacyTimeLinerTask &legacy,
   if (version >= 117)
     legacy.trailing_flag = boolean(r);
 }
-void legacy_tl_table(Cursor &r, SavedItems &saved, bool tasks, uint32_t version,
-                     const Options &options,
-                     std::span<const SchemaDefinition> schemas) {
+void read_legacy_tl_rows(Cursor &r, SavedItems &saved, bool tasks,
+                         uint32_t version, const Options &options,
+                         std::span<const SchemaDefinition> schemas,
+                         bool omit_planned_fields = false) {
   auto table = std::make_shared<LegacyTimeLinerTable>();
   saved.legacy_timeliner = table;
   if (version < 241) {
@@ -1159,7 +1162,7 @@ void legacy_tl_table(Cursor &r, SavedItems &saved, bool tasks, uint32_t version,
     item.type = tasks ? 61 : 60;
     if (tasks) {
       legacy_tl_task(r, item, table->tasks.emplace_back(), module, version,
-                     objects, options, budget);
+                     objects, options, budget, omit_planned_fields);
     } else {
       item.name = r.string(&item.name_is_null);
       legacy_tl_source(r, item.timeliner.emplace<TimeLinerDataSource>(),
@@ -1170,6 +1173,47 @@ void legacy_tl_table(Cursor &r, SavedItems &saved, bool tasks, uint32_t version,
   }
   if (tasks && version >= 84)
     table->task_table_flag = r.read<int32_t>();
+}
+void legacy_tl_table(Cursor &r, SavedItems &saved, bool tasks, uint32_t version,
+                     const Options &options,
+                     std::span<const SchemaDefinition> schemas) {
+  // Versions 56/57 straddle different read and write thresholds for
+  // planned dates and outline level. Require a unique whole-table layout.
+  if (!tasks || (version != 56 && version != 57)) {
+    read_legacy_tl_rows(r, saved, tasks, version, options, schemas);
+    return;
+  }
+  auto header = r;
+  const auto module = header.read<int32_t>();
+  if (module < 5 || module > 8 || !header.u32()) {
+    read_legacy_tl_rows(r, saved, tasks, version, options, schemas);
+    return;
+  }
+  auto shorter = r;
+  const auto start = r.pos;
+  std::exception_ptr longer_error;
+  try {
+    read_legacy_tl_rows(r, saved, true, version, options, schemas);
+    r.exact();
+  } catch (const Error &) {
+    longer_error = std::current_exception();
+  }
+  SavedItems alternate;
+  try {
+    read_legacy_tl_rows(shorter, alternate, true, version, options, schemas, true);
+    shorter.exact();
+  } catch (const Error &) {
+    if (longer_error)
+      std::rethrow_exception(longer_error);
+    return;
+  }
+  if (!longer_error) {
+    saved = {};
+    r.pos = start;
+    throw Unsupported("ambiguous legacy TimeLiner task layout");
+  }
+  saved = std::move(alternate);
+  r.pos = shorter.pos;
 }
 void legacy_selection_sets(Cursor &r, SavedItems &out, uint32_t version,
                            const Options &options) {
