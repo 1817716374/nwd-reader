@@ -5204,13 +5204,20 @@ struct Scene {
   Timing timing;
   std::vector<std::string> warnings;
 };
-// One index per decoded LcOpLightsElement. Queries return model light
-// objects of the same type with the same nonzero Protein asset GUID.
-// Candidates can share an asset. No occurrence identity is inferred.
+// One index per decoded LcOpLightsElement. All candidates are in the
+// same model namespace. Equal fields do not establish occurrence identity.
 class SavedLightIndex {
-  struct Entry {
+public:
+  enum class Basis { unavailable, no_asset, protein_guid, json_content };
+private:
+  struct Range {
     Id first = 0, count = 0;
   };
+  struct Entry {
+    Range asset, state;
+    Basis basis = Basis::unavailable;
+  };
+  const Entry &entry(Id) const;
   Id model_ = none;
   std::vector<Entry> entries_;
   std::vector<Reference> matches_;
@@ -5220,7 +5227,12 @@ public:
   // yields model() == none. The index owns its results.
   SavedLightIndex(const Scene &, Id block);
   Id model() const noexcept { return model_; }
+  Basis basis(Id item) const { return entry(item).basis; }
+  // Same light type and nonzero type-182 GUID or nonempty type-185 JSON.
   std::span<const Reference> candidates(Id saved_item) const;
+  // Also require bit-exact numeric payload and state words. Includes
+  // no-asset lights only when both objects have no asset reference.
+  std::span<const Reference> state_candidates(Id saved_item) const;
 };
 // One root LcOpXRefTable applies to the file's streams, including named sheets.
 // Prefixed tables are not substitutes. Scene lookup requires loaded products;

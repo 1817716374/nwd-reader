@@ -76,16 +76,13 @@ void capture_values(AssetValues &out, const nlohmann::json &p, bool color,
     out.values.push_back(typed_value(*it, color));
   }
 }
-AssetDescription describe(const Asset &asset, uint64_t &remaining,
-                          AssetValues *typed) {
-  detail::require(
-      !asset.protein,
-      "legacy Protein asset retains an object graph, not asset JSON");
+AssetDescription describe_json(std::string_view text, uint64_t &remaining,
+                               AssetValues *typed) {
   AssetDescription out;
-  if (asset.json.empty())
+  if (text.empty())
     return out;
   try {
-    auto j = nlohmann::json::parse(asset.json);
+    auto j = nlohmann::json::parse(text);
     detail::require(j.at("version") == 2, "unsupported asset JSON version");
     if (j.contains("userassets")) {
       debit(remaining, j.at("userassets").size());
@@ -162,6 +159,14 @@ AssetDescription describe(const Asset &asset, uint64_t &remaining,
   }
 }
 
+AssetDescription describe(const Asset &asset, uint64_t &remaining,
+                          AssetValues *typed) {
+  detail::require(
+      !asset.protein,
+      "legacy Protein asset retains an object graph, not asset JSON");
+  return describe_json(asset.json, remaining, typed);
+}
+
 void link_materials(AssetGraph &g) {
   const auto &nodes = g.description.nodes;
   std::map<std::string_view, Id, std::less<>> ids;
@@ -212,29 +217,13 @@ void link_materials(AssetGraph &g) {
   }
 }
 
-void link_files(AssetGraph &g, const Asset &asset, uint64_t &remaining) {
-  debit(remaining, asset.files.size());
-  debit(remaining, asset.embedded_files.size());
-  g.files.resize(asset.files.size() + asset.embedded_files.size());
-  for (Id i = 0; i < asset.embedded_files.size(); ++i) {
-    auto ordinal = asset.embedded_files[i].ordinal;
-    detail::require(ordinal < g.files.size() &&
-                        g.files[ordinal].embedded == none,
-                    "invalid embedded asset ordinal");
-    g.files[ordinal].embedded = i;
-  }
+template <class Name> void match_files(AssetGraph &g, Name name) {
   // Match only the original alias within this asset. Keep repeated names
   // as a shared candidate slice instead of expanding the Cartesian product.
   using Status = AssetUriMatch::Status;
   std::map<std::string_view, std::vector<Id>, std::less<>> aliases;
-  Id file = 0;
   for (Id i = 0; i < g.files.size(); ++i) {
-    auto &slot = g.files[i];
-    if (slot.embedded == none)
-      slot.file = file++;
-    std::string_view alias = slot.file == none
-                                 ? asset.embedded_files[slot.embedded].name
-                                 : asset.files[slot.file].first;
+    auto alias = name(i);
     if (!alias.empty())
       aliases[alias].push_back(i);
   }
@@ -259,6 +248,27 @@ void link_files(AssetGraph &g, const Asset &asset, uint64_t &remaining) {
       m.status = Status::missing;
   }
 }
+void link_files(AssetGraph &g, const Asset &asset, uint64_t &remaining) {
+  debit(remaining, asset.files.size());
+  debit(remaining, asset.embedded_files.size());
+  g.files.resize(asset.files.size() + asset.embedded_files.size());
+  for (Id i = 0; i < asset.embedded_files.size(); ++i) {
+    auto ordinal = asset.embedded_files[i].ordinal;
+    detail::require(ordinal < g.files.size() &&
+                        g.files[ordinal].embedded == none,
+                    "invalid embedded asset ordinal");
+    g.files[ordinal].embedded = i;
+  }
+  Id file = 0;
+  match_files(g, [&](Id i) -> std::string_view {
+    auto &slot = g.files[i];
+    if (slot.embedded == none) {
+      slot.file = file++;
+      return asset.files[slot.file].first;
+    }
+    return asset.embedded_files[slot.embedded].name;
+  });
+}
 AssetGraph build_graph(const Asset &asset, uint64_t max_records,
                        AssetValues *values) {
   uint64_t remaining = std::min<uint64_t>(max_records, none - 1);
@@ -280,6 +290,72 @@ AssetGraph asset_graph(const Asset &asset, uint64_t max_records) {
 AssetValues asset_values(const Asset &asset, uint64_t max_records) {
   AssetValues out;
   out.graph = build_graph(asset, max_records, &out);
+  return out;
+}
+MetadataAssetValues metadata_asset_values(const ObjectGraph &graph, Id owner,
+                                          uint32_t version,
+                                          uint64_t max_records) {
+  using detail::require;
+  require(version >= 443 && owner < graph.objects.size() &&
+              graph.objects[owner].type == 185,
+          "expected metadata JSON asset");
+  const auto &a = graph.objects[owner];
+  require(!a.integers.empty() && a.integers.front() == a.integers.size() - 1,
+          "invalid metadata asset file count");
+  uint64_t remaining = std::min<uint64_t>(max_records, none - 1);
+  MetadataAssetValues out;
+  out.owner = owner;
+  size_t pos = 0;
+  auto string = [&]() {
+    require(pos < a.strings.size(), "missing metadata asset string");
+    Id id = a.strings[pos++];
+    require(id == none || id < graph.strings.size(),
+            "metadata asset string outside graph");
+    return id;
+  };
+  out.json = string();
+  if (version >= 447)
+    out.extra = string();
+  const auto n = a.integers[0];
+  debit(remaining, n);
+  require(n <= a.strings.size() - pos, "missing metadata asset names");
+  out.files.resize(n);
+  auto &g = out.values.graph;
+  g.files.resize(n);
+  Id external = 0;
+  for (Id i = 0; i < n; ++i) {
+    auto &slot = out.files[i];
+    slot.name = string();
+    require(a.integers[i + 1] <= 1, "invalid metadata asset file tag");
+    if (!a.integers[i + 1]) {
+      slot.path = string();
+      g.files[i].file = external++;
+    }
+  }
+  require(pos == a.strings.size(), "extra metadata asset strings");
+  require(graph.embedded_files.size() < none,
+          "metadata embedded file index limit");
+  // The graph arena can also contain Protein properties belonging to
+  // other objects. Use owner and original ordinal, never name alone.
+  Id embedded = 0;
+  for (Id i = 0; i < graph.embedded_files.size(); ++i) {
+    const auto &file = graph.embedded_files[i];
+    if (file.owner != owner)
+      continue;
+    require(file.ordinal < n && a.integers[1 + file.ordinal] &&
+                out.files[file.ordinal].embedded == none &&
+                resolve_string(graph, out.files[file.ordinal].name) ==
+                    file.name,
+            "invalid metadata embedded file ownership");
+    out.files[file.ordinal].embedded = i;
+    g.files[file.ordinal].embedded = embedded++;
+  }
+  require(external + embedded == n, "missing metadata embedded file");
+  g.description =
+      describe_json(resolve_string(graph, out.json), remaining, &out.values);
+  link_materials(g);
+  match_files(g,
+              [&](Id i) { return resolve_string(graph, out.files[i].name); });
   return out;
 }
 } // namespace nwd

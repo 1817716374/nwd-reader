@@ -1414,6 +1414,7 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
   if (version < 82 && version != 72 && !early_view && !early_timeliner &&
       !presenter_kind(kind) && kind != "LcOpNwdPublish" &&
       !(kind == "LcOpDBCache" && version >= 72) &&
+      kind != "LcOpNwdGeometryCompress" &&
       kind != "LcOpShadOverridesElement" &&
       kind != "LcOpPropertyOverrideElement" &&
       kind != "LcOpHyperlinksOverrideElement" &&
@@ -2018,8 +2019,8 @@ SavedLightIndex::SavedLightIndex(const Scene &scene, Id block) {
   const auto *saved = std::get_if<SavedItems>(&b.value);
   const std::string_view name = scene.products->chunks[block].name;
   const auto split = name.rfind('\\');
-  const auto prefix = split == name.npos ? std::string_view{}
-                                         : name.substr(0, split);
+  const auto prefix =
+      split == name.npos ? std::string_view{} : name.substr(0, split);
   require(saved && b.status == ProductStatus::decoded &&
               name.substr(split == name.npos ? 0 : split + 1) ==
                   "LcOpLightsElement",
@@ -2036,41 +2037,102 @@ SavedLightIndex::SavedLightIndex(const Scene &scene, Id block) {
     }
     model_ = i;
   }
-  if (model_ == none || scene.version < 411 || scene.version >= 443)
+  if (model_ == none)
     return;
-
   using Guid = std::array<uint8_t, 16>;
-  using Key = std::pair<Guid, uint32_t>;
-  auto key = [&](const ObjectGraph &graph, Id gid, const Object &o)
-      -> std::optional<Key> {
-    if (o.type < 27 || o.type > 29 || o.references.size() != 1)
+  // monostate is an explicitly null (or pre-252 absent) asset. It is
+  // eligible only for the full state comparison.
+  using Identity = std::variant<std::monostate, Guid, std::string_view>;
+  using Key = std::pair<uint32_t, Identity>;
+  auto key = [&](const ObjectGraph &graph, Id gid,
+                 const Object &o) -> std::optional<Key> {
+    if (o.type < 27 || o.type > 29)
+      return {};
+    if (scene.version < 252) {
+      if (!o.references.empty())
+        return {};
+      return Key{o.type, {}};
+    }
+    if (o.references.size() != 1)
       return {};
     auto asset = o.references.front();
-    if (asset.graph != gid || asset.object >= graph.objects.size() ||
-        graph.objects[asset.object].type != 182)
+    if (asset.object == none)
+      return Key{o.type, {}};
+    if (asset.graph != gid || asset.object >= graph.objects.size())
       return {};
-    const auto fields =
-        protein_asset_fields(graph, asset.object, scene.version, gid);
+    const auto &a = graph.objects[asset.object];
+    if (a.type != detail::protein_asset_wire_type(scene.version))
+      return {};
+    if (a.type == 185) {
+      if (a.strings.empty())
+        return {};
+      auto text = resolve_string(graph, a.strings[0]);
+      if (text.empty())
+        return {};
+      return Key{o.type, text};
+    }
+    if (scene.version < 411)
+      return {};
+    auto fields = protein_asset_fields(graph, asset.object, scene.version, gid);
     if (!fields.guid || *fields.guid == Guid{})
       return {};
-    return Key{*fields.guid, o.type};
+    return Key{o.type, *fields.guid};
   };
-
-  // Repeated items share a single range, even for ambiguous GUIDs.
   struct Group {
-    std::vector<Reference> candidates;
+    std::vector<Reference> refs;
     Id first = none;
   };
-  std::map<Key, Group> groups;
-  std::vector<std::pair<Id, Group *>> pending;
+  // Floating point bits preserve signed zero and avoid ordering NaNs.
+  struct State {
+    Id group, flags;
+    std::array<uint32_t, 2> words{};
+    std::array<uint64_t, 21> values{};
+    auto operator<=>(const State &) const = default;
+  };
+  auto state = [&](Id group, const Object &o) -> std::optional<State> {
+    const auto count =
+        o.type == 27 ? 12u : (o.type == 28 ? 15u : 20u) + (scene.version >= 5);
+    if (o.integers.size() != (scene.version < 5 ? 2u : 1u) ||
+        o.numbers.size() != count)
+      return {};
+    State x{group, o.flags};
+    std::copy(o.integers.begin(), o.integers.end(), x.words.begin());
+    for (size_t i = 0; i < count; ++i)
+      x.values[i] = std::bit_cast<uint64_t>(o.numbers[i]);
+    return x;
+  };
+  struct AssetGroup {
+    Id id;
+    Group matches;
+  };
+  std::map<Key, AssetGroup> groups;
+  std::map<State, Group> states;
+  struct Pending {
+    Id item;
+    Group *asset, *state;
+  };
+  std::vector<Pending> pending;
   for (Id i = 0; i < saved->items.size(); ++i) {
     const auto &light = saved->items[i].light;
     if (!light || light->object == none)
       continue;
     require(light->object < saved->objects.objects.size(),
             "invalid saved light ID");
-    if (auto k = key(saved->objects, 0, saved->objects.objects[light->object]))
-      pending.emplace_back(i, &groups[*k]);
+    const auto &o = saved->objects.objects[light->object];
+    auto k = key(saved->objects, 0, o);
+    if (!k)
+      continue;
+    auto &g =
+        groups.try_emplace(*k, AssetGroup{static_cast<Id>(groups.size()), {}})
+            .first->second;
+    Group *full = nullptr;
+    if (auto x = state(g.id, o))
+      full = &states[*x];
+    auto &entry = entries_[i];
+    entry.basis = k->second.index() == 1   ? Basis::protein_guid
+                  : k->second.index() == 2 ? Basis::json_content
+                                           : Basis::no_asset;
+    pending.push_back({i, k->second.index() ? &g.matches : nullptr, full});
   }
   if (groups.empty())
     return;
@@ -2079,28 +2141,52 @@ SavedLightIndex::SavedLightIndex(const Scene &scene, Id block) {
   for (Id g = 0; g < graphs.size(); ++g) {
     const auto &graph = graphs[g];
     require(graph.objects.size() < none, "light index object limit");
-    for (Id i = 0; i < graph.objects.size(); ++i)
-      if (auto k = key(graph, g, graph.objects[i])) {
-        auto it = groups.find(*k);
-        if (it != groups.end())
-          it->second.candidates.push_back({g, i});
+    for (Id i = 0; i < graph.objects.size(); ++i) {
+      const auto &o = graph.objects[i];
+      if (o.type < 27 || o.type > 29)
+        continue;
+      auto k = key(graph, g, o);
+      if (!k)
+        continue;
+      auto it = groups.find(*k);
+      if (it == groups.end())
+        continue;
+      if (k->second.index())
+        it->second.matches.refs.push_back({g, i});
+      if (auto x = state(it->second.id, o)) {
+        auto at = states.find(*x);
+        if (at != states.end())
+          at->second.refs.push_back({g, i});
       }
-  }
-  for (auto [i, group] : pending) {
-    const auto &refs = group->candidates;
-    if (group->first == none) {
-      require(refs.size() < none - matches_.size(), "light candidate limit");
-      group->first = static_cast<Id>(matches_.size());
-      matches_.insert(matches_.end(), refs.begin(), refs.end());
     }
-    entries_[i] = {group->first, static_cast<Id>(refs.size())};
+  }
+  auto store = [&](Group *g, Range &range) {
+    if (!g)
+      return;
+    if (g->first == none) {
+      require(g->refs.size() < none - matches_.size(), "light candidate limit");
+      g->first = static_cast<Id>(matches_.size());
+      matches_.insert(matches_.end(), g->refs.begin(), g->refs.end());
+    }
+    range = {g->first, static_cast<Id>(g->refs.size())};
+  };
+  for (const auto &q : pending) {
+    auto &e = entries_[q.item];
+    store(q.asset, e.asset);
+    store(q.state, e.state);
   }
 }
-
 std::span<const Reference> SavedLightIndex::candidates(Id item) const {
+  const auto &r = entry(item).asset;
+  return std::span<const Reference>(matches_).subspan(r.first, r.count);
+}
+std::span<const Reference> SavedLightIndex::state_candidates(Id item) const {
+  const auto &r = entry(item).state;
+  return std::span<const Reference>(matches_).subspan(r.first, r.count);
+}
+const SavedLightIndex::Entry &SavedLightIndex::entry(Id item) const {
   detail::require(item < entries_.size(), "saved light item outside block");
-  const auto &entry = entries_[item];
-  return std::span<const Reference>(matches_).subspan(entry.first, entry.count);
+  return entries_[item];
 }
 
 void detail::read_guid_store(GuidStore &v, Cursor &r, const Options &options) {

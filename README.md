@@ -2710,9 +2710,40 @@ for (const auto& field : simulation.ordered_fields) {
 
 文件根的 `file_info.default_sheet_matches` 按原始图纸ID列出所有直接子项匹配，不擅自消除重复。`light` 的 `object` 与 `material_asset` 索引属于同一 `SavedItems.objects`，现代灯光另提供 `position` 和 `target`。
 
-`SavedLight::kind` 区分点光、定向光、聚光和光度网灯。后两者都引用类型 29 的光源对象。`direction()` 返回从位置指向目标的单位向量，点光、零长度或非有限向量返回空值。启用 `Options::products` 和元数据读取后，可对已解码的灯光块构造 `SavedLightIndex(scene, block)`。在版本 411–442 中，`candidates(item)` 返回同一模型命名空间内光源类型和非零资产 GUID 均相同的所有对象引用。用 `model()` 定位模型，索引存活期间可借用结果。共享资产不能证明两条记录是同一实例。
+### 保存的光源与光度参数 / Saved lights and photometric parameters
 
-`SavedLight::kind` distinguishes point, distant, spot and photometric web lights. Spot and web lights both reference type 29. `direction()` returns the unit vector from position to target, or no value for a point light, zero length or non-finite vector. With products and metadata enabled, construct `SavedLightIndex(scene, block)` for a decoded light block. In versions 411–442, `candidates(item)` returns all objects in the same model namespace with the same light type and nonzero asset GUID. Resolve references in the model given by `model()`. Keep the index alive while using the returned span. Shared assets do not establish instance identity.
+`SavedLight::kind` 区分点光、定向光、聚光和光度网灯。后两者都引用类型 29 的光源对象。`direction()` 返回从位置指向目标的单位向量，点光、零长度或非有限向量返回空值。
+
+`SavedLight::kind` distinguishes point, distant, spot and photometric web lights. Spot and web lights both reference type 29. `direction()` returns the unit vector from position to target, or no value for a point light, zero length or non-finite vector.
+
+启用元数据和 `Options::products` 后，对已解码的 `LcOpLightsElement` 使用 `SavedLightIndex(scene, block)`。索引按块名前缀选择唯一的同名模型。版本 411–442 按光源类型和非零 Protein GUID 匹配，版本 443 起按光源类型和完整的非空 JSON 字节匹配。`basis(item)` 标明匹配依据，附加字符串和文件列表不参与匹配。用 `model()` 定位模型，索引存活期间可借用结果。`candidates(item)` 返回全部资产候选，`state_candidates(item)` 还逐位比较开关、标志和光源对象的数值字段。双方都没有资产时仅比较状态。保存项的独立位置和目标点不参与比较。即使只剩一个候选，也不能据此断定实例身份。
+
+With metadata and `Options::products` enabled, build a `SavedLightIndex(scene, block)` for a decoded `LcOpLightsElement`. The block prefix must identify a single model. `basis(item)` reports how the index matches lights of the same type. It uses a nonzero Protein GUID in versions 411–442 and identical nonempty JSON bytes from version 443 onward. Extra strings and file lists are excluded. Resolve references in the model given by `model()`. Keep the index alive while using the returned spans. `candidates(item)` returns all asset matches. `state_candidates(item)` also compares the light object's on/off word, flags and numeric fields bit for bit. Two lights without assets can match on state alone. The separate saved position and target are excluded. Even a single candidate does not establish instance identity.
+
+```cpp
+#include <nwd/asset_values.hpp>
+
+void inspect_light(const nwd::ObjectGraph &graph, nwd::Id asset_id,
+                   uint32_t version) {
+    const auto asset = nwd::metadata_asset_values(graph, asset_id, version);
+    for (auto root : asset.values.graph.roots) {
+        if (root == nwd::none) continue;
+        if (auto light = nwd::photometric_light(asset.values, root)) {
+            const auto intensity = light->intensity_value;
+            const auto unit_code = light->intensity_units;
+            const auto color = light->rgb_light_color;
+        }
+    }
+}
+```
+
+`asset_id` 是当前对象图中类型 185 的对象索引。URI 匹配结果中的候选槽位可直接索引 `asset.files`。文件名和路径引用原图字符串，`embedded` 指向原图的 `embedded_files`，无需复制附件。光度参数保留原值和单位代码。未识别的字段仍可在 `asset.values` 中检查，已识别但值类型或数量不符的参数列入 `invalid_parameters`。
+
+Pass the graph-local ID of a type 185 object as `asset_id`. URI candidate slots index `asset.files` directly. Names and paths refer to graph strings. The `embedded` index refers to the original graph's `embedded_files`, avoiding a payload copy. Photometric parameters retain stored values and unit codes. Inspect `asset.values` for additional fields and `invalid_parameters` for recognized parameters with incompatible types or counts.
+
+`LcOpNwdGeometryCompress` 在版本 26 之前只存储标志，`reserved_byte` 为空。版本 26 起还可读取精度字段和保留字节。
+
+Before version 26, `LcOpNwdGeometryCompress` stores only flags and `reserved_byte` is absent. From version 26 onward the record also includes precision fields and the reserved byte.
 
 `Culling` 的可选字段保留文件实际写入的模式。`loaded_near_mode()`、`loaded_far_mode()` 和 `loaded_backface_mode()` 还会按旧版本规则补出加载值。版本 0–2 的保存项批注只有文本，缺少的作者、时间、编号和状态保留默认值。
 

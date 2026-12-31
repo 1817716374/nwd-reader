@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <utility>
+#include <type_traits>
 #include <stdexcept>
 
 namespace nwd {
@@ -122,6 +123,110 @@ AssetIdentifiers asset_identifiers(const AssetValues &v, Id owner) {
   property(out.library, "strings", "AssetLibID");
   return out;
 }
+std::optional<PhotometricLight> photometric_light(const AssetValues &v,
+                                                  Id owner) {
+  if (v.graph.description.nodes.at(owner).definition !=
+      "GenericPhotometricLight")
+    return {};
+  PhotometricLight out;
+  out.owner = owner;
+  out.identifiers = asset_identifiers(v, owner);
+  auto read = [&]<class T>(std::string_view category, std::string_view name,
+                           std::optional<T> &dst) {
+    Id id = v.find(owner, category, name);
+    if (id == none)
+      return;
+    auto values = v.elements(owner, id);
+    if constexpr (std::is_same_v<T, std::array<double, 3>>) {
+      if (values.size() == 3) {
+        auto a = number(values[0]), b = number(values[1]),
+             c = number(values[2]);
+        if (a && b && c)
+          dst = T{*a, *b, *c};
+      }
+    } else if (values.size() == 1) {
+      if constexpr (std::is_same_v<T, double>)
+        dst = number(values[0]);
+      else if constexpr (std::is_same_v<T, int64_t>)
+        dst = integer(values[0]);
+      else if (auto *p = std::get_if<T>(&values[0]))
+        dst = *p;
+    }
+    if (!dst)
+      out.invalid_parameters.push_back(id);
+  };
+  read("strings", "lightName", out.light_name);
+  read("uris", "lightProfileFileName", out.light_profile_file_name);
+  read("uris", "projMap", out.proj_map);
+  read("uris", "shadowColMap", out.shadow_col_map);
+  read("booleans", "Hidden", out.hidden);
+  read("booleans", "ambientOnly", out.ambient_only);
+  read("booleans", "atmosShadowOn", out.atmos_shadow_on);
+  read("booleans", "common_Tint_toggle", out.common_tint_toggle);
+  read("booleans", "diffuse", out.diffuse);
+  read("booleans", "farAttenuationOn", out.far_attenuation_on);
+  read("booleans", "glyphDisplay", out.glyph_display);
+  read("booleans", "isLinearLight", out.is_linear_light);
+  read("booleans", "lightAffectShadowCol", out.light_affect_shadow_col);
+  read("booleans", "lightobjectvisible", out.light_object_visible);
+  read("booleans", "nearAttenuationOn", out.near_attenuation_on);
+  read("booleans", "on", out.on);
+  read("booleans", "plotGlyph", out.plot_glyph);
+  read("booleans", "projMapOn", out.proj_map_on);
+  read("booleans", "shadowOn", out.shadow_on);
+  read("booleans", "specular", out.specular);
+  read("booleans", "targeted", out.targeted);
+  read("booleans", "useShadowColMap", out.use_shadow_col_map);
+  read("booleans", "webHasSymmetry", out.web_has_symmetry);
+  read("integers", "revision", out.revision);
+  read("integers", "version", out.version);
+  read("choicelists", "colorShifting", out.color_shifting);
+  read("choicelists", "common_Shared_Asset", out.common_shared_asset);
+  read("choicelists", "decayType", out.decay_type);
+  read("choicelists", "distribution", out.distribution);
+  read("choicelists", "intensityUnits", out.intensity_units);
+  read("choicelists", "lightColorUnits", out.light_color_units);
+  read("choicelists", "lightTempPresets", out.light_temp_presets);
+  read("choicelists", "lightobjectareatype", out.light_object_area_type);
+  read("choicelists", "lightobjecttype", out.light_object_type);
+  read("scalars", "atmosShadowColAmnt", out.atmos_shadow_col_amnt);
+  read("scalars", "atmosShadowOpacity", out.atmos_shadow_opacity);
+  read("scalars", "contrast", out.contrast);
+  read("scalars", "cylinder_radius", out.cylinder_radius);
+  read("scalars", "decayStartDistance", out.decay_start_distance);
+  read("scalars", "dimmer", out.dimmer);
+  read("scalars", "disc_radius", out.disc_radius);
+  read("scalars", "electricalEfficiency", out.electrical_efficiency);
+  read("scalars", "fallOff", out.fall_off);
+  read("scalars", "farAttenuationEnd", out.far_attenuation_end);
+  read("scalars", "farAttenuationStart", out.far_attenuation_start);
+  read("scalars", "hotSpot", out.hot_spot);
+  read("scalars", "illuminanceAt", out.illuminance_at);
+  read("scalars", "intensityValue", out.intensity_value);
+  read("scalars", "lightLossFactor", out.light_loss_factor);
+  read("scalars", "lightTemperature", out.light_temperature);
+  read("scalars", "lightobjectexponent", out.light_object_exponent);
+  read("scalars", "nearAttenuationEnd", out.near_attenuation_end);
+  read("scalars", "nearAttenuationStart", out.near_attenuation_start);
+  read("scalars", "rectangle_length", out.rectangle_length);
+  read("scalars", "rectangle_width", out.rectangle_width);
+  read("scalars", "shadowDensity", out.shadow_density);
+  read("scalars", "softDiffEdges", out.soft_diff_edges);
+  read("scalars", "sphere_radius", out.sphere_radius);
+  read("scalars", "cylinder_axis", out.cylinder_axis);
+  read("scalars", "disc_normal", out.disc_normal);
+  read("scalars", "webRotation", out.web_rotation);
+  read("scalars", "webScaling", out.web_scaling);
+  read("scalars", "webTranslation", out.web_translation);
+  read("colors", "ambientColor", out.ambient_color);
+  read("colors", "common_Tint_color", out.common_tint_color);
+  read("colors", "filterColor", out.filter_color);
+  read("colors", "rgbLightColor", out.rgb_light_color);
+  read("colors", "shadowCol", out.shadow_col);
+  read("colors", "specularColor", out.specular_color);
+  return out;
+}
+
 std::optional<AssetTextureMapping> texture_mapping(const AssetValues &v,
                                                    Id owner) {
   AssetTextureMapping m;
