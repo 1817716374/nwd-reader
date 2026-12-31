@@ -7,6 +7,7 @@
 #include "studio_points.hpp"
 #include "dwfx_cache.hpp"
 #include "matrix4.hpp"
+#include "nwd/rcs_spatial.hpp"
 #include "logical_box.hpp"
 #include "guid_store.hpp"
 #include "nwc_companion.hpp"
@@ -4078,10 +4079,17 @@ class Loader {
                   r.name +
                   ": FBX loader uses centimetres for a nonstandard scale");
           } else if (cs.rcs || cs.rcp) {
-            // A raw scan index has no converted partition base. Preserve the
-            // SceneSet placement on the reference without guessing registration.
-            out.nodes[child].placement_supported = false;
-            missing(r.name + ": point cloud indexed without NWC placement");
+            require(r.plugin == "LcNwcLoaderPlugin:lcldrc" &&
+                        r.partition.empty(),
+                    "unverified cloud loader or partition");
+            // SceneSet places the metric source. RCP registration is per scan
+            // and is validated separately by project_scan_world_matrix.
+            if (cs.rcs)
+              (void)rcs_scan_matrix(cs.rcs->index().header);
+            auto &occ = out.nodes[child];
+            occ.to_parent = detail::reference_placement_matrix(
+                0, identity(), r, nwf->linear_units);
+            occ.orientation_changed = r.orientation_flag != 0;
           } else {
             require(bool(cs.nwf), "referenced file has no parsed scene");
             // Saved directions are a model-only override. The transform hint
@@ -5082,5 +5090,91 @@ Matrix project_world_matrix(const Project &p, Id node, Id instance) {
     mat = multiply(p.nodes[id].to_parent, mat);
   }
   return mat;
+}
+
+namespace {
+using ScanMatrix = std::array<double, 16>;
+ScanMatrix scan_checked(const ScanMatrix &m) {
+  for (double x : m)
+    detail::require(std::isfinite(x), "nonfinite point cloud placement");
+  return m;
+}
+} // namespace
+ScanMatrix project_scan_world_matrix(const Project &p, Id occurrence,
+                                     Id runtime) {
+  const auto &n = p.nodes.at(occurrence);
+  const auto &s = p.sources.at(n.source);
+  detail::require(n.status == "loaded", "expected loaded scan occurrence");
+  ScanMatrix m;
+  if (s.rcs) {
+    detail::require(runtime == none, "unexpected runtime for standalone RCS");
+    m = rcs_scan_matrix(s.rcs->index().header);
+  } else {
+    detail::require(s.rcp && runtime != none, "expected RCP scan runtime");
+    const auto &doc = s.rcp->project();
+    const auto records = doc.voxel_tree_runtime();
+    const auto files = s.rcp->external_rcs_files();
+    detail::require(runtime < records.size() && runtime < files.size(),
+                    "invalid RCP runtime index");
+    const auto &f = files[runtime];
+    detail::require(f.runtime_index == runtime && f.rcs &&
+                        f.scan_guid_matches == true && f.runtime_guid &&
+                        *f.runtime_guid != std::array<uint8_t, 16>{},
+                    "unverified RCP scan identity");
+    const auto &c = doc.coordinates();
+    const auto &header = f.rcs->index().header;
+    const auto crs = header.coordinate_system();
+    detail::require(c.coordinate_system &&
+                        *c.coordinate_system == crs.value_or("") &&
+                        (crs || !header.coordinate_system_bytes[0]),
+                    "unverified RCP coordinate system");
+    detail::require(rcp_geo_reference(c) == std::array<double, 3>{},
+                    "unsupported RCP georeference");
+    m = detail::matrix4::multiply(rcp_global_matrix(c),
+                                  rcp_scan_matrix(records[runtime]));
+  }
+  for (Id id = occurrence; id != none;) {
+    const auto &part = p.nodes.at(id);
+    detail::require(part.parent == none || part.parent < id,
+                    "project parent cycle");
+    detail::require(part.placement_supported,
+                    "unvalidated point cloud placement");
+    m = detail::matrix4::multiply(part.to_parent, m);
+    id = part.parent;
+  }
+  return scan_checked(m);
+}
+
+ScanMatrix project_vxl_world_matrix(const Project &p, Id model_node,
+                                    Id instance, Id file) {
+  const auto &n = p.nodes.at(model_node);
+  const auto &f = p.external_geometry_files.at(file);
+  const auto &source = p.sources.at(n.source);
+  detail::require(source.scene && n.model != none && f.source == n.source &&
+                      f.model == n.model && f.geometry != none &&
+                      f.content_status ==
+                          ExternalGeometryFile::ContentStatus::loaded &&
+                      f.rcs && f.vxl.status == VxlStatus::resolved &&
+                      f.rcs_voxel == f.vxl.voxel,
+                  "expected resolved VXL for model");
+  const auto &model = source.scene->models.at(n.model);
+  const auto &ins = model.instances.at(instance);
+  const auto &ref = model.geometry_references.at(ins.geometry_reference);
+  detail::require(ref.geometry == f.geometry,
+                  "VXL geometry does not match instance");
+  const auto &g = model.geometries.at(ref.geometry);
+  const auto &index = f.rcs->index();
+  detail::require(g.external && g.external.get() == external_descriptor(model, f.record) &&
+                      g.external->loader == "lcldrc" &&
+                      g.external->format == "VXL" && index.scan_guid &&
+                      *index.scan_guid == f.vxl.saved_guid &&
+                      *index.scan_guid != std::array<uint8_t, 16>{},
+                  "unverified VXL scan");
+  auto offset = detail::matrix4::identity();
+  const auto &box = index.voxels.at(f.rcs_voxel).primary_bounds;
+  for (unsigned i = 0; i < 3; ++i)
+    offset[12 + i] = -box[i];
+  return scan_checked(detail::matrix4::multiply(
+      project_world_matrix(p, model_node, instance), offset));
 }
 } // namespace nwd

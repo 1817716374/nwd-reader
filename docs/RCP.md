@@ -31,9 +31,25 @@ for (const auto &reference : project.external_rcs_files()) {
 
 ## Coordinate and scan metadata
 
-`project().coordinates()` retains the raw XML strings for the coordinate system, unit type, survey mode, precision, automatic unit adaptation, labels, grid origin, georeference and last active georeference. Matrix entries are indexed by attribute name, with `m11` at 0, `m12` at 1 and `m44` at 15. Missing values remain empty optionals. No matrix convention, rotation unit or coordinate conversion is implied. Runtime records also preserve visibility, registration, selection, color in both attribute spellings, RGB/normal/intensity flags, intensity settings, range image dimensions and LiDAR fields.
+`project().coordinates()` retains the raw XML strings for the coordinate system, unit type, survey mode, precision, automatic unit adaptation, labels, grid origin, georeference and last active georeference. Matrix entries are indexed by attribute name, with `m11` at 0, `m12` at 1 and `m44` at 15. Missing values remain empty optionals. The raw fields remain unchanged when using the placement helpers below. Runtime records also preserve visibility, registration, selection, color in both attribute spellings, RGB/normal/intensity flags, intensity settings, range image dimensions and LiDAR fields.
 
 `RcsFileIndex::header` retains the separate RCS transform, SVO and secondary bounds, raw `vector_58`, octree flags, provider code and channel bytes. The meaning of `vector_58` is unresolved. `coordinate_system()` borrows a printable ASCII prefix up to the first NUL or the 32-byte limit. The raw field remains available for other encodings. Use `indexed_points` for the sum of the voxel table and `declared_points` for the independently stored count.
+
+## Scan placement
+
+Include `<nwd/rcs_spatial.hpp>`. Compute a column-major matrix once per occurrence or converted fragment. Apply it to `RcsRawPoint::position` as a column vector with w = 1. Project results are in metres. The spatial index and its query bounds stay scan-local.
+
+| Source | Matrix for a decoded point |
+| --- | --- |
+| RCS | `nwd::project_scan_world_matrix(project, node)` |
+| RCP | `nwd::project_scan_world_matrix(project, node, runtime)` |
+| NWD/NWC VXL | `nwd::project_vxl_world_matrix(project, model_node, instance, file)` |
+
+Use a project node ID for each occurrence. Repeated references can share the reader while inheriting different transforms. For RCP, `runtime` indexes `external_rcs_files()`. For VXL, `file` indexes `project.external_geometry_files` and must resolve to the instance's descriptor. Read that file's `rcs_voxel`. The converted matrix removes the voxel minimum already present in decoded coordinates before applying the instance and parent transforms. Do not apply the scan transform again.
+
+`rcs_scan_matrix(header)` and `rcp_scan_matrix(runtime_record)` evaluate `T * Rz * Ry * Rx * S` with angles in degrees. RCP uses its runtime transform in place of the header and applies `rcp_global_matrix(coordinates)` on the left. `rcp_geo_reference(coordinates)` reads GeoReference/Origin. LastActiveGeoReference is separate. The project helper requires matching nonzero scan IDs, a matching CRS label and a zero georeference. It performs no reprojection. Missing transform fields, nonfinite numbers, scales below 0.0001 and unsupported placements raise errors. Inspect the raw records when a query fails.
+
+扫描点使用列向量，矩阵按列存放。按引用节点或已转换片段计算一次矩阵即可复用，工程坐标单位为米。空间索引仍使用扫描局部坐标。RCP 使用扫描记录中的配准值并左乘全局矩阵，要求非零扫描标识一致、坐标系标签一致且地理参考原点为零。接口不做坐标系重投影。VXL 使用对应外部记录的体素和已转换片段的放置，不能再次叠加扫描变换。
 
 ## Resolving VXL references
 

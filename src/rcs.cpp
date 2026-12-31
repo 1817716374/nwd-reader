@@ -1,9 +1,12 @@
 #include "nwd/rcs_spatial.hpp"
 #include "guid_text.hpp"
+#include "matrix4.hpp"
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <numbers>
 #include <utility>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -1223,5 +1226,77 @@ RcsRawPoint RcsReader::point(uint32_t voxel_index,
     throw Error("RCS voxel index outside descriptor table");
   return decode_rcs_point({impl_->data, impl_->size},
                           impl_->index.voxels[voxel_index], point_index);
+}
+
+namespace {
+using ScanMatrix = std::array<double, 16>;
+using ScanVector = std::array<double, 3>;
+
+double scan_number(const std::optional<std::string_view> &v) {
+  detail::require(v && !v->empty(), "missing scan transform field");
+  auto text = *v;
+  if (text.front() == '+') {
+    text.remove_prefix(1);
+    detail::require(!text.empty() && text.front() != '-',
+                    "invalid scan transform sign");
+  }
+  double x{};
+  const auto end = text.data() + text.size();
+  const auto result = std::from_chars(text.data(), end, x);
+  detail::require(result.ec == std::errc{} && result.ptr == end &&
+                      std::isfinite(x),
+                  "invalid scan transform field");
+  return x;
+}
+ScanVector
+scan_vector(const std::array<std::optional<std::string_view>, 3> &v) {
+  return {scan_number(v[0]), scan_number(v[1]), scan_number(v[2])};
+}
+ScanMatrix scan_checked(const ScanMatrix &m) {
+  for (double x : m)
+    detail::require(std::isfinite(x), "nonfinite point cloud placement");
+  return m;
+}
+ScanMatrix scan_transform(const ScanVector &t, const ScanVector &r,
+                          const ScanVector &s) {
+  for (double x : s)
+    detail::require(std::isfinite(x) && x >= 1e-4, "unsupported scan scale");
+  for (double x : r)
+    detail::require(std::isfinite(x), "nonfinite scan rotation");
+  constexpr double degrees = std::numbers::pi / 180.0;
+  const auto cx = std::cos(r[0] * degrees), sx = std::sin(r[0] * degrees);
+  const auto cy = std::cos(r[1] * degrees), sy = std::sin(r[1] * degrees);
+  const auto cz = std::cos(r[2] * degrees), sz = std::sin(r[2] * degrees);
+  // T * Rz * Ry * Rx * S, column vectors.
+  const ScanMatrix x{1, 0, 0, 0, 0, cx, sx, 0, 0, -sx, cx, 0, 0, 0, 0, 1};
+  const ScanMatrix y{cy, 0, -sy, 0, 0, 1, 0, 0, sy, 0, cy, 0, 0, 0, 0, 1};
+  const ScanMatrix z{cz, sz, 0, 0, -sz, cz, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  using detail::matrix4::multiply;
+  auto m = multiply(multiply(z, y), x);
+  for (unsigned i = 0; i < 3; ++i) {
+    m[12 + i] = t[i];
+    for (unsigned j = 0; j < 3; ++j)
+      m[4 * i + j] *= s[i];
+  }
+  return scan_checked(m);
+}
+} // namespace
+ScanMatrix rcs_scan_matrix(const RcsScanHeader &h) {
+  return scan_transform(h.translation, h.rotation, h.scale);
+}
+ScanMatrix rcp_scan_matrix(const RcpProjectVoxelTreeRuntime &r) {
+  return scan_transform(scan_vector(r.translation), scan_vector(r.rotation),
+                        scan_vector(r.scale));
+}
+ScanMatrix rcp_global_matrix(const RcpProjectCoordinates &c) {
+  ScanMatrix m{};
+  for (unsigned i = 0; i < 16; ++i)
+    m[(i % 4) * 4 + i / 4] = scan_number(c.global_transformation[i]);
+  detail::require(m[3] == 0 && m[7] == 0 && m[11] == 0 && m[15] == 1,
+                  "non-affine RCP global transform");
+  return m;
+}
+std::array<double, 3> rcp_geo_reference(const RcpProjectCoordinates &c) {
+  return scan_vector(c.geo_reference.uppercase_xyz);
 }
 } // namespace nwd
