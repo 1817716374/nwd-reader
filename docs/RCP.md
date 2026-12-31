@@ -70,6 +70,41 @@ for (const auto &link : project.external_geometry_files) {
 
 `load_project()` shares an RCP reader across references to the same resolved project. Opening an RCP indexes its external scans, subject to its runtime record limit. Search paths, exact path remaps and the per-file voxel limit also apply to these scans. Set `ProjectOptions::max_external_rcp_runtime_records` to zero to disable linked RCP projects, or `load_external_rcs` to false to disable both RCP and RCS loading. For standalone readers, `RcpProjectOptions::max_runtime_records` bounds the number of records before opening external files.
 
+## Regions and point layers
+
+`RcpSelectionIndex` 按 XML 顺序保留区域和删除操作树、左右分支、裁剪节点、扫描引用和嵌套选择。可读取矩形、套索、圆柱、平面、多平面、八叉树、球体和组合选择。坐标、距离和变换保留原始字符串。八叉树的 `Data` 仍为原文。检查 `xml_node` 可回到原始节点，查看其他字段和重复值。
+
+`RcpSelectionIndex` preserves region and deletion trees, left and right branches, clips, scan references and nested selections in XML order. It covers rectangle, lasso, cylinder, plane, multi-plane, octree, sphere and composite selections. Coordinates, distances, transforms and octree `Data` retain their XML text. Use `xml_node` to inspect additional fields or repeated values.
+
+```cpp
+#include <nwd/rcp_layers.hpp>
+
+// Pass an XML node from rcp_layer_caches(project) and a valid voxel index.
+nwd::RcpPointLayers read_layers(const nwd::RcpProjectReader& project,
+                                 nwd::Id item_node, nwd::Id voxel) {
+    auto cache = nwd::find_rcp_layer_cache(project, item_node);
+    return cache.decode(voxel);
+}
+
+nwd::RcpFilterResult evaluate_selection(
+    const nwd::RcpSelectionIndex& index, nwd::Id tree,
+    std::span<nwd::RcpFilterResult> values) {
+    return index.evaluate(tree, values, values);
+}
+```
+
+每棵树占据 `nodes` 中从 `first` 开始的 `count` 项。为每项准备一个值，按相对下标填入叶过滤器的判断结果，其余项可以初始化为 `unknown`。操作码 0、1、2 分别表示并集、左减右和交集。`evaluate()` 从叶向根合并结果，支持复用缓冲区。缺失的判断与部分相交分别报告为 `unknown` 和 `partial`。调用方负责叶几何判断，库不会自动重放全部编辑。
+
+For each tree, allocate `count` results and fill the leaf entries at offsets relative to `first` in `nodes`. Initialize unavailable inputs to `unknown`. Flags 0, 1 and 2 mean union, left minus right and intersection. `evaluate()` combines caller-supplied leaf tests bottom up, reusing the given storage. `partial` denotes a spatial overlap and `unknown` an unresolved result. This does not replay a project's edit history automatically.
+
+缓存读取为可选功能。`rcp_layer_caches(project)` 返回 XML 项，包括重复项和无效记录。保持工程存活以使用其中的字符串。`find_rcp_layer_cache()` 在对应 RCS 目录和调用方提供的目录查找 UUID 文件名，拒绝有歧义的匹配。也可以用 `open_rcp_layer_cache()` 指定文件。两者均核对扫描 GUID、体素点数和完整文件的 CRC。对同一扫描复用已打开的缓存，可在不同线程调用 `decode()`。此格式支持仍需更多实际文件验证。
+
+Cache reading is optional. Keep the project alive for strings in `rcp_layer_caches(project)`. The list retains duplicate and malformed records. `find_rcp_layer_cache()` searches beside the resolved RCS and in extra directories for the cache UUID filename. Use `open_rcp_layer_cache()` for an explicit file. Both require unique identities, a verified scan GUID, matching voxel point counts and the project CRC. Reuse the mapped reader across voxel queries. Independent `decode()` calls can run concurrently. Support for this format is provisional.
+
+`layer(point)` 仅返回有效的七位图层编号。用该编号查询 `index.layers`，关联唯一时再读 `project.project().region_layers()` 中的记录，包括已移除标记。逐点缓存不能直接代替扫描或体素的区域标志。
+
+`layer(point)` returns a seven-bit index only for a valid cached point. Inspect `index.layers[value]` before following a unique link into `project.project().region_layers()`, including its removal flag. Raw bytes remain available in `layers` and `validity`. Point layers alone do not establish a scan or voxel region flag.
+
 ## Voxel order and point segments
 
 `rcs_lod_counts()` 返回每层的分支数与截至该层的叶节点总数之和。`rcs_voxel_order()` 生成分组模式的子节点顺序。最高细节级点数为零的体素以及区域编号为 61 的扫描或体素会被跳过。`entries` 按原始描述符索引，`children` 将子节点序号映射回描述符。遇到不支持的层级时，`incomplete` 为真，映射只覆盖此前能确定的部分。转换后的 VXL 仍使用原始体素编号。

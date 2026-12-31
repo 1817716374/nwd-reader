@@ -1,6 +1,8 @@
 #include "internal.hpp"
 #include "utf8.hpp"
 #include "guid_text.hpp"
+#include "nwd/rcp_layers.hpp"
+#include <charconv>
 #include "expat/nwd_expat_prefix.h"
 #define XML_STATIC 1
 #include "expat/lib/expat.h"
@@ -461,17 +463,20 @@ struct XmlParser {
 };
 } // namespace
 
-struct RcpReader::Impl {
+namespace {
+struct RcpMapping {
+  RcpMapping() = default;
+  RcpMapping(const RcpMapping &) = delete;
+  RcpMapping &operator=(const RcpMapping &) = delete;
   const uint8_t *data = nullptr;
   size_t size = 0;
-  std::vector<RcpArchiveEntry> entries;
 #ifdef _WIN32
   HANDLE file = INVALID_HANDLE_VALUE;
   HANDLE mapping = nullptr;
 #else
   int file = -1;
 #endif
-  ~Impl() {
+  ~RcpMapping() {
 #ifdef _WIN32
     if (data)
       UnmapViewOfFile(data);
@@ -486,16 +491,17 @@ struct RcpReader::Impl {
       close(file);
 #endif
   }
-  void open(const std::filesystem::path &path) {
+  void open(const std::filesystem::path &path, int minimum = 22,
+            uint64_t limit = SIZE_MAX) {
 #ifdef _WIN32
     file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE)
       throw Error("cannot open RCP file");
     LARGE_INTEGER length{};
-    if (!GetFileSizeEx(file, &length) || length.QuadPart < 22 ||
+    if (!GetFileSizeEx(file, &length) || length.QuadPart < minimum ||
         static_cast<uint64_t>(length.QuadPart) >
-            std::numeric_limits<size_t>::max())
+            std::min<uint64_t>(limit, SIZE_MAX))
       throw Error("invalid RCP file size");
     size = static_cast<size_t>(length.QuadPart);
     mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
@@ -510,9 +516,9 @@ struct RcpReader::Impl {
     if (file < 0)
       throw Error("cannot open RCP file");
     struct stat info {};
-    if (fstat(file, &info) != 0 || info.st_size < 22 ||
+    if (fstat(file, &info) != 0 || info.st_size < minimum ||
         static_cast<uint64_t>(info.st_size) >
-            std::numeric_limits<size_t>::max())
+            std::min<uint64_t>(limit, SIZE_MAX))
       throw Error("invalid RCP file size");
     size = static_cast<size_t>(info.st_size);
     void *view = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, file, 0);
@@ -521,6 +527,11 @@ struct RcpReader::Impl {
     data = static_cast<const uint8_t *>(view);
 #endif
   }
+};
+} // namespace
+
+struct RcpReader::Impl : RcpMapping {
+  std::vector<RcpArchiveEntry> entries;
   void index(RcpArchiveOptions options) {
     const auto bytes = std::span<const uint8_t>(data, size);
     const auto directory = zip_directory(bytes);
@@ -644,6 +655,28 @@ RcpReader::raw_compressed_entry(uint32_t entry_index) const {
   return {impl_->data + entry.payload_offset,
           static_cast<size_t>(entry.compressed_size)};
 }
+namespace {
+void rcp_inflate(std::span<const uint8_t> input, std::span<uint8_t> output,
+                 int window) {
+  z_stream stream{};
+  detail::require(inflateInit2(&stream, window) == Z_OK,
+                  "RCP inflate initialization failed");
+  struct EndInflate {
+    z_stream *stream;
+    ~EndInflate() { inflateEnd(stream); }
+  } end{&stream};
+  uint8_t empty_output = 0;
+  stream.next_in = const_cast<Bytef *>(input.data());
+  stream.avail_in = static_cast<uInt>(input.size());
+  stream.next_out = output.empty() ? &empty_output : output.data();
+  stream.avail_out = static_cast<uInt>(output.empty() ? 1 : output.size());
+  const auto status = inflate(&stream, Z_FINISH);
+  detail::require(status == Z_STREAM_END && stream.total_in == input.size() &&
+                      stream.total_out == output.size(),
+                  window < 0 ? "invalid RCP ZIP DEFLATE stream"
+                             : "invalid RCP layer zlib stream");
+}
+} // namespace
 std::vector<uint8_t> RcpReader::read_entry(uint32_t entry_index) const {
   detail::require(entry_index < impl_->entries.size(),
                   "RCP ZIP entry index outside directory");
@@ -662,22 +695,7 @@ std::vector<uint8_t> RcpReader::read_entry(uint32_t entry_index) const {
   } else if (entry.compression_method == 8) {
     detail::require(input.size() <= UINT_MAX && output.size() <= UINT_MAX,
                     "RCP ZIP DEFLATE member exceeds zlib limit");
-    z_stream stream{};
-    detail::require(inflateInit2(&stream, -MAX_WBITS) == Z_OK,
-                    "RCP ZIP inflate initialization failed");
-    struct EndInflate {
-      z_stream *stream;
-      ~EndInflate() { inflateEnd(stream); }
-    } end{&stream};
-    uint8_t empty_output = 0;
-    stream.next_in = const_cast<Bytef *>(input.data());
-    stream.avail_in = static_cast<uInt>(input.size());
-    stream.next_out = output.empty() ? &empty_output : output.data();
-    stream.avail_out = static_cast<uInt>(output.empty() ? 1 : output.size());
-    const auto status = inflate(&stream, Z_FINISH);
-    detail::require(status == Z_STREAM_END && stream.total_in == input.size() &&
-                        stream.total_out == output.size(),
-                    "invalid RCP ZIP DEFLATE stream");
+    rcp_inflate(input, output, -MAX_WBITS);
   } else if (entry.compression_method == 12) {
     detail::require(input.size() <= UINT_MAX && output.size() <= UINT_MAX,
                     "RCP ZIP BZIP2 member exceeds library limit");
@@ -1612,5 +1630,539 @@ RcpProjectReader::resolve_vxl(const ExternalGeometry &external,
   out.voxel = static_cast<Id>(out.saved_voxel);
   out.status = VxlStatus::resolved;
   return out;
+}
+
+namespace {
+std::optional<uint32_t> layer_number(RcpField v) noexcept {
+  if (!v || v->empty())
+    return {};
+  uint32_t result{};
+  auto end = v->data() + v->size();
+  auto r = std::from_chars(v->data(), end, result);
+  if (r.ec != std::errc{} || r.ptr != end)
+    return {};
+  return result;
+}
+using LayerGuid = std::array<uint8_t, 16>;
+std::optional<LayerGuid> layer_guid(std::optional<std::string_view> v) {
+  if (!v)
+    return {};
+  auto g = detail::read_scan_guid(*v);
+  if (g == LayerGuid{})
+    return {};
+  return g;
+}
+} // namespace
+std::string RcpLayerCacheItem::filename() const {
+  if (!cache_guid)
+    return {};
+  auto text = detail::guid_text(*cache_guid);
+  return std::string(text.begin(), text.end()) + ".vch";
+}
+std::vector<RcpLayerCacheItem> rcp_layer_caches(const RcpProjectReader &reader,
+                                                uint64_t max_items) {
+  const auto &xml = reader.project().xml();
+  const auto nodes = xml.nodes();
+  std::vector<RcpLayerCacheItem> out;
+  std::map<LayerGuid, Id> scans, caches;
+  for (Id container = nodes[xml.root()].first_child; container != none;
+       container = nodes[container].next_sibling) {
+    if (nodes[container].kind != RcpXmlNodeKind::element ||
+        nodes[container].name != "VoxelLayerCache")
+      continue;
+    for (Id node = nodes[container].first_child; node != none;
+         node = nodes[node].next_sibling) {
+      if (nodes[node].kind != RcpXmlNodeKind::element ||
+          nodes[node].name != "VoxelLayerCacheItem")
+        continue;
+      if (out.size() >= max_items || out.size() >= none)
+        throw Error("RCP layer cache item limit");
+      Id index = static_cast<Id>(out.size());
+      auto &item = out.emplace_back();
+      item.container = container;
+      item.xml_node = node;
+      item.uuid = xml.attribute(node, "uuid");
+      item.point_cloud_uuid = xml.attribute(node, "pointCloudUUID");
+      item.crc = xml.attribute(node, "crc");
+      item.cache_guid = layer_guid(item.uuid);
+      item.scan_guid = layer_guid(item.point_cloud_uuid);
+      item.checksum = layer_number(item.crc);
+      if (item.scan_guid) {
+        item.scan = reader.find_scan(*item.scan_guid);
+        auto [it, added] = scans.emplace(*item.scan_guid, index);
+        if (!added)
+          item.duplicate_scan = out[it->second].duplicate_scan = true;
+      }
+      if (item.cache_guid) {
+        auto [it, added] = caches.emplace(*item.cache_guid, index);
+        if (!added)
+          item.duplicate_cache = out[it->second].duplicate_cache = true;
+      }
+    }
+  }
+  return out;
+}
+struct RcpLayerCache::Impl : RcpMapping {
+  std::vector<RcpLayerRecord> records;
+};
+RcpLayerCache::RcpLayerCache(const std::filesystem::path &path,
+                             const RcsReader &scan, RcpLayerCacheOptions opt) {
+  auto impl = std::make_shared<Impl>();
+  impl->open(path, 8, opt.max_bytes);
+  if (std::memcmp(impl->data, "ADVLC100", 8))
+    throw Error("unknown RCP layer cache signature");
+  const auto bytes = std::span(impl->data, impl->size);
+  const auto &voxels = scan.index().voxels;
+  if (voxels.size() > opt.max_voxels || voxels.size() >= none)
+    throw Error("RCP layer cache voxel limit");
+  if (voxels.size() > (bytes.size() - 8) / 32)
+    throw Error("truncated RCP layer cache directory");
+  impl->records.reserve(voxels.size());
+  uint64_t cursor = 8;
+  for (const auto &voxel : voxels) {
+    if (bytes.size() - cursor < 32)
+      throw Error("truncated RCP layer record");
+    auto &r = impl->records.emplace_back();
+    r.offset = cursor;
+    uint64_t points = zip_u64(bytes, cursor);
+    r.validity_bytes = zip_u64(bytes, cursor + 8);
+    auto words = zip_u64(bytes, cursor + 16);
+    r.layer_bytes = zip_u64(bytes, cursor + 24);
+    if (points != voxel.point_count || words != (points + 31) / 32)
+      throw Error("RCP layer cache does not match RCS point layout");
+    if (points + 4 * words > opt.max_voxel_bytes || points >= UINT_MAX ||
+        r.validity_bytes > UINT_MAX || r.layer_bytes > UINT_MAX)
+      throw Error("RCP layer cache voxel byte limit");
+    r.points = static_cast<uint32_t>(points);
+    r.validity_words = static_cast<uint32_t>(words);
+    cursor += 32;
+    if (r.validity_bytes > bytes.size() - cursor)
+      throw Error("truncated RCP layer validity mask");
+    cursor += r.validity_bytes;
+    if (r.layer_bytes > bytes.size() - cursor)
+      throw Error("truncated RCP point layers");
+    cursor += r.layer_bytes;
+    if (points && (!r.validity_bytes || !r.layer_bytes))
+      throw Error("missing RCP layer data");
+  }
+  if (cursor != bytes.size())
+    throw Error("unmatched RCP layer cache tail");
+  impl_ = std::move(impl);
+}
+std::span<const RcpLayerRecord> RcpLayerCache::records() const noexcept {
+  return impl_->records;
+}
+std::span<const uint8_t> RcpLayerCache::raw() const noexcept {
+  return {impl_->data, impl_->size};
+}
+uint32_t RcpLayerCache::checksum() const {
+  // Non-reflected CRC-32, initial value all ones, no final complement.
+  static constexpr auto table = [] {
+    std::array<uint32_t, 256> values{};
+    for (uint32_t i = 0; i < 256; ++i) {
+      uint32_t x = i << 24;
+      for (int j = 0; j < 8; ++j)
+        x = (x << 1) ^ ((x >> 31) ? 0x04c11db7u : 0u);
+      values[i] = x;
+    }
+    return values;
+  }();
+  uint32_t c = 0xffffffffu;
+  for (uint8_t b : raw())
+    c = (c << 8) ^ table[(c >> 24) ^ b];
+  return c;
+}
+RcpPointLayers RcpLayerCache::decode(Id voxel) const {
+  if (voxel >= records().size())
+    throw Error("RCP layer voxel outside cache");
+  auto &r = records()[voxel];
+  auto pos = static_cast<size_t>(r.offset + 32);
+  auto mask = raw().subspan(pos, static_cast<size_t>(r.validity_bytes));
+  auto data =
+      raw().subspan(pos + mask.size(), static_cast<size_t>(r.layer_bytes));
+  RcpPointLayers result;
+  result.validity.resize(size_t(r.validity_words) * 4);
+  result.layers.resize(r.points);
+  if (!r.points && mask.size() == 8 &&
+      std::all_of(mask.begin(), mask.end(), [](uint8_t v) { return !v; }))
+    mask = {};
+  if (!mask.empty())
+    rcp_inflate(mask, result.validity, MAX_WBITS);
+  if (!data.empty())
+    rcp_inflate(data, result.layers, MAX_WBITS);
+  return result;
+}
+std::optional<uint8_t> RcpPointLayers::layer(Id point) const {
+  if (point >= layers.size() || point / 8 >= validity.size())
+    throw Error("RCP layer point outside voxel");
+  if (!(validity[point / 8] & (1u << (point % 8))) || layers[point] > 127)
+    return {};
+  return layers[point];
+}
+namespace {
+RcpLayerCacheItem checked_cache_item(const RcpProjectReader &project, Id node) {
+  for (auto &item : rcp_layer_caches(project)) {
+    if (item.xml_node != node)
+      continue;
+    if (!item.cache_guid || !item.checksum ||
+        item.scan.status != RcpScanMatch::Status::matched)
+      throw Error("unverified RCP layer cache identity or checksum field");
+    if (item.duplicate_cache || item.duplicate_scan)
+      throw Error("ambiguous RCP layer cache identity");
+    return item;
+  }
+  throw Error("unknown RCP layer cache XML node");
+}
+RcpLayerCache checked_cache(const RcpProjectReader &p,
+                            const RcpLayerCacheItem &item,
+                            const std::filesystem::path &file,
+                            RcpLayerCacheOptions opt) {
+  RcpLayerCache cache(file, *p.external_rcs_files()[item.scan.runtime].rcs,
+                      opt);
+  if (cache.checksum() != *item.checksum)
+    throw Error("RCP layer cache CRC mismatch");
+  return cache;
+}
+} // namespace
+RcpLayerCache open_rcp_layer_cache(const RcpProjectReader &project, Id node,
+                                   const std::filesystem::path &file,
+                                   RcpLayerCacheOptions opt) {
+  return checked_cache(project, checked_cache_item(project, node), file, opt);
+}
+RcpLayerCache
+find_rcp_layer_cache(const RcpProjectReader &project, Id node,
+                     std::span<const std::filesystem::path> directories,
+                     RcpLayerCacheOptions opt) {
+  auto item = checked_cache_item(project, node);
+  const auto &scan = project.external_rcs_files()[item.scan.runtime];
+  auto name = item.filename();
+  std::vector<std::filesystem::path> candidates{
+      scan.resolved_path.parent_path() / name};
+  for (auto &dir : directories)
+    candidates.push_back(dir / name);
+  auto path = rcp_choose_file(candidates, "RCP layer cache");
+  if (path.status != RcpExternalRcsStatus::loaded)
+    throw Error(path.diagnostic);
+  return checked_cache(project, item, path.path, opt);
+}
+
+RcpOperationNode::Operation RcpOperationNode::meaning() const noexcept {
+  auto flag = layer_number(leaf);
+  if (flag == 1)
+    return Operation::filter;
+  if (flag != 0)
+    return Operation::unknown;
+  auto code = layer_number(operation);
+  if (code == 0)
+    return Operation::unite;
+  if (code == 1)
+    return Operation::subtract;
+  if (code == 2)
+    return Operation::intersect;
+  return Operation::unknown;
+}
+RcpFilterResult RcpOperationNode::combine(RcpFilterResult a,
+                                          RcpFilterResult b) const noexcept {
+  using R = RcpFilterResult;
+  auto op = meaning();
+  if (op == Operation::subtract) {
+    if (b == R::inside)
+      b = R::outside;
+    else if (b == R::outside)
+      b = R::inside;
+    op = Operation::intersect;
+  }
+  if (op != Operation::unite && op != Operation::intersect)
+    return R::unknown;
+  auto decisive = op == Operation::unite ? R::inside : R::outside;
+  if (a == decisive || b == decisive)
+    return decisive;
+  if (a == R::unknown || b == R::unknown)
+    return R::unknown;
+  if (a == R::partial || b == R::partial)
+    return R::partial;
+  return a;
+}
+RcpFilterResult
+RcpSelectionIndex::evaluate(Id tree, std::span<const RcpFilterResult> leaves,
+                            std::span<RcpFilterResult> scratch) const {
+  using R = RcpFilterResult;
+  if (tree >= trees.size())
+    throw Error("RCP selection tree index");
+  const auto &t = trees[tree];
+  if (t.roots.size() != 1 || t.first > nodes.size() ||
+      t.count > nodes.size() - t.first || t.roots.front() != t.first)
+    return R::unknown;
+  if (leaves.size() != t.count || scratch.size() < t.count)
+    throw Error("RCP selection workspace size");
+  for (Id i = t.count; i > 0;) {
+    --i;
+    auto id = t.first + i;
+    auto &node = nodes[id];
+    auto result = R::unknown;
+    if (node.tree != tree)
+      return R::unknown;
+    if (node.meaning() == RcpOperationNode::Operation::filter) {
+      if (node.left.empty() && node.right.empty() && node.filters.size() == 1)
+        result = leaves[i];
+    } else if (node.left.size() == 1 && node.right.size() == 1 &&
+               node.filters.empty()) {
+      auto left = node.left.front(), right = node.right.front();
+      if (left > id && right > id && left < t.first + t.count &&
+          right < t.first + t.count && nodes[left].parent == id &&
+          nodes[right].parent == id)
+        result =
+            node.combine(scratch[left - t.first], scratch[right - t.first]);
+    }
+    scratch[i] = result;
+  }
+  return t.count ? scratch[0] : R::unknown;
+}
+
+RcpSelectionIndex::RcpSelectionIndex(const RcpProjectReader &reader,
+                                     uint64_t max_records)
+    : project(reader) {
+  const auto &doc = project.project();
+  const auto &xml = doc.xml();
+  const auto all = xml.nodes();
+  const auto regions = doc.region_layers();
+  std::map<Id, Id> by_node;
+  using Link = RcpIdentityLinkStatus;
+  for (auto &entry : layers)
+    entry.status = Link::no_match;
+  auto take = [&]() {
+    if (!max_records)
+      throw Error("RCP selection record limit");
+    --max_records;
+  };
+  for (Id i = 0; i < regions.size(); ++i) {
+    take();
+    by_node.emplace(regions[i].xml_node, i);
+    if (auto slot = layer_number(regions[i].index);
+        slot && *slot < layers.size()) {
+      auto &entry = layers[*slot];
+      if (entry.status == Link::no_match)
+        entry = {Link::unique, i};
+      else
+        entry = {Link::ambiguous, none};
+    }
+  }
+  struct Scope {
+    Id at = none, tree = none, node = none, selection = none, clip = none,
+       volume = none, filter = none, imp = none;
+    RcpField filter_id, filter_order, planes_index;
+  };
+  std::vector<Scope> stack;
+  // The XML parser emits elements in preorder. Copy the parent context only
+  // for the current branch, retaining repeated filters and child occurrences.
+  for (Id i = 0; i < all.size(); ++i) {
+    const auto &e = all[i];
+    if (e.kind != RcpXmlNodeKind::element)
+      continue;
+    while (!stack.empty() && stack.back().at != e.parent)
+      stack.pop_back();
+    Scope c = stack.empty() ? Scope{} : stack.back();
+    c.at = i;
+    const auto &n = e.name;
+    auto parent = e.parent == none ? std::string_view{}
+                                   : std::string_view(all[e.parent].name);
+    auto attr = [&](std::string_view name) { return xml.attribute(i, name); };
+    auto child = [&](std::string_view name) {
+      return rcp_child_element(xml, i, name).value_or(none);
+    };
+    auto value = [&](std::string_view name) {
+      return rcp_child_value(xml, i, name);
+    };
+    using Side = RcpOperationNode::Side;
+    if (c.tree == none &&
+        ((n == "OperationTree" && by_node.contains(e.parent)) ||
+         (n == "DeleteRegion" && parent == "DeleteRegionManager" &&
+          all[e.parent].parent != none &&
+          all[all[e.parent].parent].name == "PointCloudSegmentList"))) {
+      take();
+      c = Scope{};
+      c.at = i;
+      c.tree = static_cast<Id>(trees.size());
+      auto &tree = trees.emplace_back();
+      tree.first = static_cast<Id>(nodes.size());
+      tree.xml_node = i;
+      tree.owner_node = e.parent;
+      tree.deletion = n == "DeleteRegion";
+      if (auto it = by_node.find(e.parent); it != by_node.end())
+        tree.region_layer = it->second;
+    } else if (c.tree != none &&
+               ((n == "RootNode" && trees[c.tree].xml_node == e.parent) ||
+                ((n == "LeftChildNode" || n == "RightChildNode") &&
+                 c.node != none && nodes[c.node].xml_node == e.parent))) {
+      take();
+      Id id = static_cast<Id>(nodes.size());
+      auto &node = nodes.emplace_back();
+      ++trees[c.tree].count;
+      node.tree = c.tree;
+      node.xml_node = i;
+      node.parent = c.node;
+      node.leaf = attr("LeafNode");
+      node.operation = attr("OperationFlag");
+      if (c.node == none)
+        trees[c.tree].roots.push_back(id);
+      else if (n == "LeftChildNode") {
+        node.side = Side::left;
+        nodes[c.node].left.push_back(id);
+      } else {
+        node.side = Side::right;
+        nodes[c.node].right.push_back(id);
+      }
+      c.node = id;
+    } else if (n == "ImpFilter" && c.node != none &&
+               nodes[c.node].xml_node == e.parent) {
+      take();
+      nodes[c.node].filters.push_back(i);
+      c.imp = i;
+    } else if (n == "ClipNode" && parent == "AllSpatialFilters" &&
+               c.tree == none && c.clip == none) {
+      take();
+      c = Scope{};
+      c.at = i;
+      c.clip = static_cast<Id>(clips.size());
+      clips.push_back({i, e.parent, attr("guid"), value("ClipOutSide")});
+    } else if (n == "GeometryVolumeFilter" &&
+               parent == "AllGeometryVolumeFilters" && c.clip != none) {
+      c.filter = i;
+      c.filter_id = attr("id");
+      c.filter_order = attr("GeometryVolumeFilterOrder");
+    } else if ((parent == "ImpFilter" && c.imp == e.parent && c.node != none) ||
+               (parent == "GeometryVolumeFilter" && c.filter == e.parent &&
+                c.filter != none) ||
+               (parent == "MultiSelectionList" && c.selection != none)) {
+      constexpr std::string_view kinds[] = {
+          "RectangleSelection", "LassoSelection",      "CylinderSelection",
+          "PlaneSelection",     "MultiPlaneSelection", "OctreeSelection",
+          "SphereSelection",    "MultiSelection"};
+      for (unsigned k = 0; k < std::size(kinds); ++k)
+        if (n == kinds[k]) {
+          take();
+          Id id = static_cast<Id>(selections.size());
+          auto &sel = selections.emplace_back();
+          sel.kind = static_cast<RcpSelection::Kind>(k);
+          sel.xml_node = i;
+          sel.container = e.parent;
+          sel.parent = c.selection;
+          sel.operation_node = c.node;
+          sel.clip = c.clip;
+          sel.order = attr("SelectionOrder");
+          sel.volume_type = value("GeometryVolumeType");
+          sel.geometry_filter = c.filter;
+          if (c.filter != none) {
+            sel.filter_id = c.filter_id;
+            sel.filter_order = c.filter_order;
+          }
+          c.selection = id;
+          break;
+        }
+    } else if (n == "CommonProperties" && c.selection != none &&
+               selections[c.selection].xml_node == e.parent) {
+      take();
+      selections[c.selection].properties.push_back(
+          static_cast<Id>(properties.size()));
+      auto &p = properties.emplace_back();
+      p.xml_node = i;
+      p.selection = c.selection;
+      p.type = attr("SelectionType");
+      p.id = value("SelectionId");
+      p.source = value("SelectionSource");
+      p.inverted = value("Inverted");
+      p.layer_index = value("LayerIndex");
+      if (p.layer_index) {
+        auto index = layer_number(p.layer_index);
+        if (index && *index < layers.size())
+          p.layer = layers[*index];
+        else
+          p.layer.status = Link::no_match;
+      }
+      p.bounds = child("BoundingBox");
+      p.limit_planes = child("LimitBoxPlanes");
+      p.tree_lists = child("TreeLists");
+      p.offset = rcp_project_vector3(xml, i, "GlobalOffset");
+      p.minimum = rcp_project_vector3(xml, p.bounds, "Min");
+      p.maximum = rcp_project_vector3(xml, p.bounds, "Max");
+      if (auto matrix = child("GlobalTransform"); matrix != none) {
+        for (size_t j = 0; j < 16; ++j) {
+          const char name[] = {'m', char('1' + j / 4), char('1' + j % 4), 0};
+          p.transform[j] = xml.attribute(matrix, name);
+        }
+      }
+    } else if (c.selection != none || c.clip != none) {
+      using Kind = RcpSelectionShape::Kind;
+      auto shape = [&](Kind k) -> RcpSelectionShape & {
+        take();
+        if (c.selection != none)
+          selections[c.selection].shapes.push_back(
+              static_cast<Id>(shapes.size()));
+        auto &s = shapes.emplace_back();
+        s.kind = k;
+        s.xml_node = i;
+        s.selection = c.selection;
+        s.clip = c.clip;
+        s.index = attr("Index");
+        s.volume = c.volume;
+        return s;
+      };
+      if (n == "Planes")
+        c.planes_index = attr("Index");
+      else if (n == "Tree" && (parent == "TreeList" || parent == "TreeLists")) {
+        take();
+        auto &scan = scans.emplace_back();
+        scan.xml_node = i;
+        scan.selection = c.selection;
+        scan.clip = c.clip;
+        scan.index = attr("Index");
+        scan.file_id = value("FileId");
+        if (auto g = layer_guid(scan.file_id))
+          scan.scan = project.find_scan(*g);
+      } else if (n == "Plane" &&
+                 (parent == "LimitBoxPlanes" || parent == "Planes" ||
+                  parent == "PlaneList")) {
+        auto &s = shape(Kind::face);
+        s.xyz = {attr("X"), attr("Y"), attr("Z")};
+        s.plane_distance = attr("D");
+        if (parent == "Planes")
+          s.planes_index = c.planes_index;
+      } else if (c.selection != none) {
+        auto &sel = selections[c.selection];
+        if (n == "VolumeInfo")
+          sel.num_volumes = attr("NumVolumes");
+        else if (n == "SphereInfo")
+          sel.num_spheres = attr("NumSpheres");
+        else if (n == "CylinderInfo" && parent == "CylinderSelection") {
+          auto &s = shape(Kind::cylinder);
+          s.xyz = {attr("CenterX"), attr("CenterY"), attr("CenterZ")};
+          s.direction = {attr("DirectionX"), attr("DirectionY"),
+                         attr("DirectionZ")};
+          s.radius = attr("Radius");
+        } else if (n == "PlaneInfo" && parent == "PlaneSelection") {
+          auto &s = shape(Kind::plane);
+          s.xyz = {attr("PlaneX"), attr("PlaneY"), attr("PlaneZ")};
+          s.plane_distance = attr("PlaneDistance");
+          s.distance = attr("distance");
+        } else if (n == "OctreeInfo" && parent == "OctreeSelection") {
+          auto &s = shape(Kind::octree);
+          s.xyz = {attr("MinX"), attr("MinY"), attr("MinZ")};
+          s.size = attr("Size");
+          s.max_depth = attr("MaxDepth");
+          s.element_count = attr("ElementNumber");
+          s.data = attr("Data");
+        } else if (n == "Sphere" && parent == "SphereLists") {
+          auto &s = shape(Kind::sphere);
+          s.xyz = {attr("X"), attr("Y"), attr("Z")};
+          s.radius = attr("Radius");
+        } else if (n == "Volume" && parent == "VolumeLists") {
+          auto &s = shape(Kind::volume);
+          s.points_node = child("Points");
+          c.volume = static_cast<Id>(shapes.size() - 1);
+        }
+      }
+    }
+    stack.push_back(c);
+  }
 }
 } // namespace nwd

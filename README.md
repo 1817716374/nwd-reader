@@ -201,6 +201,10 @@ Reuse the spatial index for repeated queries on one scan. Supply inclusive scan-
 
 For a VXL v1 link to an RCP, check for `ContentStatus::loaded` before reading `rcs_voxel`. The reader verifies a unique nonzero runtime GUID against the RCS header. `vxl.scan` indexes the verified XML occurrence in `rcp->external_rcs_files()`, while `vxl.saved_scan` retains the original selector. Set `max_external_rcp_runtime_records` to limit scans per linked project (default 4096) or to zero to skip RCP loading.
 
+使用 [`<nwd/rcp_layers.hpp>`](include/nwd/rcp_layers.hpp) 可读取 RCP 区域和删除操作树、选择形状及裁剪记录。项目附带 `.vch` 时，可按扫描身份和校验值核对缓存，逐体素解压点图层与有效位。详见[区域与逐点图层](docs/RCP.md#regions-and-point-layers)。
+
+Use [`<nwd/rcp_layers.hpp>`](include/nwd/rcp_layers.hpp) to inspect region and deletion trees, selection shapes and clips. For projects with `.vch` files, verify the cache against the scan and project checksum, then decode point layers and validity bits per voxel. See [regions and point layers](docs/RCP.md#regions-and-point-layers).
+
 `RcsReader::index().header` 提供文件头的平移、旋转、缩放、包围盒、点属性标记和坐标系原始字节。声明点数 `declared_points` 可能与体素点数之和 `indexed_points` 不同。读取点时以各体素的 `point_count` 为界。`RcpProjectDocument::coordinates()` 保留工程坐标系、原点、单位字段和全局变换的源值，库不会自动将这些变换叠加到点坐标。
 
 `RcsReader::index().header` exposes stored transforms, bounds, channel flags and coordinate system bytes. The header's `declared_points` can differ from the voxel sum `indexed_points`. Use each voxel's `point_count` for iteration. `RcpProjectDocument::coordinates()` retains project coordinate system, origins, units and global transformation fields. Point reads do not compose these transforms.
