@@ -136,7 +136,214 @@ size_t read_data(void *user, void *data, size_t size) noexcept {
     return SIZE_MAX;
   }
 }
+Id dom_id(const ufbx_dom_node &node) {
+  if (!node.values.count)
+    return none;
+  auto &v = node.values[0];
+  return v.type == UFBX_DOM_VALUE_NUMBER && v.value_int >= 0 &&
+                 v.value_int < none &&
+                 v.value_float == static_cast<double>(v.value_int)
+             ? static_cast<Id>(v.value_int)
+             : none;
+}
+std::string_view dom_text(const ufbx_dom_node &node) {
+  if (!node.values.count || node.values[0].type != UFBX_DOM_VALUE_STRING)
+    return {};
+  return str(node.values[0].value_str);
+}
+void read_mesh_layers(FbxMesh &mesh, const ufbx_dom_node *node,
+                      Budget &budget) {
+  if (!node)
+    return;
+  size_t elements = 0, bindings = 0;
+  for (auto *part : node->children) {
+    auto type = str(part->name);
+    if (type.starts_with("LayerElement"))
+      ++elements;
+    if (type == "Layer")
+      for (auto *child : part->children)
+        bindings += str(child->name) == "LayerElement";
+  }
+  budget.reserve(mesh.layer_elements, elements);
+  budget.reserve(mesh.layer_bindings, bindings);
+  for (auto *part : node->children) {
+    auto type = str(part->name);
+    if (type.starts_with("LayerElement")) {
+      auto &elem = mesh.layer_elements.emplace_back();
+      elem.type = type;
+      elem.typed_index = dom_id(*part);
+      for (auto *field : part->children) {
+        auto key = str(field->name);
+        if (key == "Name")
+          elem.name = dom_text(*field);
+        if (key == "MappingInformationType")
+          elem.mapping = dom_text(*field);
+        if (key == "ReferenceInformationType")
+          elem.reference = dom_text(*field);
+      }
+    } else if (type == "Layer") {
+      auto layer = dom_id(*part);
+      for (auto *child : part->children) {
+        if (str(child->name) != "LayerElement")
+          continue;
+        auto &link = mesh.layer_bindings.emplace_back();
+        link.layer = layer;
+        for (auto *field : child->children) {
+          auto key = str(field->name);
+          if (key == "Type")
+            link.type = dom_text(*field);
+          if (key == "TypedIndex")
+            link.typed_index = dom_id(*field);
+        }
+      }
+    }
+  }
+}
+// Some writers leave the Texture subtype empty despite declaring an
+// FbxFileTexture template. Only use a single, explicit file template.
+struct FileUvDefaults {
+  std::optional<int64_t> mapping;
+  std::optional<bool> swap;
+  std::optional<std::string_view> set;
+};
+FileUvDefaults file_uv_defaults(const ufbx_dom_node *root) {
+  if (!root)
+    return {};
+  const ufbx_dom_node *selected = nullptr;
+  for (auto *section : root->children) {
+    if (str(section->name) != "Definitions")
+      continue;
+    for (auto *type : section->children) {
+      if (str(type->name) != "ObjectType" || dom_text(*type) != "Texture")
+        continue;
+      for (auto *item : type->children) {
+        if (str(item->name) != "PropertyTemplate" ||
+            dom_text(*item) != "FbxFileTexture")
+          continue;
+        if (selected)
+          return {};
+        selected = item;
+      }
+    }
+  }
+  FileUvDefaults defaults;
+  if (!selected)
+    return defaults;
+  for (auto *list : selected->children) {
+    if (str(list->name) != "Properties70")
+      continue;
+    for (auto *entry : list->children) {
+      if (str(entry->name) != "P" || entry->values.count != 5)
+        continue;
+      const auto key = dom_text(*entry);
+      const auto &value = entry->values[4];
+      if (value.type == UFBX_DOM_VALUE_NUMBER) {
+        if (key == "CurrentMappingType")
+          defaults.mapping = value.value_int;
+        if (key == "UVSwap")
+          defaults.swap = value.value_int != 0;
+      } else if (key == "UVSet" && value.type == UFBX_DOM_VALUE_STRING)
+        defaults.set = str(value.value_str);
+    }
+  }
+  return defaults;
+}
+const ufbx_prop *texture_setting(const ufbx_props &props,
+                                 std::string_view name) {
+  for (auto *p = &props; p; p = p->defaults) {
+    if (!p->props.count)
+      continue;
+    auto it = std::lower_bound(p->props.begin(), p->props.end(), name,
+                               [](const ufbx_prop &prop, std::string_view key) {
+                                 return str(prop.name) < key;
+                               });
+    for (; it != p->props.end() && str(it->name) == name; ++it)
+      if (!(it->flags & UFBX_PROP_FLAG_NO_VALUE))
+        return it;
+  }
+  return nullptr;
+}
 } // namespace
+std::optional<FbxProjectionBounds>
+fbx_projection_bounds(std::span<const std::array<double, 3>> points) noexcept {
+  if (points.empty())
+    return {};
+  FbxProjectionBounds b{points.front(), points.front()};
+  for (auto &p : points)
+    for (unsigned i = 0; i < 3; ++i) {
+      if (!std::isfinite(p[i]))
+        return {};
+      b.low[i] = std::min(b.low[i], p[i]);
+      b.high[i] = std::max(b.high[i], p[i]);
+    }
+  return b;
+}
+std::optional<std::array<double, 2>> FbxProjectionBounds::project(
+    FbxUvSource source, const std::array<double, 3> &point) const noexcept {
+  if (source != FbxUvSource::xy && source != FbxUvSource::yz &&
+      source != FbxUvSource::xz)
+    return {};
+  const unsigned axes[] = {source == FbxUvSource::yz ? 1u : 0u,
+                           source == FbxUvSource::xy ? 1u : 2u};
+  std::array<double, 2> uv;
+  for (unsigned j = 0; j < 2; ++j) {
+    unsigned axis = axes[j];
+    double extent = high[axis] - low[axis];
+    if (!std::isfinite(extent) || extent < 1e-6)
+      return {};
+    uv[j] = (point[axis] - low[axis]) / extent;
+    if (!std::isfinite(uv[j]))
+      return {};
+  }
+  return uv;
+}
+FbxUvBinding fbx_uv_binding(const FbxMesh &mesh,
+                            const FbxTexture &texture) noexcept {
+  FbxUvBinding result;
+  if (texture.current_mapping_type && *texture.current_mapping_type >= 1 &&
+      *texture.current_mapping_type <= 3)
+    result.source = static_cast<FbxUvSource>(*texture.current_mapping_type);
+  Id typed = none;
+  size_t refs = 0;
+  for (const auto &binding : mesh.layer_bindings) {
+    if (binding.type != "LayerElementUV" || binding.layer == none)
+      continue;
+    if (binding.layer < result.layer_number) {
+      result.layer_number = binding.layer;
+      refs = 0;
+      typed = binding.typed_index;
+    }
+    if (binding.layer == result.layer_number)
+      ++refs;
+  }
+  size_t definitions = 0;
+  bool supported = false;
+  for (const auto &e : mesh.layer_elements)
+    if (typed != none && e.type == "LayerElementUV" && e.typed_index == typed) {
+      ++definitions;
+      supported = (e.mapping == "ByPolygonVertex" || e.mapping == "ByVertice" ||
+                   e.mapping == "ByVertex") &&
+                  (e.reference == "Direct" || e.reference == "IndexToDirect");
+    }
+  size_t sets = 0;
+  for (size_t i = 0; i < mesh.uvs.size() && i < none; ++i) {
+    const auto &layer = mesh.uvs[i];
+    if (!texture.uv_set.empty() && layer.name == texture.uv_set) {
+      result.named = static_cast<Id>(i);
+      ++result.name_matches;
+    }
+    if (typed != none && layer.set == typed) {
+      result.declared = static_cast<Id>(i);
+      ++sets;
+    }
+  }
+  if (result.name_matches != 1)
+    result.named = none;
+  result.ambiguous = refs > 1 || definitions > 1 || sets > 1;
+  if (result.ambiguous || !supported || sets != 1)
+    result.declared = none;
+  return result;
+}
 FbxData::FbxData(const std::filesystem::path &file, const Options &options) {
   auto size = std::filesystem::file_size(file);
   auto limit = static_cast<size_t>(
@@ -241,6 +448,8 @@ FbxData::FbxData(const std::filesystem::path &file, const Options &options) {
     auto &v = meshes.emplace_back();
     v.element = m->element_id;
     v.instances = b.ids(m->instances);
+    v.has_deformers = m->all_deformers.count != 0;
+    read_mesh_layers(v, m->element.dom_node, b);
     b.reserve(v.positions, m->vertices.count);
     for (auto &p : m->vertices)
       v.positions.push_back(xyz(p));
@@ -279,6 +488,8 @@ FbxData::FbxData(const std::filesystem::path &file, const Options &options) {
     auto &v = materials.emplace_back();
     v.element = m->element_id;
     v.shading_model = str(m->shading_model_name);
+    v.diffuse_texture = index_of(m->fbx.diffuse_color.texture);
+    v.diffuse_texture_enabled = m->fbx.diffuse_color.texture_enabled;
     if (m->fbx.diffuse_color.has_value)
       v.diffuse = xyz(m->fbx.diffuse_color.value_vec3);
     if (m->fbx.diffuse_factor.has_value)
@@ -324,6 +535,7 @@ FbxData::FbxData(const std::filesystem::path &file, const Options &options) {
     v.content_owner = it->second;
     v.content = videos.at(it->second).content;
   }
+  const auto file_defaults = file_uv_defaults(s->dom_root);
   b.reserve(textures, s->textures.count);
   for (auto *t : s->textures) {
     auto video = index_of(t->video);
@@ -335,6 +547,19 @@ FbxData::FbxData(const std::filesystem::path &file, const Options &options) {
     v.relative_path = str(t->relative_filename);
     v.absolute_path = str(t->absolute_filename);
     v.uv_set = str(t->uv_set);
+    auto *dom = t->element.dom_node;
+    if (t->type == UFBX_TEXTURE_FILE && dom && dom->values.count >= 3 &&
+        dom->values[2].type == UFBX_DOM_VALUE_STRING &&
+        !dom->values[2].value_str.length) {
+      v.current_mapping_type = file_defaults.mapping;
+      v.uv_swap = file_defaults.swap;
+      if (file_defaults.set && !texture_setting(t->props, "UVSet"))
+        v.uv_set = *file_defaults.set;
+    }
+    if (auto *mapping = texture_setting(t->props, "CurrentMappingType"))
+      v.current_mapping_type = mapping->value_int;
+    if (auto *swap = texture_setting(t->props, "UVSwap"))
+      v.uv_swap = swap->value_int != 0;
     v.content = content;
     v.uv_to_texture = matrix(t->uv_to_texture);
     static_assert(int(UFBX_TEXTURE_SHADER) == int(FbxTexture::Kind::shader));
@@ -622,7 +847,7 @@ std::vector<FbxUvComparison>
 compare_fbx_uvs(const FbxData &fbx, const Model &m,
                 std::span<const FbxConvertedNode> links,
                 const GeometryCompression &compression, uint32_t max_passes,
-                const Options &opts) {
+                const Options &opts, FbxUvSearch search) {
   using detail::require;
   using Status = FbxUvComparison::Status;
   using Mapping = FbxUvCandidate::Mapping;
@@ -665,6 +890,7 @@ compare_fbx_uvs(const FbxData &fbx, const Model &m,
     return a.instance == b.instance ? a.triangle < b.triangle
                                     : a.instance < b.instance;
   });
+  std::map<Id, std::optional<FbxProjectionBounds>> cache;
   size_t groups = 0;
   for (size_t i = 0; i < count; ++i)
     groups += !i || order[i - 1].instance != order[i].instance;
@@ -693,14 +919,59 @@ compare_fbx_uvs(const FbxData &fbx, const Model &m,
     auto &row = result.emplace_back();
     row.node = node;
     row.instance = id;
+    const auto &materials = fbx.nodes[node].materials;
+    row.material_slot = mesh.faces[order[start].face].material_slot;
+    for (size_t i = start + 1; i < end; ++i)
+      if (mesh.faces[order[i].face].material_slot != row.material_slot) {
+        row.mixed_slots = true;
+        row.material_slot = none;
+        break;
+      }
+    if (row.material_slot < materials.size()) {
+      row.material = materials[row.material_slot];
+      if (row.material != none) {
+        const auto &material = fbx.materials.at(row.material);
+        row.diffuse_texture = material.diffuse_texture;
+        if (row.diffuse_texture != none) {
+          work(mesh.layer_bindings.size());
+          work(mesh.layer_elements.size());
+          work(mesh.uvs.size());
+          const auto &tex = fbx.textures.at(row.diffuse_texture);
+          row.diffuse_uv = fbx_uv_binding(mesh, tex);
+          row.diffuse_mapping = tex.uv_swap.value_or(false)
+                                    ? Mapping::swap_flip_u
+                                    : Mapping::flip_v;
+        }
+      }
+    }
     auto *target = view.uv();
     if (!target) {
       row.status = Status::no_target;
       continue;
     }
-    if (mesh.uvs.empty()) {
+    const auto projected = row.diffuse_uv.source;
+    const bool planes = search == FbxUvSearch::all_static_planes;
+    const bool use_plane = planes || (search == FbxUvSearch::declared_planes &&
+                                      projected != FbxUvSource::layer);
+    if (mesh.uvs.empty() && !use_plane) {
       row.status = Status::no_source;
       continue;
+    }
+    const FbxProjectionBounds *bounds = nullptr;
+    if (use_plane) {
+      auto it = cache.find(fbx.nodes[node].mesh);
+      if (it == cache.end()) {
+        constexpr size_t cost = sizeof(FbxProjectionBounds) + 96;
+        require(budget.bytes_left >= cost, "FBX projection cache limit");
+        budget.bytes_left -= cost;
+        work(mesh.positions.size());
+        it = cache
+                 .emplace(fbx.nodes[node].mesh,
+                          fbx_projection_bounds(mesh.positions))
+                 .first;
+      }
+      if (it->second)
+        bounds = &*it->second;
     }
     const size_t n = target->indices.size();
     if (end - start != view.size() || n != view.coordinate_indices().size() ||
@@ -730,9 +1001,16 @@ compare_fbx_uvs(const FbxData &fbx, const Model &m,
     require(mesh.uvs.size() < none, "FBX UV layer limit");
     work(mesh.uvs.size());
     bool covered = false;
-    for (Id layer = 0; layer < mesh.uvs.size(); ++layer) {
-      const auto &src = mesh.uvs[layer];
-      if (src.indices.size() != mesh.corners.size())
+    const size_t layer_count = mesh.uvs.size();
+    for (size_t test = 0; test < layer_count + (use_plane ? 3 : 0); ++test) {
+      const auto source =
+          test < layer_count ? FbxUvSource::layer
+                             : static_cast<FbxUvSource>(1 + test - layer_count);
+      const auto *src = test < layer_count ? &mesh.uvs[test] : nullptr;
+      const Id layer = src ? static_cast<Id>(test) : none;
+      if (src && src->indices.size() != mesh.corners.size())
+        continue;
+      if (!src && (!bounds || (!planes && source != projected)))
         continue;
       for (auto mode :
            {Mapping::direct, Mapping::flip_v, Mapping::swap_flip_u}) {
@@ -743,12 +1021,24 @@ compare_fbx_uvs(const FbxData &fbx, const Model &m,
         for (size_t i = 0; i < slots.size() && valid; ++i) {
           auto base = mesh.faces[order[start + i].face].first;
           for (unsigned k = 0; k < 3; ++k) {
-            const Id index = src.indices[base + k];
-            if (index >= src.values.size()) {
-              valid = false;
-              break;
+            std::array<double, 2> pair;
+            if (src) {
+              const Id index = src->indices[base + k];
+              if (index >= src->values.size()) {
+                valid = false;
+                break;
+              }
+              pair = src->values[index];
+            } else {
+              const auto uv = bounds->project(
+                  source, mesh.positions.at(mesh.corners[base + k]));
+              if (!uv) {
+                valid = false;
+                break;
+              }
+              pair = *uv;
             }
-            auto [u, v] = src.values[index];
+            auto [u, v] = pair;
             if (mode == Mapping::swap_flip_u)
               std::swap(u, v);
             if (mode != Mapping::direct)
@@ -786,7 +1076,7 @@ compare_fbx_uvs(const FbxData &fbx, const Model &m,
             constexpr auto cost = 2 * sizeof(FbxUvCandidate);
             require(budget.bytes_left >= cost, "FBX UV candidate limit");
             budget.bytes_left -= cost;
-            row.candidates.push_back({layer, mode, pass + 1});
+            row.candidates.push_back({layer, mode, pass + 1, source});
           }
           if (pass + 1 < max_passes && !a.raw)
             for (size_t slot = 0; slot < n; ++slot) {
@@ -802,5 +1092,133 @@ compare_fbx_uvs(const FbxData &fbx, const Model &m,
                                                 : Status::ambiguous;
   }
   return result;
+}
+
+std::vector<FbxImageComparison>
+compare_fbx_images(const FbxData &fbx, const Project &project, Id model_node,
+                   std::span<const FbxUvComparison> rows, const Options &opts) {
+  using detail::require;
+  using Status = FbxImageComparison::Status;
+  Budget budget{opts.max_objects, opts.max_decoded_chunk};
+  auto work = [&](size_t n) {
+    require(n <= budget.count, "FBX image comparison work limit");
+    budget.count -= n;
+  };
+  const auto &node = project.nodes.at(model_node);
+  const auto &scene = project.sources.at(node.source).scene;
+  require(scene && node.model < scene->models.size() &&
+              project.textures.size() < none &&
+              project.texture_uses.size() < none,
+          "invalid FBX comparison target");
+  auto visit = [&](const FbxMaterial &material, auto emit) {
+    work(material.textures.size());
+    require(material.textures.size() < none, "FBX texture link limit");
+    for (Id link = 0; link < material.textures.size(); ++link) {
+      auto root = material.textures[link].texture;
+      const auto &t = fbx.textures.at(root);
+      if (t.kind == FbxTexture::Kind::file)
+        emit(link, root);
+      else if (t.file_textures.empty())
+        emit(link, none);
+      else {
+        work(t.file_textures.size());
+        for (auto leaf : t.file_textures)
+          emit(link, leaf);
+      }
+    }
+  };
+  work(rows.size());
+  size_t count = 0;
+  for (const auto &r : rows)
+    if (r.material != none)
+      visit(fbx.materials.at(r.material), [&](Id, Id) { ++count; });
+  std::vector<FbxImageComparison> results;
+  budget.reserve(results, count);
+  // Repeated occurrences and aliases borrow the same encoded buffers.
+  // Compare each distinct buffer pair once without merging slot identities.
+  using Key = std::array<uintptr_t, 3>;
+  std::map<Key, bool> equal;
+  uint64_t bytes = opts.max_decoded_chunk;
+  for (const auto &r : rows) {
+    if (r.material == none)
+      continue;
+    const auto &native = fbx.nodes.at(r.node);
+    require(native.materials.at(r.material_slot) == r.material,
+            "FBX material occurrence mismatch");
+    const auto view = fragment_view(project, model_node, r.instance);
+    visit(fbx.materials.at(r.material), [&](Id link, Id leaf) {
+      auto &item = results.emplace_back();
+      item.instance = r.instance;
+      item.material = r.material;
+      item.link = link;
+      item.texture = leaf;
+      item.selected = view.selected;
+      if (view.appearance)
+        item.asset = view.appearance->asset;
+      if (leaf == none)
+        return;
+      auto src = fbx.textures.at(leaf).image_bytes();
+      if (src.empty()) {
+        item.status = Status::no_source_bytes;
+        return;
+      }
+      item.status = Status::no_target_bytes;
+      work(view.textures.size());
+      for (const auto &target : view.textures) {
+        if (!target.bytes || target.bytes->empty())
+          continue;
+        if (item.status == Status::no_target_bytes)
+          item.status = Status::different;
+        if (target.bytes->size() != src.size())
+          continue;
+        Key key{reinterpret_cast<uintptr_t>(src.data()),
+                reinterpret_cast<uintptr_t>(target.bytes->data()), src.size()};
+        auto it = equal.find(key);
+        if (it == equal.end()) {
+          constexpr size_t cost = sizeof(Key) + 96;
+          require(budget.bytes_left >= cost && src.size() <= bytes,
+                  "FBX image byte comparison limit");
+          budget.bytes_left -= cost;
+          bytes -= src.size();
+          it = equal
+                   .emplace(key, std::equal(src.begin(), src.end(),
+                                            target.bytes->begin()))
+                   .first;
+        }
+        if (!it->second)
+          continue;
+        require(budget.bytes_left >= 2 * sizeof(Id), "FBX image slot limit");
+        budget.bytes_left -= 2 * sizeof(Id);
+        item.status = Status::identical;
+        item.targets.push_back(
+            static_cast<Id>(&target - project.textures.data()));
+      }
+      if (item.targets.empty())
+        return;
+      // Targets are in project order. Preserve every URI occurrence, even
+      // when two parameters refer to the same embedded image.
+      auto hit = [&](Id index) {
+        return index != none && std::binary_search(item.targets.begin(),
+                                                   item.targets.end(), index);
+      };
+      work(view.texture_uses.size());
+      for (const auto &use : view.texture_uses) {
+        work(use.count);
+        require(use.first <= project.texture_targets.size() &&
+                    use.count <= project.texture_targets.size() - use.first,
+                "invalid FBX image target range");
+        bool found = hit(use.request);
+        for (size_t i = 0; !found && i < use.count; ++i)
+          found = hit(project.texture_targets[use.first + i]);
+        if (!found)
+          continue;
+        require(budget.bytes_left >= 2 * sizeof(Id), "FBX image URI limit");
+        budget.bytes_left -= 2 * sizeof(Id);
+        item.uses.push_back(
+            static_cast<Id>(&use - project.texture_uses.data()));
+      }
+    });
+  }
+  return results;
 }
 } // namespace nwd

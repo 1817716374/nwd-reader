@@ -75,6 +75,25 @@ template <size_t N> struct FbxLayer {
 struct FbxFace {
   Id first, count, material_slot;
 }; // slot in FbxNode::materials
+// Original FBX layer records. A Layer number and a type-specific index
+// belong to separate namespaces. Missing or out-of-range IDs use none.
+struct FbxLayerElement {
+  Id typed_index = none;
+  std::string_view type, name, mapping, reference;
+};
+struct FbxLayerBinding {
+  Id layer = none, typed_index = none;
+  std::string_view type;
+};
+enum class FbxUvSource { layer, xy, yz, xz };
+// Static local control-point bounds, shared by all partitions of a mesh.
+struct FbxProjectionBounds {
+  std::array<double, 3> low{}, high{};
+  std::optional<std::array<double, 2>>
+  project(FbxUvSource, const std::array<double, 3> &point) const noexcept;
+};
+std::optional<FbxProjectionBounds>
+    fbx_projection_bounds(std::span<const std::array<double, 3>>) noexcept;
 struct FbxMesh {
   Id element;
   std::vector<std::array<double, 3>> positions;
@@ -85,6 +104,9 @@ struct FbxMesh {
   std::vector<FbxLayer<3>> tangents, bitangents;
   std::vector<FbxLayer<4>> colors;
   std::vector<Id> instances; // node IDs
+  std::vector<FbxLayerElement> layer_elements;
+  std::vector<FbxLayerBinding> layer_bindings;
+  bool has_deformers = false;
 };
 struct FbxTextureLink {
   Id texture;
@@ -96,6 +118,8 @@ struct FbxMaterial {
   std::optional<std::array<double, 3>> diffuse;
   std::optional<double> diffuse_factor, transparency_factor;
   std::vector<FbxTextureLink> textures;
+  Id diffuse_texture = none; // decoded FBX diffuse color channel
+  bool diffuse_texture_enabled = false;
 };
 struct FbxVideo {
   enum class Status { missing, embedded, shared, ambiguous };
@@ -133,6 +157,9 @@ struct FbxTexture {
   Image image = Image::none;
   std::filesystem::path resolved_path;
   std::shared_ptr<const std::vector<uint8_t>> external;
+  // Effective FBX properties including any template defaults.
+  std::optional<int64_t> current_mapping_type;
+  std::optional<bool> uv_swap;
   // Raw encoded data. content remains the original embedded view.
   std::span<const uint8_t> image_bytes() const noexcept {
     if (external)
@@ -140,6 +167,16 @@ struct FbxTexture {
     return content;
   }
 };
+// Independent lookups. 'named' requires one exact, nonempty UVSet match.
+// 'declared' is the unambiguous supported UV set of the lowest numbered
+// layer with a UV declaration. Both IDs index mesh.uvs.
+struct FbxUvBinding {
+  FbxUvSource source = FbxUvSource::layer;
+  Id layer_number = none, declared = none, named = none;
+  size_t name_matches = 0;
+  bool ambiguous = false; // duplicate declarations, definitions or typed IDs
+};
+FbxUvBinding fbx_uv_binding(const FbxMesh &, const FbxTexture &) noexcept;
 struct FbxAnimation {
   Id element;
   double start, end; // seconds
@@ -245,6 +282,7 @@ struct FbxUvCandidate {
   Id layer;                                           // mesh.uvs index
   Mapping mapping;
   uint32_t passes;
+  FbxUvSource source = FbxUvSource::layer; // layer ID is none for a projection
 };
 struct FbxUvComparison {
   enum class Status {
@@ -258,13 +296,46 @@ struct FbxUvComparison {
   Id node, instance;
   Status status = Status::incomplete;
   std::vector<FbxUvCandidate> candidates;
+  // Applies to matched faces only, even with incomplete UV coverage.
+  Id material_slot = none, material = none, diffuse_texture = none;
+  bool mixed_slots = false;
+  FbxUvBinding diffuse_uv;
+  // Orientation if this texture drives conversion. Independent of matches.
+  std::optional<FbxUvCandidate::Mapping> diffuse_mapping;
 };
+enum class FbxUvSearch { layers_only, declared_planes, all_static_planes };
 // Pass the unmodified results of match_fbx_partition for this source and model.
 // One entry per instance with at least one matched face. Use the model's
 // compression record or supply explicit settings for a candidate conversion.
-std::vector<FbxUvComparison> compare_fbx_uvs(const FbxData &, const Model &,
-                                             std::span<const FbxConvertedNode>,
-                                             const GeometryCompression &,
-                                             uint32_t max_passes,
-                                             const Options & = {});
+std::vector<FbxUvComparison>
+compare_fbx_uvs(const FbxData &, const Model &,
+                std::span<const FbxConvertedNode>, const GeometryCompression &,
+                uint32_t max_passes, const Options & = {},
+                FbxUvSearch = FbxUvSearch::declared_planes);
+
+// Encoded image evidence for every material texture link and file leaf.
+// 'targets' indexes Project::textures, including separate embedded and
+// alias slots. Equal bytes alone cannot identify a shader parameter.
+struct FbxImageComparison {
+  enum class Status {
+    no_file,
+    no_source_bytes,
+    no_target_bytes,
+    different,
+    identical
+  };
+  Id instance, material, link, texture; // link indexes material.textures
+  ProjectAppearance selected;
+  Id asset = none;
+  Status status = Status::no_file;
+  std::vector<Id> targets;
+  // Project::texture_uses whose URI candidates or requests include a hit.
+  // Inspect thumbnail, reachability and enabled_path on each use.
+  std::vector<Id> uses;
+};
+// Use the original compare_fbx_uvs rows and the corresponding converted
+// model occurrence. Only loaded bytes are compared. No files are opened.
+std::vector<FbxImageComparison>
+compare_fbx_images(const FbxData &, const Project &converted, Id model_node,
+                   std::span<const FbxUvComparison>, const Options & = {});
 } // namespace nwd
