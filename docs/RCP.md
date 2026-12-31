@@ -105,6 +105,68 @@ Cache reading is optional. Keep the project alive for strings in `rcp_layer_cach
 
 `layer(point)` returns a seven-bit index only for a valid cached point. Inspect `index.layers[value]` before following a unique link into `project.project().region_layers()`, including its removal flag. Raw bytes remain available in `layers` and `validity`. Point layers alone do not establish a scan or voxel region flag.
 
+## Selection geometry
+
+`RcpSelectionGeometry` 接收 `index.selections` 的下标，支持矩形、套索、圆柱、平面、多平面、八叉树和球组。构造一次后可在多个线程中只读调用 `point(p)` 和 `box(lo, hi)`。对象持有解码后的数据，返回的指针和视图依赖该数据的生命周期。组合选择需通过 `parent` 逐项访问子选择。
+
+Pass an index into `index.selections` to `RcpSelectionGeometry` for a rectangle, lasso, cylinder, plane, multi-plane, octree or sphere union. Construct it once and share it across threads for read-only `point(p)` and `box(lo, hi)` calls. The object owns its decoded data. Keep the owner alive for returned pointers and spans. Follow `parent` to handle the children of a composite selection individually.
+
+```cpp
+#include <nwd/rcp_geometry.hpp>
+
+std::vector<nwd::RcpFilterResult> test_selection(
+    const nwd::RcpSelectionIndex& index, nwd::Id selection,
+    std::span<const nwd::RcpSelectionPoint> points) {
+    nwd::RcpSelectionGeometry geometry(index, selection);
+    std::vector<nwd::RcpFilterResult> result;
+    result.reserve(points.size());
+    for (auto p : points)
+        result.push_back(geometry.point(p));
+    return result;
+}
+```
+
+使用形状坐标。扫描范围、变换、限制面、反选和操作树需另行处理。结构或数值无效时构造函数抛出 `nwd::Error`，索引保留原始字段。非有限查询坐标和颠倒的包围盒返回 `unknown`。包围盒结果按选区筛选规则计算，不能用来计算精确的相交体积。
+
+Use shape coordinates. Apply scan constraints, transforms, limit planes, inversion and operation trees separately. Invalid structures or numeric fields throw `nwd::Error` during construction. The index retains the source fields. Nonfinite query coordinates and reversed boxes return `unknown`. Box results follow selection filter rules and do not measure exact intersection volume.
+
+| 访问方式 / Access | 含义 / Meaning |
+| --- | --- |
+| `planes()`, `plane_distance_limit()` | 归一化平面满足 `normal · p + d = 0`。单平面要求绝对距离严格小于 `distance`。多平面要求所有有符号距离非正。显式全零法向量使用 XY 平面并标记 `default_plane`。 / A single plane uses a strict absolute distance limit. A multi-plane point must have nonpositive signed distance to every plane. An explicit zero normal selects the XY plane and sets `default_plane`. |
+| `cylinder()` | 中心、单位轴向和半径。点到无限长轴线的距离不超过半径时命中。 / Center, unit axis and radius. Points on or inside the infinite cylinder are included. |
+| `volumes()` | 每个体积含五个平面和两组三个顶点。按文件顺序读取 `Points/Position` 的小写 `x,y,z`。缺少 `Points` 时用平面求交。 / Each volume has five planes and two triplets of vertices. Lowercase `x,y,z` values retain file order. Missing `Points` triggers reconstruction from planes. Check `source` for `stored`, `derived` or `degenerate`. Singular intersections leave `vertices` empty. |
+| `octree()`, `spheres()` | 返回对应的专用查询对象，其他类型返回空指针。 / Access the specialized queries below. Unrelated types return a null pointer. |
+
+矩形和套索对每个体积取五个半空间的交集，点判断容差为 `1e-4`。矩形允许多个体积共同覆盖盒子的八个角点，套索要求同一个体积覆盖全部角点。其余盒子按每个面的 `-0.01` 阈值筛选。多平面盒判断使用 `1e-10` 的平面容差。
+
+Rectangles and lassos use five half-spaces per volume with a point tolerance of `1e-4`. For full box inclusion, a rectangle accepts corners covered by different volumes. A lasso requires a single volume to cover all corners. Other boxes use a per-face threshold of `-0.01` for overlap. Multi-plane box tests use a plane tolerance of `1e-10`.
+
+从 `index.selections[i].plane_groups` 或 `index.clips[i].plane_groups` 获取组下标。按 `index.plane_groups[g].kind` 区分选区平面、体积面、公共限制面和裁剪限制面。用 `rcp_selection_planes(index, g)` 单独解码。体积形状的 `positions` 指向 `index.volume_positions`，可检查原始坐标、端点类型和 XML 节点。
+
+Get group indices from `index.selections[i].plane_groups` or `index.clips[i].plane_groups`. Inspect `index.plane_groups[g].kind` to distinguish selection planes, volume faces, common limits and clip limits. Decode a group with `rcp_selection_planes(index, g)`. Follow a volume shape's `positions` into `index.volume_positions` for raw coordinates, endpoint types and XML node IDs.
+
+### Composite selections
+
+`nodes[node].selections` 列出过滤器直接引用的选择。对组合选择，按 XML 顺序为整棵子树准备 `subtree_count` 个值。根项在位置 0，子项 `i` 的位置为 `i - root`。填入基础选择的判断结果，其余项可用 `unknown`。每层从空集开始，按从零起的 `SelectionOrder` 合并。子项的 `SelectionType` 为 0 时取并集，非零无符号整数时扣除。它与操作树的 `OperationFlag` 分开解释。
+
+`nodes[node].selections` lists the direct selections of a filter. Supply `subtree_count` entries in XML order, with the selection root at offset 0 and descendant `i` at `i - root`. Fill in resolved leaf tests and initialize intermediate entries to `unknown`. Each composite starts outside and processes its children in zero-based `SelectionOrder`. A child with `SelectionType` zero adds to the result. A nonzero unsigned value subtracts. The operation tree uses a separate `OperationFlag` mapping.
+
+```cpp
+// Supply resolved leaf results in XML order, relative to the selection.
+nwd::RcpFilterResult reduce_filter(
+    const nwd::RcpSelectionIndex& index, nwd::Id node,
+    std::span<nwd::RcpFilterResult> values) {
+    const auto& roots = index.nodes.at(node).selections;
+    if (roots.size() != 1)
+        return nwd::RcpFilterResult::unknown;
+    return index.evaluate_selection(roots.front(), values, values);
+}
+```
+
+结果可写入 `evaluate()` 的 `node - trees[tree].first` 位置。检查 `order_status`、`ordered_children` 和 `child_operation` 了解实际次序和运算。缺号、重号和未知子项会使该组返回 `unknown`。调用方可重复使用同一缓冲区。
+
+Place the result at `node - trees[tree].first` for `evaluate()`. Inspect `order_status`, `ordered_children` and `child_operation` for diagnostics. Missing or duplicate orders and unknown children yield `unknown` for that group. Reuse a single buffer for repeated queries.
+
 ## Octree and sphere selections
 
 `<nwd/rcp_octree.hpp>` 提供两种可复用的形状查询。八叉树构造函数接收 `index.shapes` 中的八叉树形状，球组构造函数接收 `index.selections` 中球体选择的下标。两者构造完成后均可独立于原工程使用，多线程只读查询不需要共享临时缓冲区。

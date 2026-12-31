@@ -64,6 +64,8 @@ enum class RcpFilterResult { inside, outside, partial, unknown };
 struct RcpOperationNode {
   enum class Operation { filter, unite, subtract, intersect, unknown };
   Operation meaning() const noexcept;
+  static RcpFilterResult apply(Operation, RcpFilterResult left,
+                               RcpFilterResult right) noexcept;
   RcpFilterResult combine(RcpFilterResult left,
                           RcpFilterResult right) const noexcept;
   enum class Side { root, left, right };
@@ -72,6 +74,8 @@ struct RcpOperationNode {
   RcpField leaf, operation;
   std::vector<Id> left, right; // node indices, keep duplicate children
   std::vector<Id> filters;     // ImpFilter XML IDs
+  std::vector<Id>
+      selections; // direct selection indices, excluding nested items
 };
 struct RcpOperationTree {
   Id xml_node = none, owner_node = none, region_layer = none;
@@ -97,6 +101,24 @@ struct RcpSelection {
   Id geometry_filter = none; // XML node
   RcpField filter_order, filter_id;
   std::vector<Id> properties, shapes; // indices in the respective arrays
+  std::vector<Id> plane_groups;
+  enum class OrderStatus {
+    not_composite,
+    ordered,
+    missing_list,
+    duplicate_list,
+    unknown_child,
+    missing_order,
+    invalid_order,
+    duplicate_order
+  };
+  OrderStatus order_status = OrderStatus::not_composite;
+  Id list_node = none, subtree_count = 1;
+  // Ready to use only when order_status == ordered. XML order stays in
+  // the index's selections array even for invalid or repeated orders.
+  std::vector<Id> ordered_children;
+  RcpOperationNode::Operation child_operation =
+      RcpOperationNode::Operation::unknown;
 };
 struct RcpSelectionProperties {
   Id xml_node = none, selection = none;
@@ -116,11 +138,34 @@ struct RcpSelectionShape {
   RcpField index, planes_index, radius, plane_distance, distance, size,
       max_depth, element_count, data;
   std::array<RcpField, 3> xyz{},
-      direction{}; // center, normal, octree minimum or XYZ
+      direction{};           // center, normal, octree minimum or XYZ
+  Id plane_group = none;     // face -> plane_groups
+  std::vector<Id> positions; // volume -> volume_positions
+};
+struct RcpPlaneGroup {
+  enum class Kind { selection, volume, common_limit, clip_limit };
+  Kind kind = Kind::selection;
+  Id xml_node = none, owner_node = none;
+  Id selection = none, clip = none, volume = none;
+  RcpField index, volume_type;
+  std::vector<Id> faces; // indices into shapes in XML order
+};
+struct RcpVolumePosition {
+  Id xml_node = none, points_node = none, volume = none;
+  std::array<RcpField, 3> xyz{};
+  RcpField endpoint_type;
+  enum class Endpoint { coordinate = 1, cylinder = 2, unknown = 0 };
+  Endpoint endpoint() const noexcept {
+    if (!endpoint_type || *endpoint_type == "ENDPOINT_TYPE_COORD")
+      return Endpoint::coordinate;
+    return *endpoint_type == "ENDPOINT_TYPE_CYLINDER" ? Endpoint::cylinder
+                                                      : Endpoint::unknown;
+  }
 };
 struct RcpClipNode {
   Id xml_node = none, filters = none;
   RcpField guid, outside;
+  std::vector<Id> plane_groups;
 };
 struct RcpSelectionScan {
   Id xml_node = none, selection = none, clip = none;
@@ -139,10 +184,18 @@ struct RcpSelectionIndex {
   std::vector<RcpSelectionProperties> properties;
   std::vector<RcpSelectionShape> shapes;
   std::vector<RcpSelectionScan> scans;
+  std::vector<RcpPlaneGroup> plane_groups;
+  std::vector<RcpVolumePosition> volume_positions;
   // Both spans use indices relative to trees[tree].first. Only leaf inputs
   // are read. Use disjoint spans or the same span for in-place reduction.
   RcpFilterResult evaluate(Id tree, std::span<const RcpFilterResult> leaves,
                            std::span<RcpFilterResult> scratch) const;
+  // Evaluate nested MultiSelection results in SelectionOrder. Spans
+  // start at selection and cover its subtree_count entries in XML order.
+  // Use disjoint spans or the same span for in-place reduction.
+  RcpFilterResult evaluate_selection(Id selection,
+                                     std::span<const RcpFilterResult> leaves,
+                                     std::span<RcpFilterResult> scratch) const;
   explicit RcpSelectionIndex(const RcpProjectReader &,
                              uint64_t max_records = 1000000);
 };

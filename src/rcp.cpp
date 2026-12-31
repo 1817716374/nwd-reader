@@ -2,7 +2,7 @@
 #include "utf8.hpp"
 #include "guid_text.hpp"
 #include "nwd/rcp_octree.hpp"
-#include "rcp_number.hpp"
+#include "rcp_geometry_internal.hpp"
 #include <numeric>
 #include <charconv>
 #include "expat/nwd_expat_prefix.h"
@@ -1635,16 +1635,7 @@ RcpProjectReader::resolve_vxl(const ExternalGeometry &external,
 }
 
 namespace {
-std::optional<uint32_t> layer_number(RcpField v) noexcept {
-  if (!v || v->empty())
-    return {};
-  uint32_t result{};
-  auto end = v->data() + v->size();
-  auto r = std::from_chars(v->data(), end, result);
-  if (r.ec != std::errc{} || r.ptr != end)
-    return {};
-  return result;
-}
+using detail::rcp_geometry::layer_number;
 using LayerGuid = std::array<uint8_t, 16>;
 std::optional<LayerGuid> layer_guid(std::optional<std::string_view> v) {
   if (!v)
@@ -1865,8 +1856,11 @@ RcpOperationNode::Operation RcpOperationNode::meaning() const noexcept {
 }
 RcpFilterResult RcpOperationNode::combine(RcpFilterResult a,
                                           RcpFilterResult b) const noexcept {
+  return apply(meaning(), a, b);
+}
+RcpFilterResult RcpOperationNode::apply(Operation op, RcpFilterResult a,
+                                        RcpFilterResult b) noexcept {
   using R = RcpFilterResult;
-  auto op = meaning();
   if (op == Operation::subtract) {
     if (b == R::inside)
       b = R::outside;
@@ -1952,7 +1946,8 @@ RcpSelectionIndex::RcpSelectionIndex(const RcpProjectReader &reader,
   struct Scope {
     Id at = none, tree = none, node = none, selection = none, clip = none,
        volume = none, filter = none, imp = none;
-    RcpField filter_id, filter_order, planes_index;
+    Id plane_group = none, clip_limit = none;
+    RcpField filter_id, filter_order, limit_type;
   };
   std::vector<Scope> stack;
   // The XML parser emits elements in preorder. Copy the parent context only
@@ -2026,7 +2021,11 @@ RcpSelectionIndex::RcpSelectionIndex(const RcpProjectReader &reader,
       c = Scope{};
       c.at = i;
       c.clip = static_cast<Id>(clips.size());
-      clips.push_back({i, e.parent, attr("guid"), value("ClipOutSide")});
+      clips.push_back({i, e.parent, attr("guid"), value("ClipOutSide"), {}});
+    } else if (n == "MultiPlaneFilter" && parent == "LimitBoxList" &&
+               c.clip != none && c.selection == none) {
+      c.clip_limit = i;
+      c.limit_type = value("GeometryVolumeType");
     } else if (n == "GeometryVolumeFilter" &&
                parent == "AllGeometryVolumeFilters" && c.clip != none) {
       c.filter = i;
@@ -2040,6 +2039,10 @@ RcpSelectionIndex::RcpSelectionIndex(const RcpProjectReader &reader,
           "RectangleSelection", "LassoSelection",      "CylinderSelection",
           "PlaneSelection",     "MultiPlaneSelection", "OctreeSelection",
           "SphereSelection",    "MultiSelection"};
+      if (parent == "MultiSelectionList" &&
+          std::find(std::begin(kinds), std::end(kinds), n) == std::end(kinds))
+        selections[c.selection].order_status =
+            RcpSelection::OrderStatus::unknown_child;
       for (unsigned k = 0; k < std::size(kinds); ++k)
         if (n == kinds[k]) {
           take();
@@ -2050,6 +2053,10 @@ RcpSelectionIndex::RcpSelectionIndex(const RcpProjectReader &reader,
           sel.container = e.parent;
           sel.parent = c.selection;
           sel.operation_node = c.node;
+          if (c.selection != none)
+            selections[c.selection].ordered_children.push_back(id);
+          else if (c.node != none)
+            nodes[c.node].selections.push_back(id);
           sel.clip = c.clip;
           sel.order = attr("SelectionOrder");
           sel.volume_type = value("GeometryVolumeType");
@@ -2059,8 +2066,17 @@ RcpSelectionIndex::RcpSelectionIndex(const RcpProjectReader &reader,
             sel.filter_order = c.filter_order;
           }
           c.selection = id;
+          c.volume = c.plane_group = c.clip_limit = none;
           break;
         }
+    } else if (n == "MultiSelectionList" && c.selection != none &&
+               selections[c.selection].xml_node == e.parent &&
+               selections[c.selection].kind == RcpSelection::Kind::multi) {
+      auto &sel = selections[c.selection];
+      if (sel.list_node != none)
+        sel.order_status = RcpSelection::OrderStatus::duplicate_list;
+      else
+        sel.list_node = i;
     } else if (n == "CommonProperties" && c.selection != none &&
                selections[c.selection].xml_node == e.parent) {
       take();
@@ -2109,9 +2125,43 @@ RcpSelectionIndex::RcpSelectionIndex(const RcpProjectReader &reader,
         s.volume = c.volume;
         return s;
       };
-      if (n == "Planes")
-        c.planes_index = attr("Index");
-      else if (n == "Tree" && (parent == "TreeList" || parent == "TreeLists")) {
+      using Group = RcpPlaneGroup::Kind;
+      if ((n == "Planes" && parent == "Volume" && c.volume != none) ||
+          (n == "LimitBoxPlanes" && parent == "CommonProperties") ||
+          (n == "PlaneList" &&
+           ((parent == "MultiPlaneSelection" && c.selection != none) ||
+            (parent == "MultiPlaneFilter" && c.clip_limit == e.parent)))) {
+        take();
+        c.plane_group = static_cast<Id>(plane_groups.size());
+        auto &group = plane_groups.emplace_back();
+        group.xml_node = i;
+        group.owner_node = e.parent;
+        group.selection = c.selection;
+        group.clip = c.clip;
+        group.volume = c.volume;
+        group.index = attr("Index");
+        if (n == "Planes")
+          group.kind = Group::volume;
+        else if (n == "LimitBoxPlanes")
+          group.kind = Group::common_limit;
+        else if (parent == "MultiPlaneFilter") {
+          group.kind = Group::clip_limit;
+          group.volume_type = c.limit_type;
+        }
+        if (c.selection != none)
+          selections[c.selection].plane_groups.push_back(c.plane_group);
+        if (c.clip != none)
+          clips[c.clip].plane_groups.push_back(c.plane_group);
+      } else if (n == "Position" && parent == "Points" &&
+                 c.volume != none &&
+                 all[e.parent].parent == shapes[c.volume].xml_node) {
+        take();
+        shapes[c.volume].positions.push_back(
+            static_cast<Id>(volume_positions.size()));
+        volume_positions.push_back({i, e.parent, c.volume,
+                                    {attr("x"), attr("y"), attr("z")},
+                                    attr("EndPointType")});
+      } else if (n == "Tree" && (parent == "TreeList" || parent == "TreeLists")) {
         take();
         auto &scan = scans.emplace_back();
         scan.xml_node = i;
@@ -2127,8 +2177,14 @@ RcpSelectionIndex::RcpSelectionIndex(const RcpProjectReader &reader,
         auto &s = shape(Kind::face);
         s.xyz = {attr("X"), attr("Y"), attr("Z")};
         s.plane_distance = attr("D");
-        if (parent == "Planes")
-          s.planes_index = c.planes_index;
+        if (c.plane_group != none &&
+            plane_groups[c.plane_group].xml_node == e.parent) {
+          auto &group = plane_groups[c.plane_group];
+          s.plane_group = c.plane_group;
+          group.faces.push_back(static_cast<Id>(shapes.size() - 1));
+          if (parent == "Planes")
+            s.planes_index = group.index;
+        }
       } else if (c.selection != none) {
         auto &sel = selections[c.selection];
         if (n == "VolumeInfo")
@@ -2166,25 +2222,97 @@ RcpSelectionIndex::RcpSelectionIndex(const RcpProjectReader &reader,
     }
     stack.push_back(c);
   }
+  using Status = RcpSelection::OrderStatus;
+  using Op = RcpOperationNode::Operation;
+  // Parents precede their children. Accumulate subtree ranges and build
+  // dense order tables without allocating from an unchecked XML ordinal.
+  for (size_t i = selections.size(); i-- > 0;) {
+    auto &sel = selections[i];
+    if (sel.parent != none) {
+      selections[sel.parent].subtree_count += sel.subtree_count;
+      if (sel.properties.size() == 1) {
+        auto type = layer_number(properties[sel.properties[0]].type);
+        if (type)
+          sel.child_operation = *type == 0 ? Op::unite : Op::subtract;
+      }
+    }
+    if (sel.kind != RcpSelection::Kind::multi)
+      continue;
+    auto children = std::move(sel.ordered_children);
+    sel.ordered_children.clear();
+    if (sel.list_node == none) {
+      sel.order_status = Status::missing_list;
+      continue;
+    }
+    if (sel.order_status == Status::duplicate_list ||
+        sel.order_status == Status::unknown_child)
+      continue;
+    sel.ordered_children.resize(children.size(), none);
+    sel.order_status = Status::ordered;
+    for (auto id : children) {
+      auto order = layer_number(selections[id].order);
+      if (!selections[id].order)
+        sel.order_status = Status::missing_order;
+      else if (!order || *order >= children.size() ||
+               selections[id].container != sel.list_node)
+        sel.order_status = Status::invalid_order;
+      else if (sel.ordered_children[*order] != none)
+        sel.order_status = Status::duplicate_order;
+      else {
+        sel.ordered_children[*order] = id;
+        continue;
+      }
+      sel.ordered_children.clear();
+      break;
+    }
+  }
+}
+
+RcpFilterResult RcpSelectionIndex::evaluate_selection(
+    Id root, std::span<const RcpFilterResult> leaves,
+    std::span<RcpFilterResult> scratch) const {
+  using R = RcpFilterResult;
+  using Op = RcpOperationNode::Operation;
+  detail::require(root < selections.size(), "RCP selection index");
+  auto count = selections[root].subtree_count;
+  detail::require(count && count <= selections.size() - root &&
+                      leaves.size() == count && scratch.size() >= count,
+                  "RCP composite workspace size");
+  for (Id offset = count; offset > 0;) {
+    --offset;
+    const auto id = root + offset;
+    const auto &sel = selections[id];
+    if (sel.kind != RcpSelection::Kind::multi) {
+      scratch[offset] = sel.subtree_count == 1 ? leaves[offset] : R::unknown;
+      continue;
+    }
+    R result = R::outside;
+    if (sel.order_status != RcpSelection::OrderStatus::ordered)
+      result = R::unknown;
+    else {
+      for (Id child : sel.ordered_children) {
+        if (child <= id || child - root >= count ||
+            selections[child].parent != id)
+          return R::unknown;
+        auto op = selections[child].child_operation;
+        if (op != Op::unite && op != Op::subtract)
+          result = R::unknown;
+        else
+          result = RcpOperationNode::apply(op, result, scratch[child - root]);
+      }
+    }
+    scratch[offset] = result;
+  }
+  return scratch[0];
 }
 
 namespace {
 using SelectionPoint = RcpSelectionPoint;
 using Hit = RcpFilterResult;
-SelectionPoint shape_position(const RcpSelectionShape &s) {
-  return {detail::rcp_number(s.xyz[0]), detail::rcp_number(s.xyz[1]),
-          detail::rcp_number(s.xyz[2])};
-}
-bool valid_point(const SelectionPoint &p) noexcept {
-  return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
-}
-bool valid_box(const SelectionPoint &a, const SelectionPoint &b) noexcept {
-  return valid_point(a) && valid_point(b) && a[0] <= b[0] && a[1] <= b[1] &&
-         a[2] <= b[2];
-}
-bool tiny_box(const SelectionPoint &a, const SelectionPoint &b) noexcept {
-  return b[0] - a[0] < 1e-5 && b[1] - a[1] < 1e-5 && b[2] - a[2] < 1e-5;
-}
+using detail::rcp_geometry::shape_position;
+using detail::rcp_geometry::valid_box;
+using detail::rcp_geometry::valid_point;
+using detail::rcp_geometry::tiny_box;
 std::vector<uint8_t> octree_payload(std::string_view text, uint64_t limit) {
   detail::require(!text.empty() && text.size() <= limit &&
                       text.size() <= UINT_MAX && text.size() % 4 == 0,
