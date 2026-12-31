@@ -7,7 +7,7 @@ namespace nwd {
 enum class SelectionMemberStatus : uint8_t {
   unresolved, empty, project_root, resolved
 };
-enum class SelectionMemberKind : uint8_t { path, nw3_path, nw3_node };
+enum class SelectionMemberKind : uint8_t { path, nw3_path, nw3_node, search_hit };
 struct SelectionMember {
   SavedItemLocation source; // task or selection set
   Id target = none; // original locator target slot, none for direct paths
@@ -19,7 +19,8 @@ struct SelectionMember {
   Id covered_by = none; // earlier duplicate or outermost ancestor in members
 };
 enum class SelectionIssueKind : uint8_t {
-  locator, unavailable, search, zones, cache, unsupported_item, unbound_path
+  locator, unavailable, search, zones, cache, unsupported_item, unbound_path,
+  search_scope, search_context, search_cycle
 };
 struct SelectionIssue {
   SelectionIssueKind kind{};

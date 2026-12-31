@@ -1,0 +1,715 @@
+#include "internal.hpp"
+#include <nwd/search.hpp>
+#include "guid_text.hpp"
+#include "group_class.hpp"
+#include <nwd/attributes.hpp>
+#include <unordered_set>
+namespace nwd {
+using detail::require;
+namespace {
+using Status = NodeMatch;
+struct Name {
+  NodeNameView value;
+  bool available = true, display_known = true;
+};
+Name name(const ObjectGraph &graph, Id id) {
+  const auto value = metadata_name(graph, id);
+  return {{value.display, value.internal, {}}};
+}
+bool unavailable(const Model &model, Reference ref) {
+  return model.paged_metadata && ref.graph >= 2 &&
+         ref.graph - 2 < model.paged_metadata->pages.size() &&
+         model.paged_metadata->pages[ref.graph - 2].status !=
+             PropertyPage::Status::decoded;
+}
+bool known(Status s) { return s == Status::match || s == Status::no_match; }
+std::optional<bool> material_attribute(uint32_t type) {
+  // Native FindAttribute tests runtime ancestry, not a name containing
+  // "Material". Keep unverified/extension classes explicit as unknown.
+  switch (type) {
+  case 31:
+    return true;
+  case 38:
+  case 39:
+  case 40:
+  case 41:
+  case 64:
+  case 66:
+  case 67: // Legacy anonymous Nat64 registration shares the Nat64 parent.
+  case 68:
+  case 70:
+  case 74:
+  case 76:
+  case 77:
+  case 79:
+  case 84:
+  case 86:
+  case 88:
+  case 92:
+  case 97:
+  case 98:
+  case 180:
+  case 184:
+  case 200:
+    return false;
+  default:
+    return {};
+  }
+}
+Status negate(Status s) {
+  return s == Status::match      ? Status::no_match
+         : s == Status::no_match ? Status::match
+                                 : s;
+}
+NodeMatchResult result(Status status) { return {status, none, {}}; }
+NodeMatchResult truth(bool value) {
+  return result(value ? Status::match : Status::no_match);
+}
+Status status(SearchValueStatus s) {
+  switch (s) {
+  case SearchValueStatus::match:
+    return Status::match;
+  case SearchValueStatus::no_match:
+    return Status::no_match;
+  case SearchValueStatus::text_context_required:
+    return Status::text_context;
+  case SearchValueStatus::numeric_context_required:
+    return Status::numeric_context;
+  case SearchValueStatus::unsupported_operation:
+    return Status::unsupported_condition;
+  case SearchValueStatus::unsupported_value:
+    return Status::unsupported_value;
+  }
+  return Status::unsupported_value;
+}
+static constexpr std::string_view item_names[]{
+    "LcOaSceneBaseUserName",  "LcOaSceneBaseClassUserName",
+    "LcOaSceneBaseClassName", "LcOaNodeGuid",
+    "LcOaNodeIcon",           "LcOaNodeHidden",
+    "LcOaNodeRequired",       "LcOaPartitionSourceFilename",
+    "LcOaNodeMaterial",       "LcOaNodeSourceFile",
+    "LcOaNodeLayer",          "LcOaPartitionFilename",
+    "LcOpItemPropCreator",    "LcOaUnit"};
+} // namespace
+std::optional<NodeIcon> node_icon(const Model &model, Id path,
+                                  uint32_t version) {
+  auto ref = path_reference(model, path);
+  if (!path && model.missing_partition())
+    return {};
+  const auto &o = resolve_object(model, ref);
+  if (o.type == 32)
+    return NodeIcon::partition;
+  if (geometry_node_type(o.type))
+    return NodeIcon::geometry;
+  if (o.type != 25 && o.type != 53)
+    return {};
+  using detail::GroupClass;
+  switch (detail::group_class(o.flags, version)) {
+  case GroupClass::layer:
+    return NodeIcon::layer;
+  case GroupClass::collection:
+    return NodeIcon::collection;
+  case GroupClass::composite:
+    return NodeIcon::composite;
+  case GroupClass::insert:
+    if (o.children.size() == 1) {
+      const auto &child =
+          resolve_object(model, {ref.graph, o.children.front()});
+      if (geometry_node_type(child.type))
+        return NodeIcon::single_geometry_insert;
+    }
+    return NodeIcon::insert;
+  default:
+    return NodeIcon::group;
+  }
+}
+std::string_view node_icon_key(NodeIcon icon) {
+  static constexpr std::string_view keys[] = {
+      "LcOaNodeIcon:0", "LcOaNodeIcon:1", "LcOaNodeIcon:2",
+      "LcOaNodeIcon:3", "LcOaNodeIcon:4", "LcOaNodeIcon:5",
+      "LcOaNodeIcon:6", "LcOaNodeIcon:7", "LcOaNodeIcon:8"};
+  auto i = static_cast<unsigned>(icon);
+  require(i < std::size(keys), "invalid node icon");
+  return keys[i];
+}
+struct NodeQuery::Impl {
+  struct Condition {
+    SearchCondition source;
+    std::optional<Name> category, property;
+    Status dispatch = Status::match;
+    unsigned item = 0;
+    SearchValueOptions values;
+  };
+  const ObjectGraph *graph = nullptr;
+  NodeSearchOptions options;
+  std::vector<Condition> conditions;
+
+  bool needs_guid = false, needs_state = false;
+  std::unique_ptr<ObjectGraph> icons;
+  std::array<Name, 15> standards;
+  enum class NameUse { item_category, category, property };
+  Name normalize(Name input) const {
+    if (options.resolve_name) {
+      auto resolved = options.resolve_name(input.value);
+      if (!resolved)
+        return {{}, false, false};
+      input = {*resolved};
+    }
+    return input;
+  }
+  Status compare(const Name &a, const Name &b, uint32_t flags,
+                 NameUse use) const {
+    if (!a.available || !b.available)
+      return Status::name_context;
+    unsigned bits = use == NameUse::property ? ((flags >> 2) & 3) : (flags & 3);
+    auto field = [&](bool internal) {
+      if (!internal && (!a.display_known || !b.display_known))
+        return Status::name_context;
+      return (internal ? a.value.internal == b.value.internal
+                       : a.value.display == b.value.display)
+                 ? Status::match
+                 : Status::no_match;
+    };
+    auto legacy = [&] {
+      bool internal = !(bits & 2), display = !(bits & 1);
+      if (use == NameUse::category)
+        display = (bits & 2) || !(bits & 1);
+      if (internal && field(true) == Status::no_match)
+        return Status::no_match;
+      return display ? field(false) : Status::match;
+    };
+    auto modern = [&] {
+      if (bits & 2)
+        return field(false);
+      if (bits & 1)
+        return field(true);
+      if (!a.value.flags || !b.value.flags)
+        return Status::name_context;
+      if (a.value.flags != b.value.flags)
+        return Status::no_match;
+      return field((*a.value.flags & 1) != 0);
+    };
+    if (options.name_profile == NodeNameProfile::legacy_2017)
+      return legacy();
+    if (options.name_profile == NodeNameProfile::modern_2026)
+      return modern();
+    auto old = legacy(), recent = modern();
+    return old == recent ? old : Status::name_context;
+  }
+  Status standard(const Name &target, unsigned id, uint32_t flags,
+                  NameUse use) const {
+    return compare(target, standards[id], flags, use);
+  }
+  NodeMatchResult value(const Condition &c, const Value &v,
+                        const ObjectGraph &strings,
+                        std::span<const ObjectGraph> graphs) const {
+    const auto op = *c.source.operation();
+    if (op == SearchOperator::has_property || op == SearchOperator::no_property)
+      return truth(true); // existence, inversion is outside the value phase
+    if (op < SearchOperator::same_type)
+      return truth(false);
+    return result(status(search_value_match(
+        op, {v, strings, graphs}, {c.source.value, *graph, std::span(graph, 1)},
+        c.values)));
+  }
+  NodeMatchResult existing_string(const Condition &c, Id string,
+                                  const ObjectGraph &g,
+                                  std::span<const ObjectGraph> graphs) const {
+    Value v;
+    v.tag = 4;
+    v.string = string;
+    return value(c, v, g, graphs);
+  }
+  NodeMatchResult generated_string(const Condition &c,
+                                   std::optional<std::string_view> text) const {
+    const auto op = *c.source.operation();
+    if (op == SearchOperator::has_property || op == SearchOperator::no_property)
+      return truth(true);
+    if (op < SearchOperator::same_type)
+      return truth(false);
+    return result(status(detail::search_string_value_match(
+        op, text, {c.source.value, *graph, std::span(graph, 1)}, c.values)));
+  }
+  NodeMatchResult
+  item(const Condition &c, unsigned item, const Model &model, Reference ref,
+       Id path, const std::optional<NodeGuidResult> &guid,
+       const std::optional<NodeOverrideResult> &overrides) const {
+    const auto &o = resolve_object(model, ref);
+    const auto &g = model.graphs[ref.graph];
+    if (item == 1) {
+      if (o.name == none)
+        return truth(false);
+      return existing_string(c, o.name, g, model.graphs);
+    }
+    if (item == 2 || item == 3) {
+      if (item == 3) {
+        if (!options.include_internal_item)
+          return result(Status::property_context);
+        if (!*options.include_internal_item)
+          return truth(false);
+      }
+      // Native always creates a tag4 property once the visibility gate passes,
+      // including null text. Existence/type do not need runtime fallback text.
+      if (*c.source.operation() <= SearchOperator::same_type)
+        return generated_string(c, {});
+      if (o.class_name == none)
+        return result(Status::name_context);
+      const auto class_name = normalize(name(g, o.class_name));
+      if (!class_name.available || (item == 2 && !class_name.display_known))
+        return result(Status::name_context);
+      return generated_string(c, item == 2 ? class_name.value.display
+                                           : class_name.value.internal);
+    }
+    if (item == 4) {
+      const auto index = node_guid_index(o);
+      require(index.has_value(), "query GUID requires a node");
+      if (!*index)
+        return truth(false); // A path-attached node has no attribute fallback.
+      if (!guid)
+        return result(Status::property_context);
+      require(guid->index == *index && guid->status != NodeGuidStatus::no_index,
+              "query GUID result does not match node index");
+      if (guid->status != NodeGuidStatus::resolved)
+        return result(Status::property_context);
+      require(guid->guid != nullptr, "query resolved GUID is null");
+      const auto op = *c.source.operation();
+      if (op == SearchOperator::has_property ||
+          op == SearchOperator::no_property)
+        return truth(true);
+      if (op < SearchOperator::same_type)
+        return truth(false);
+      const auto text = detail::guid_text(*guid->guid);
+      return generated_string(c, std::string_view(text.data(), text.size()));
+    }
+    if (item == 5) {
+      Value icon;
+      icon.tag = 8;
+      const auto op = *c.source.operation();
+      if (op <= SearchOperator::same_type || c.source.value.tag != 8 ||
+          (op != SearchOperator::equals && op != SearchOperator::not_equals))
+        return value(c, icon, g, model.graphs);
+      if (!options.source_version)
+        return result(Status::property_context);
+      auto id = node_icon(model, path, *options.source_version);
+      if (!id)
+        return result(Status::property_context);
+      const auto slot = static_cast<Id>(*id);
+      if (!icons || icons->objects[slot].strings.empty())
+        return result(Status::name_context);
+      icon.reference = {0, slot};
+      return value(c, icon, *icons, std::span(icons.get(), 1));
+    }
+    if (item == 6 || item == 7) {
+      if (!overrides)
+        return result(Status::property_context);
+      require(overrides->model == &model && overrides->path == path,
+              "query override state does not match model/path");
+      if (overrides->status == NodeOverrideStatus::no_state)
+        return truth(false);
+      Value boolean;
+      boolean.tag = 3;
+      if (*c.source.operation() <= SearchOperator::same_type)
+        return value(c, boolean, g, model.graphs);
+      if (overrides->status != NodeOverrideStatus::resolved)
+        return result(Status::property_context);
+      boolean.integer = (overrides->flags & (item == 6 ? 1 : 2)) != 0;
+      return value(c, boolean, g, model.graphs);
+    }
+    if (item == 12 || item == 14) {
+      if (o.type != 32)
+        return truth(false);
+      if (!options.file_partition)
+        return result(Status::property_context);
+      const auto file = options.file_partition(model, path);
+      if (!file)
+        return result(Status::property_context);
+      if (!file->is_file_partition)
+        return truth(false);
+      if (item == 12) {
+        if (!file->filename_known)
+          return result(Status::property_context);
+        if (!file->filename)
+          return truth(false);
+        // Native checks the buffer pointer, not string length. Allocated
+        // empty text (including a leading NUL) remains a present property.
+        return generated_string(c, file->filename);
+      }
+      // Once the exact file-partition gate passes, units always create tag4.
+      // Existence and type do not depend on the localized resource value.
+      if (*c.source.operation() <= SearchOperator::same_type)
+        return generated_string(c, {});
+      if (!file->linear_units)
+        return result(Status::property_context);
+      for (const auto &[unit, text] : options.linear_unit_display_names)
+        if (unit == *file->linear_units)
+          return generated_string(
+              c, text ? std::optional<std::string_view>(*text) : std::nullopt);
+      return result(Status::name_context);
+    }
+    if (item == 8 || item == 13) {
+      if (o.type != 32)
+        return truth(false);
+      if (item == 13) {
+        if (!options.include_internal_item)
+          return result(Status::property_context);
+        if (!*options.include_internal_item)
+          return truth(false);
+      }
+      const unsigned slot = item == 8 ? 2 : 0;
+      require(o.strings.size() > slot, "query incomplete partition strings");
+      const auto id = o.strings[slot];
+      if (id == none)
+        return truth(false);
+      const auto text = resolve_string(g, id);
+      if (text.empty() || text[0] == '\0')
+        return truth(false);
+      return existing_string(c, id, g, model.graphs);
+    }
+    if (item == 9 || item == 10 || item == 11) {
+      if (item == 10 && o.type == 32)
+        return truth(false);
+      uint64_t steps = 0;
+      for (Id parent = item == 10 ? model.paths[path].parent : path;
+           parent != none; parent = model.paths[parent].parent) {
+        require(steps < options.max_parent_steps,
+                "query parent traversal limit");
+        require(++steps <= model.paths.size(), "query cyclic parent path");
+        if (parent == 0 && model.missing_partition())
+          return result(Status::property_context);
+        const auto owner = path_reference(model, parent);
+        const auto &partition = resolve_object(model, owner);
+        if (item == 9) {
+          for (const auto candidate : partition.attributes) {
+            if (candidate.object == none) {
+              if (unavailable(model, candidate))
+                return result(Status::property_context);
+              continue;
+            }
+            const auto &attribute = resolve_object(model, candidate);
+            const auto material = material_attribute(attribute.type);
+            if (!material)
+              return result(Status::property_context);
+            if (!*material)
+              continue;
+            // First material wins even if unnamed. Native replaces both a
+            // null and an empty name with a present allocated-empty string.
+            if (attribute.name == none)
+              return generated_string(c, std::string_view{});
+            return existing_string(c, attribute.name,
+                                   model.graphs[candidate.graph], model.graphs);
+          }
+          continue;
+        }
+        if (item == 11) {
+          const bool old_layer = detail::group_class(partition.flags, 248) ==
+                                 detail::GroupClass::layer;
+          const bool modern_layer = detail::group_class(partition.flags, 249) ==
+                                    detail::GroupClass::layer;
+          if (!options.source_version && old_layer != modern_layer)
+            return result(Status::property_context);
+          const bool layer =
+              options.source_version && *options.source_version < 249
+                  ? old_layer
+                  : modern_layer;
+          if (!layer)
+            continue;
+          // Layer Item exists even if its first matching node's name is null.
+          return existing_string(c, partition.name, model.graphs[owner.graph],
+                                 model.graphs);
+        }
+        if (partition.type != 32)
+          continue;
+        require(partition.strings.size() > 2,
+                "query incomplete source partition");
+        const auto id = partition.strings[2];
+        if (id == none)
+          return truth(false);
+        const auto base = node_source_basename(
+            resolve_string(model.graphs[owner.graph], id), options);
+        if (base.status != Status::match)
+          return result(base.status);
+        if (base.text.empty())
+          return truth(false);
+        return generated_string(c, base.text);
+      }
+      return truth(false);
+    }
+    // The remaining Item values have separate ownership, path, formatting,
+    // or localization rules; they must not be fabricated from scalar flags.
+    return result(Status::property_context);
+  }
+  NodeMatchResult finish_property(const Condition &c, NodeMatchResult r) const {
+    if (c.source.condition == uint32_t(SearchOperator::no_property))
+      r.status = negate(r.status);
+    return r;
+  }
+  NodeMatchResult schema(const Condition &c, const Model &model,
+                         Reference attribute) const {
+    const auto &g = model.graphs[attribute.graph];
+    const auto *instance = schema_attribute(g, attribute.object);
+    if (!instance)
+      return result(Status::property_context);
+    auto best = truth(false);
+    if (instance->schema == none)
+      return finish_property(c, best);
+    if (!options.schemas || !options.source_version)
+      return result(Status::property_context);
+    visit_schema_properties(
+        *instance, *options.schemas, *options.source_version,
+        [&](const SchemaPropertyView &p) {
+          // The field ID and vector path are not property name components.
+          Name n{{p.display_id, p.display_id, {}}};
+          if (!p.display_id || p.display_id->empty() ||
+              p.display_id->find(char(0)) != std::string_view::npos)
+            n.available = false;
+          else
+            n.display_known =
+                std::all_of(p.display_id->begin(), p.display_id->end(),
+                            [](unsigned char ch) { return ch < 128; });
+          auto hit = compare(*c.property, normalize(n), c.source.options,
+                             NameUse::property);
+          if (hit == Status::no_match)
+            return true;
+          auto r = result(hit);
+          if (hit == Status::match) {
+            if (p.tag == 4)
+              r = generated_string(c, p.text);
+            else {
+              Value v;
+              v.tag = p.tag;
+              v.number[0] = p.value().number;
+              v.integer =
+                  p.tag == 3 ? p.value().integer != 0 : p.value().integer;
+              r = value(c, v, g, model.graphs);
+            }
+          }
+          if (r.status == Status::match ||
+              (!known(r.status) && known(best.status))) {
+            r.source = PropertyReference{attribute, none};
+            r.schema_ordinal = p.ordinal;
+            best = r;
+          }
+          return r.status != Status::match;
+        });
+    return finish_property(c, best);
+  }
+  NodeMatchResult
+  one(const Condition &c, const Model &model, Id path,
+      const std::optional<NodeGuidResult> &guid,
+      const std::optional<NodeOverrideResult> &overrides) const {
+    const auto op = c.source.operation();
+    if (!op || c.source.unknown_options())
+      return result(Status::unsupported_condition);
+    if (*op == SearchOperator::never)
+      return truth(false);
+    const auto flags = c.source.options;
+    const auto is_item = c.dispatch;
+    if (!known(is_item))
+      return result(is_item);
+    const auto ref = path_reference(model, path);
+    const auto &node = resolve_object(model, ref);
+    if (!path && model.missing_partition())
+      return result(Status::property_context);
+    if (c.item)
+      return finish_property(
+          c, item(c, c.item, model, ref, path, guid, overrides));
+    if (is_item == Status::match) {
+      if (*op == SearchOperator::has_category)
+        return truth(true);
+      if (*op == SearchOperator::no_category)
+        return truth(false);
+      if (!c.property)
+        return truth(false);
+      // The application may supply extra Item properties, beyond its fixed
+      // fourteen. Their absence cannot be inferred from the serialized node.
+      return result(Status::property_context);
+    }
+    if (!options.serialized_properties && !options.stored_fields_only)
+      return result(Status::property_context);
+    std::optional<Reference> attribute;
+    for (auto candidate : node.attributes) {
+      if (candidate.object == none) {
+        if (unavailable(model, candidate))
+          return result(Status::property_context);
+        continue;
+      }
+      const auto &a = resolve_object(model, candidate);
+      if (options.stored_fields_only && a.type != 84 && a.type != 86 &&
+          a.type != 184)
+        continue;
+      if (a.class_name == none)
+        return result(Status::name_context);
+      const auto candidate_name =
+          normalize(name(model.graphs[candidate.graph], a.class_name));
+      const auto hit =
+          compare(*c.category, candidate_name, flags, NameUse::category);
+      if (!known(hit))
+        return result(hit);
+      if (hit == Status::match) {
+        attribute = candidate;
+        break;
+      }
+    }
+    if (*op == SearchOperator::has_category)
+      return truth(attribute.has_value());
+    if (*op == SearchOperator::no_category)
+      return truth(!attribute);
+    if (!c.property || !attribute)
+      return truth(false);
+    const auto &g = model.graphs[attribute->graph];
+    const auto &a = resolve_object(model, *attribute);
+    if (a.type == 184)
+      return schema(c, model, *attribute);
+    // Other attributes create their property vectors through class-specific
+    // functions. A known class name alone cannot prove an empty vector.
+    if (a.type != 84 && a.type != 86)
+      return result(Status::property_context);
+    const auto synthetic = standard(*c.property, 1, flags, NameUse::property);
+    if (!known(synthetic) && a.name != none)
+      return result(synthetic);
+    if (synthetic == Status::match && a.name != none) {
+      auto r = existing_string(c, a.name, g, model.graphs);
+      r.source = PropertyReference{*attribute, none};
+      return finish_property(c, r);
+    }
+    auto unknown = truth(false);
+    for (Id p = 0; p < a.properties.size(); ++p) {
+      const auto &property = a.properties[p];
+      if (property.name == none)
+        continue;
+      const auto hit = compare(*c.property, normalize(name(g, property.name)),
+                               flags, NameUse::property);
+      if (!known(hit)) {
+        if (known(unknown.status))
+          unknown = {hit, none, PropertyReference{*attribute, p}};
+        continue;
+      }
+      if (hit == Status::no_match)
+        continue;
+      auto r = value(c, property.value, g, model.graphs);
+      r.source = PropertyReference{*attribute, p};
+      if (r.status == Status::match)
+        return finish_property(c, r);
+      if (!known(r.status) && known(unknown.status))
+        unknown = r;
+    }
+    return finish_property(c, unknown);
+  }
+};
+NodeQuery::NodeQuery(const ObjectGraph &graph,
+                     std::span<const SearchCondition> source,
+                     NodeSearchOptions options) {
+  require(source.size() <= options.max_conditions && source.size() < none,
+          "node query condition limit");
+  auto out = std::make_shared<Impl>();
+  out->graph = &graph;
+  out->options = std::move(options);
+  {
+    std::unordered_set<uint32_t> units;
+    for (const auto &[unit, text] : out->options.linear_unit_display_names)
+      require(units.insert(unit).second, "duplicate query unit display name");
+  }
+  std::unordered_map<std::string_view, std::string_view> labels;
+  for (const auto &[key, label] : out->options.standard_display_names) {
+    auto [it, inserted] = labels.emplace(key, label);
+    require(inserted || it->second == label, "conflicting query display names");
+  }
+  for (unsigned i = 0; i < out->standards.size(); ++i) {
+    Name n;
+    n.value.internal = i ? item_names[i - 1] : "LcOaNode";
+    n.display_known = false;
+    if (auto label = labels.find(*n.value.internal); label != labels.end()) {
+      n.value.display = label->second;
+      n.display_known = true;
+    }
+    out->standards[i] = out->normalize(n);
+  }
+  out->conditions.reserve(source.size());
+  for (const auto &c : source) {
+    Impl::Condition v;
+    v.source = c;
+    v.values = out->options.values;
+    if (c.category != none)
+      v.category = out->normalize(name(graph, c.category));
+    if (c.property != none)
+      v.property = out->normalize(name(graph, c.property));
+    v.values.text = {c.has_option(SearchOption::ignore_value_case),
+                     c.has_option(SearchOption::ignore_value_accents),
+                     c.has_option(SearchOption::ignore_value_character_widths)};
+    // These comparisons depend on condition names and the fixed resource
+    // profile only. Compile them once rather than per path occurrence.
+    if (v.category)
+      v.dispatch = out->standard(*v.category, 0, c.options,
+                                 Impl::NameUse::item_category);
+    if (v.dispatch == Status::match && v.property) {
+      for (unsigned i = 1; i < out->standards.size(); ++i) {
+        auto hit =
+            out->standard(*v.property, i, c.options, Impl::NameUse::property);
+        if (!known(hit)) {
+          v.dispatch = hit;
+          break;
+        }
+        if (hit == Status::match) {
+          v.item = i;
+          if (i == 5 && !out->icons) {
+            out->icons = std::make_unique<ObjectGraph>();
+            auto &g = *out->icons;
+            g.objects.resize(9);
+            for (Id j = 0; j < 9; ++j) {
+              auto key = node_icon_key(static_cast<NodeIcon>(j));
+              auto label = labels.find(key);
+              if (label == labels.end())
+                continue;
+              auto n = static_cast<Id>(g.strings.size());
+              g.strings.emplace_back(label->second);
+              g.strings.emplace_back(key);
+              g.objects[j].type = 52;
+              g.objects[j].strings = {n, n + 1};
+            }
+          }
+          out->needs_guid |= i == 4;
+          out->needs_state |= i == 6 || i == 7;
+          break;
+        }
+      }
+    }
+    out->conditions.push_back(std::move(v));
+  }
+  impl_ = std::move(out);
+}
+bool NodeQuery::uses_guid() const noexcept {
+  return impl_ && impl_->needs_guid;
+}
+bool NodeQuery::uses_overrides() const noexcept {
+  return impl_ && impl_->needs_state;
+}
+NodeMatchResult
+NodeQuery::match(const Model &model, Id path,
+                 std::optional<NodeGuidResult> guid,
+                 std::optional<NodeOverrideResult> overrides) const {
+  require(bool(impl_), "moved-from node query");
+  (void)path_object(model, path);
+  auto group = truth(true), any_unknown = truth(false);
+  for (Id i = 0; i < impl_->conditions.size(); ++i) {
+    const auto &c = impl_->conditions[i];
+    if (i && c.source.has_option(SearchOption::start_group)) {
+      if (group.status == Status::match)
+        return group;
+      if (!known(group.status) && known(any_unknown.status))
+        any_unknown = group;
+      group = truth(true);
+    }
+    if (group.status == Status::no_match)
+      continue;
+    auto r = impl_->one(c, model, path, guid, overrides);
+    r.condition = i;
+    if (c.source.has_option(SearchOption::negate))
+      r.status = negate(r.status);
+    if (r.status == Status::no_match || group.status == Status::match)
+      group = r;
+  }
+  if (group.status == Status::match || !known(group.status))
+    return group;
+  return known(any_unknown.status) ? group : any_unknown;
+}
+} // namespace nwd

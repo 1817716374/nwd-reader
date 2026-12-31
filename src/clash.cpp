@@ -1,4 +1,5 @@
 #include "saved_binding.hpp"
+#include "group_class.hpp"
 #include <nwd/clash.hpp>
 #include <limits>
 #include <shared_mutex>
@@ -6,24 +7,8 @@
 namespace nwd {
 namespace {
 using detail::require;
-enum class NodeKind { other, single, composite };
-NodeKind classify(uint32_t flags, uint32_t version) {
-  if (version < 249) {
-    if (flags & 0x80000)
-      return NodeKind::other;
-    if (flags & 0x200000)
-      return version >= 5 ? NodeKind::composite : NodeKind::other;
-    return flags & 0x40000 ? NodeKind::single : NodeKind::other;
-  }
-  switch (flags & 0x2c0000) {
-  case 0x40000:
-    return NodeKind::single;
-  case 0x200000:
-    return NodeKind::composite;
-  default:
-    return NodeKind::other;
-  }
-}
+using detail::group_class;
+using detail::GroupClass;
 struct Entry {
   Id first = none, outer = none;
 };
@@ -46,7 +31,7 @@ struct Hierarchy {
         if (children[parent] < 2)
           ++children[parent];
       }
-      if (e.outer == none && classify(object.flags, version) == NodeKind::composite)
+      if (e.outer == none && group_class(object.flags, version) == GroupClass::composite)
         e.outer = i;
       if (geometry_node_type(object.type))
         e.first = i;
@@ -63,9 +48,9 @@ struct Hierarchy {
     const auto &object = path_object(model, path);
     if (object.type != 25 && object.type != 32 && object.type != 53)
       return false;
-    const auto kind = classify(object.flags, version);
-    return kind == NodeKind::composite ||
-           (kind == NodeKind::single && children[path] == 1);
+    const auto kind = group_class(object.flags, version);
+    return kind == GroupClass::composite ||
+           (kind == GroupClass::insert && children[path] == 1);
   }
 };
 } // namespace
@@ -185,8 +170,8 @@ struct ClashPathIndex::Impl {
         }
         const Id wrapper = m.paths[outer].parent;
         if (wrapper == none ||
-            classify(path_object(m, wrapper).flags, target->version) !=
-                NodeKind::single)
+            group_class(path_object(m, wrapper).flags, target->version) !=
+                GroupClass::insert)
           out.expected_group = outer;
         else if (tree.children[wrapper] == 1)
           out.expected_group = wrapper;

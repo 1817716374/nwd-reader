@@ -158,10 +158,13 @@ bool wildcard(std::u16string_view s, std::u16string_view p, char16_t any,
   }
   return j == p.size();
 }
-Status text_match(SearchOperator op, SearchValueView a, SearchValueView b,
+Status text_match(SearchOperator op, std::optional<std::string_view> as,
+                  std::optional<std::string_view> bs,
                   const SearchValueOptions &options) {
-  auto as = source_string(a.strings, a.value.string);
-  auto bs = source_string(b.strings, b.value.string);
+  if (as)
+    *as = as->substr(0, as->find('\0'));
+  if (bs)
+    *bs = bs->substr(0, bs->find('\0'));
   bool equality =
       op == SearchOperator::equals || op == SearchOperator::not_equals;
   if (!equality && op != SearchOperator::contains &&
@@ -225,7 +228,8 @@ SearchValueStatus search_value_match(SearchOperator op, SearchValueView a,
     return Status::match;
   auto tag = b.value.tag;
   if (tag == 4)
-    return text_match(op, a, b, options);
+    return text_match(op, source_string(a.strings, a.value.string),
+                      source_string(b.strings, b.value.string), options);
   if (op == SearchOperator::equals || op == SearchOperator::not_equals) {
     bool equal = false;
     if (floating(tag))
@@ -277,5 +281,20 @@ SearchValueStatus search_value_match(SearchOperator op, SearchValueView a,
     return result(ordered(op, a.value.integer, b.value.integer));
   }
   return Status::no_match;
+}
+SearchValueStatus detail::search_string_value_match(
+    SearchOperator op, std::optional<std::string_view> candidate,
+    SearchValueView target, const SearchValueOptions &options) {
+  if (op < SearchOperator::same_type || op > SearchOperator::within_week)
+    return Status::unsupported_operation;
+  const auto &v = target.value;
+  if (v.tag > 16 || (v.tag == 3 && v.integer != 0 && v.integer != 1))
+    return Status::unsupported_value;
+  if (v.tag != 4)
+    return Status::no_match;
+  if (op == SearchOperator::same_type)
+    return Status::match;
+  return text_match(op, candidate, source_string(target.strings, v.string),
+                    options);
 }
 } // namespace nwd

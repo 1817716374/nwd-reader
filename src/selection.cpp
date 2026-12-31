@@ -1,5 +1,5 @@
 #include "saved_binding.hpp"
-#include <nwd/selection.hpp>
+#include <nwd/search.hpp>
 #include <map>
 #include <tuple>
 namespace nwd {
@@ -235,18 +235,356 @@ struct MembershipReader {
     resolve_object(model, m.object);
     m.status = Status::resolved;
   }
+  using Occurrence = std::pair<Id, Id>; // project node, scene model
+  const SelectionSearchOptions *search = nullptr;
+  SelectionSearchStats stats;
+  std::optional<SelectionSetIndex> sets;
+  std::map<const Model *, PropertyLocatorIndex> properties;
+  std::vector<SavedItemLocation> active;
+  std::map<const Scene *, NodeGuidIndex> guids;
+  std::map<const Scene *, NodeOverrideIndex> overrides;
+  // Reuse evaluated searches in nested folders and task locators. A member
+  // retains the caller's target slot even when the search itself is shared.
+  std::map<std::pair<Id, Id>, SelectionMembership> cache;
+
+  void find(SelectionMembership &out, const SavedItems &saved,
+            SavedItemLocation source, Id target, const SavedSelection &v) {
+    if (std::find(active.begin(), active.end(), source) != active.end())
+      return issue(out, Issue::search_cycle, source, target);
+    const auto key = std::pair{source.block, source.item};
+    auto it = cache.find(key);
+    if (it == cache.end()) {
+      require(active.size() < std::min(search->max_depth, 128u),
+              "selection search depth limit");
+      active.push_back(source);
+      SelectionMembership found;
+      evaluate(found, saved, source, v);
+      active.pop_back();
+      it = cache.emplace(key, std::move(found)).first;
+    }
+    const auto &result = it->second;
+    work(result.members.size() + result.issues.size());
+    for (auto m : result.members) {
+      record(out.members.size());
+      m.target = target;
+      out.members.push_back(m);
+    }
+    for (const auto &problem : result.issues)
+      issue(out, problem.kind, problem.source, target, none,
+            problem.locator_status);
+  }
+  void evaluate(SelectionMembership &out, const SavedItems &saved,
+                SavedItemLocation source, const SavedSelection &v) {
+    if (context.project) {
+      const auto &owner = context.source(context.owner);
+      if (owner.nwf && (!saved.implicit_node_map ||
+                        namespace_of(data.chunks[source.block].name) !=
+                            owner.nwf->path_map_namespace))
+        return issue(out, Issue::search_scope, source);
+    }
+    if (v.search_mode < 1 || v.search_mode > 3)
+      return issue(out, Issue::search_scope, source);
+    SelectionMembership scope;
+    SelectionLocator locator;
+    std::vector<Id> property_parts;
+    if (!v.locator.empty()) {
+      work(v.locator.size());
+      if (v.locator == "/")
+        scope.select_all = true;
+      else {
+        locator = parse_selection_locator(v.locator, limits.max_work);
+        require(locator.paths.size() < none, "search locator count");
+        for (Id i = 0; i < locator.paths.size(); ++i) {
+          auto &part = locator.paths[i];
+          if (search->property_tree && part.root == "lcop_property_tree") {
+            property_parts.push_back(i);
+            continue;
+          }
+          if (!sets)
+            sets.emplace(data, limits.max_work);
+          SelectionLocator single;
+          single.paths.push_back(std::move(part));
+          auto result = sets->resolve(data.chunks[source.block].name, single);
+          const auto &t = result.targets.front();
+          if (t.status == SelectionTargetStatus::resolved ||
+              t.status == SelectionTargetStatus::tree_root)
+            expand(scope, t.block, t.item, i);
+          else
+            issue(scope, Issue::locator, source, i, none, t.status);
+        }
+      }
+    } else {
+      explicit_paths(scope, saved, source, none, v);
+    }
+    // A partial input selection can change exclusion and pruning. Do not
+    // infer the remainder or expose indexes from the temporary scope.
+    if (!scope.complete()) {
+      for (auto &p : scope.issues)
+        issue(out, p.kind, p.source, none, none, p.locator_status);
+      return issue(out, Issue::search_scope, source);
+    }
+    std::map<Occurrence, std::vector<Id>> roots;
+    bool all = scope.select_all;
+    for (auto &m : scope.members) {
+      if (m.status == Status::project_root)
+        all = true;
+      if (m.status == Status::resolved)
+        roots[{m.node, m.model}].push_back(m.path);
+    }
+    if (all || !property_parts.empty()) {
+      if (context.project && context.source(context.owner).nwf) {
+        const auto &nodes = context.project->nodes;
+        require(nodes.size() < none, "search project node limit");
+        work(nodes.size());
+        std::vector<bool> inside(nodes.size()), has_child(nodes.size());
+        inside.at(context.owner) = true;
+        for (Id i = context.owner + 1; i < nodes.size(); ++i) {
+          const auto &n = nodes[i];
+          if (n.parent == none)
+            continue;
+          require(n.parent < i, "search project parent order");
+          if (!inside[n.parent])
+            continue;
+          inside[i] = true;
+          has_child[n.parent] = true;
+          if (n.model != none) {
+            auto &paths = roots[{i, n.model}];
+            if (all)
+              paths.push_back(0);
+          }
+        }
+        for (Id i = context.owner; i < nodes.size(); ++i)
+          if (inside[i] && !has_child[i] && nodes[i].model == none)
+            issue(out, Issue::search_scope, source);
+      } else {
+        // Collections without path links intentionally have no bound model.
+        // Resolve a symbolic "/" only within a unique chunk namespace.
+        auto id = saved.model;
+        if (id == none && !saved.implicit_node_map) {
+          auto s = context.target(context.owner);
+          if (!s || s->models.size() >= none)
+            return issue(out, Issue::search_scope, source);
+          work(s->models.size());
+          const auto name = namespace_of(data.chunks[source.block].name);
+          for (Id i = 0; i < s->models.size(); ++i)
+            if (s->models[i].name == name) {
+              if (id != none)
+                return issue(out, Issue::search_scope, source);
+              id = i;
+            }
+        }
+        if (id == none || saved.implicit_node_map ||
+            (context.project &&
+             context.project->nodes.at(context.owner).model != id))
+          return issue(out, Issue::search_scope, source);
+        auto &paths = roots[{context.owner, id}];
+        if (all)
+          paths.push_back(0);
+      }
+    }
+    // A per-model value label cannot prove uniqueness across unrelated
+    // source trees. Repeated placements of the same model share one index.
+    const Model *property_model = nullptr;
+    if (!property_parts.empty()) {
+      if (!out.complete())
+        return;
+      for (const auto &[where, selected] : roots) {
+        auto s = context.target(where.first);
+        if (!s || where.second >= s->models.size())
+          return issue(out, Issue::search_scope, source);
+        auto m = &s->models[where.second];
+        if ((property_model && property_model != m) || m->missing_partition() ||
+            (m->paged_metadata && !m->paged_metadata->properties_complete()))
+          return issue(out, Issue::search_scope, source);
+        property_model = m;
+      }
+    }
+    for (auto &[where, selected] : roots) {
+      const auto [node, model] = where;
+      auto scene = context.target(node);
+      if (!scene || model >= scene->models.size() ||
+          scene->models[model].paths.empty()) {
+        issue(out, Issue::search_scope, source);
+        continue;
+      }
+      if (property_model) {
+        const auto &m = *property_model;
+        if (!properties.contains(&m))
+          work(m.paths.size());
+        const auto &index =
+            properties.try_emplace(&m, m, *search->property_tree).first->second;
+        std::vector<bool> seen(m.paths.size());
+        for (auto id : selected)
+          seen.at(id) = true;
+        for (Id i : property_parts) {
+          auto resolved = index.resolve(locator.paths[i]);
+          record(stats.property_scopes.size());
+          stats.property_scopes.push_back(
+              {source, i, node, model, resolved.status});
+          if (resolved.status != PropertyLocatorStatus::resolved)
+            return issue(out, Issue::search_scope, source);
+          work(resolved.records.size());
+          for (const auto &entry : resolved.records) {
+            auto owners = index.owners(entry.attribute);
+            work(owners.size());
+            for (Id id : owners)
+              if (!seen.at(id)) {
+                selected.push_back(id);
+                seen[id] = true;
+              }
+          }
+        }
+      }
+      auto options = search->query;
+      if (search->configure)
+        search->configure(options, *scene, node, model);
+      options.source_version = scene->version;
+      options.schemas = scene->schemas;
+      work(v.conditions.size());
+      NodeQuery query(saved.objects, v.conditions, std::move(options));
+      run(out, source, v, *scene, where, selected, query);
+    }
+  }
+  void run(SelectionMembership &out, SavedItemLocation source,
+           const SavedSelection &v, const Scene &scene, Occurrence where,
+           std::span<const Id> selected, const NodeQuery &query) {
+    const auto [node, model] = where;
+    const auto &m = scene.models[model];
+    const auto &paths = m.paths;
+    require(paths.size() < none && paths.front().parent == none,
+            "search logical root");
+    const NodeGuidIndex *ids = nullptr;
+    const NodeOverrideIndex *state = nullptr;
+    if (query.uses_guid())
+      ids = &guids.try_emplace(&scene, scene).first->second;
+    if (search->source_overrides && query.uses_overrides())
+      state =
+          &overrides.try_emplace(&scene, scene, search->max_override_records)
+               .first->second;
+    std::map<std::pair<NodeMatch, Id>, size_t> unknown;
+    // 0 outside, 1 in scope, 2 pruned, 3 pruning depends on a missing value.
+    auto visit = [&](Id path, uint8_t inherited) -> uint8_t {
+      if (inherited == 2) {
+        ++stats.pruned;
+        return 2;
+      }
+      work(v.conditions.size());
+      ++stats.evaluated;
+      std::optional<NodeGuidResult> guid;
+      std::optional<NodeOverrideResult> flags;
+      if (ids)
+        guid = ids->resolve(model, path);
+      if (state)
+        flags = state->resolve(model, path);
+      auto hit = query.match(m, path, guid, flags);
+      if (hit.status == NodeMatch::no_match)
+        return inherited;
+      if (hit.status != NodeMatch::match) {
+        ++stats.uncertain;
+        const auto key = std::pair{hit.status, hit.condition};
+        auto [it, first] = unknown.try_emplace(key, stats.diagnostics.size());
+        if (first) {
+          record(stats.diagnostics.size());
+          stats.diagnostics.push_back({source, node, model, path, hit});
+        }
+        ++stats.diagnostics[it->second].count;
+        return v.prune_below_match ? 3 : inherited;
+      }
+      if (inherited == 3)
+        ++stats.dependent;
+      else {
+        record(out.members.size());
+        auto slot = static_cast<Id>(out.members.size());
+        auto &member = out.members.emplace_back();
+        member.source = source;
+        member.slot = slot;
+        member.status = Status::resolved;
+        member.kind = Kind::search_hit;
+        member.node = node;
+        member.model = model;
+        member.path = path;
+        member.object = path_reference(m, path);
+      }
+      // For a definite match below an uncertain ancestor, either one of
+      // them will prune the descendants. Neither is a definite result here.
+      return v.prune_below_match ? 2 : inherited;
+    };
+    work(selected.size());
+    if (v.search_mode == 1) {
+      // The selected-only iterator skips consecutive contained entries.
+      // A known match below an uncertain entry always skips its children.
+      // Retain the outer uncertainty for later siblings in that same run.
+      Id uncertain = none, skipped = none;
+      for (auto path : selected) {
+        require(path < paths.size(), "search selected path");
+        auto contains = [&](Id ancestor) {
+          if (ancestor == none)
+            return false;
+          auto k = path;
+          while (k != none && k != ancestor) {
+            work();
+            const auto parent = paths[k].parent;
+            require(parent == none || parent < k, "search selected parent");
+            k = parent;
+          }
+          return k != none;
+        };
+        if (contains(skipped)) {
+          ++stats.pruned;
+          continue;
+        }
+        skipped = none;
+        if (!contains(uncertain))
+          uncertain = none;
+        auto next = visit(path, uncertain == none ? 1 : 3);
+        if (next == 2)
+          skipped = path;
+        if (next == 3 && uncertain == none)
+          uncertain = path;
+      }
+    } else {
+      work(paths.size());
+      std::vector<uint8_t> marks(paths.size());
+      for (auto path : selected) {
+        require(path < paths.size(), "search scope path");
+        marks[path] = 1;
+      }
+      for (Id i = 0; i < paths.size(); ++i) {
+        const auto parent = paths[i].parent;
+        require(!i || parent < i, "search hierarchy parent order");
+        auto inherited = i ? marks[parent] : uint8_t(0);
+        bool exact = marks[i];
+        if (exact && !inherited)
+          inherited = 1;
+        if (!inherited)
+          continue;
+        marks[i] =
+            exact && v.search_mode == 2 ? inherited : visit(i, inherited);
+      }
+    }
+    if (!unknown.empty())
+      issue(out, Issue::search_context, source);
+  }
   void paths(SelectionMembership &out, const SavedItems &saved,
              SavedItemLocation source, Id target, const SavedSelection &v) {
-    const auto &legacy = saved.items[source.item].legacy_selection;
+    if (search && v.kind == 1 && !v.conditions.empty())
+      return find(out, saved, source, target, v);
     if (v.kind == 1 || v.kind == 2) {
       // A find specification may itself have path links. They identify
       // search scope only. A zero-condition search can return a cache.
-      auto reason = v.kind == 2 ? Issue::zones :
-                    v.conditions.empty() ? Issue::cache : Issue::search;
+      auto reason = v.kind == 2            ? Issue::zones
+                    : v.conditions.empty() ? Issue::cache
+                                           : Issue::search;
       return issue(out, reason, source, target);
     }
     if (v.kind != 0)
       return issue(out, Issue::unsupported_item, source, target);
+    explicit_paths(out, saved, source, target, v);
+  }
+  void explicit_paths(SelectionMembership &out, const SavedItems &saved,
+                      SavedItemLocation source, Id target,
+                      const SavedSelection &v) {
+    const auto &legacy = saved.items[source.item].legacy_selection;
     if (legacy) {
       auto add = [&](Kind kind, const auto &rows) {
         require(rows.size() < none, "selection legacy slot limit");
@@ -441,5 +779,33 @@ TimeLinerMembership timeliner_members(const Project &p, Id owner, Id block,
                                      TimeLinerEventOptions options,
                                      SelectionMemberLimits limits) {
   return MembershipReader({nullptr, &p, owner}, limits).tasks(block, options);
+}
+
+SelectionSearchResult search_members(const Scene &s, Id block, Id item,
+                                     const SelectionSearchOptions &o) {
+  MembershipReader reader({&s}, o.limits);
+  reader.search = &o;
+  return {reader.single(block, item), std::move(reader.stats)};
+}
+SelectionSearchResult search_members(const Project &p, Id owner, Id block,
+                                     Id item, const SelectionSearchOptions &o) {
+  MembershipReader reader({nullptr, &p, owner}, o.limits);
+  reader.search = &o;
+  return {reader.single(block, item), std::move(reader.stats)};
+}
+TimeLinerSearchResult search_timeliner_members(const Scene &s, Id task,
+                                               const SelectionSearchOptions &o,
+                                               TimeLinerEventOptions events) {
+  MembershipReader reader({&s}, o.limits);
+  reader.search = &o;
+  return {reader.tasks(task, std::move(events)), std::move(reader.stats)};
+}
+TimeLinerSearchResult search_timeliner_members(const Project &p, Id owner,
+                                               Id task,
+                                               const SelectionSearchOptions &o,
+                                               TimeLinerEventOptions events) {
+  MembershipReader reader({nullptr, &p, owner}, o.limits);
+  reader.search = &o;
+  return {reader.tasks(task, std::move(events)), std::move(reader.stats)};
 }
 } // namespace nwd

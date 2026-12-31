@@ -1175,6 +1175,38 @@ void inspect(const nwd::Project& project, nwd::Id owner, nwd::Id task_block) {
 - `complete()` 仅表示该组选择的静态解析状态。动态搜索、区域、不可用缓存、丢失路径等保留在 `issues`，已解析的部分仍可读取。`SelectionMemberLimits` 约束查询工作量和结果条数。
 - `complete()` describes static membership for this group only. Check `issues` for dynamic searches, zones, unavailable caches and missing paths. Partial results remain accessible. `SelectionMemberLimits` bounds work and output records.
 
+**执行保存的搜索 / Evaluating saved searches**
+
+开启 `products` 后，调用 `search_members` 可对选择集或文件夹求值。项目中的 `owner` 是保存该查询的 `Project.nodes` 下标，`block` 和 `item` 属于该来源的产品块和保存项。独立场景使用 `search_members(scene, block, item, options)`。下例假设调用方已经确认中文资源名称，并将附加属性查询限定到文件内的字段。
+
+With `products` enabled, use `search_members` for a selection set or folder. Pass the owning `Project.nodes` index and the block and item indices in that source. For a standalone scene, call `search_members(scene, block, item, options)`. The example supplies known Chinese resource labels and restricts additional property categories to stored fields. Replace the labels with those of the target environment.
+
+```cpp
+#include <nwd/search.hpp>
+
+nwd::SelectionSearchResult find_saved(const nwd::Project& project,
+                                      nwd::Id owner, nwd::Id block, nwd::Id item) {
+    nwd::SelectionSearchOptions options;
+    options.query.standard_display_names = {
+        {"LcOaNode", "项目"},
+        {"LcOaSceneBaseUserName", "名称"},
+        {"LcOaSceneBaseClassUserName", "类型"}
+    };
+    options.query.stored_fields_only = true;
+    options.property_tree.emplace();
+    return nwd::search_members(project, owner, block, item, options);
+}
+```
+
+- 从 `result.membership.members` 读取路径。`search_hit` 表示计算得到的成员，`link == nwd::none`。同一模型的不同放置由 `node` 区分。模式 1 只检查选中路径，模式 2 检查后代并排除所有明确选中的路径，模式 3 包含选中路径与后代。`prune_below_match` 在命中后跳过下级。NWF 的范围以该工程下可绑定的源模型路径为准。
+- Read paths from `result.membership.members`. A computed `search_hit` has `link == nwd::none`. Use `node` to distinguish placements. Mode 1 tests selected paths, mode 2 visits descendants excluding every explicitly selected path, and mode 3 includes both. `prune_below_match` skips descendants after a hit. NWF searches operate on source model paths under the owning project.
+- 先检查 `membership.complete()` 和 `issues`。缺失引用、范围歧义、循环引用及空条件缓存都可能使结果不完整。`stats.diagnostics` 按原因和条件记录首个不确定路径及次数。`uncertain` 统计无法判断的路径，`dependent` 统计受祖先剪枝影响而未返回的命中。范围错误可能在检查路径前发生。
+- Check `membership.complete()` and `issues` even for an empty result. Missing references, ambiguous scopes, cycles and zero-condition caches can leave a result incomplete. `stats.diagnostics` groups uncertain evaluations by reason and condition with a sample path and count. `uncertain` counts undecidable evaluations. `dependent` counts hits withheld because an ancestor might prune them. Scope errors can occur before any path is tested.
+- `stored_fields_only` 读取 84、86 的直接属性和 184 的架构字段。较宽的 `serialized_properties` 视图遇到无法解释的类别时可返回上下文缺失。可选的 `property_tree` 只按单一源模型的 84、86 属性定位范围，查看 `stats.property_scopes` 获取定位状态。`configure` 可为每个放置提供名称、文件身份和单位等上下文。`source_overrides` 只读取源场景状态，未合成 NWF 覆盖和运行时插件属性。
+- `stored_fields_only` reads direct properties on types 84 and 86 and schema fields on type 184. The broader `serialized_properties` view can report missing context for unknown categories. Optional `property_tree` scopes use types 84 and 86 from a single source model. See `stats.property_scopes` for resolution status. Supply names, file identity and units per placement via `configure`. `source_overrides` uses saved source state only. NWF overlays and live plugin properties are outside this view.
+- 任务使用 `search_timeliner_members(project, owner, task_block, options)`，按 `membership.task_groups` 查找 `membership.groups`。仅需判断一个路径时可复用 `NodeQuery::match`，按需提供该路径的 GUID 和 `NodeOverrideIndex` 结果。查询和索引借用的源数据必须保持有效且不变。
+- For tasks, call `search_timeliner_members(project, owner, task_block, options)` and follow `membership.task_groups` into `membership.groups`. For individual paths, reuse `NodeQuery::match` with the GUID and override results for that exact path when needed. Keep borrowed data alive and unchanged while using queries and indexes.
+
 **任务树汇总 / Task hierarchy summaries**
 
 把已解码的 `LcTlTimelinerElement` 或 `LcTlTasksElement` 块号传给 `timeliner_task_summaries`。返回值按文件顺序只列任务。`item`、`parent` 和 `source_root` 都是该块 `SavedItems::items` 的下标。`child_count` 只计直接子任务。旧表中缺失、重名或成环的父项会保留 `parent_status`，汇总时跳过这些边。`source_root` 指向最近的数据源根任务，`source_conflict` 表示显式数据源与上层根不一致。此查询保留文件树，不添加运行时生成的父项。

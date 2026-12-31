@@ -15,6 +15,11 @@
 namespace nwd::detail {
 std::optional<std::u16string> search_utf16(std::string_view,
                                            uint64_t max_units);
+// Value phase for a generated tag-4 string, without allocating an ObjectGraph.
+SearchValueStatus
+search_string_value_match(SearchOperator,
+                          std::optional<std::string_view> candidate,
+                          SearchValueView target, const SearchValueOptions &);
 static_assert(std::endian::native == std::endian::little && sizeof(size_t) >= 8,
               "nwd_reader requires a 64-bit little-endian target");
 using Bytes = std::vector<uint8_t>;
