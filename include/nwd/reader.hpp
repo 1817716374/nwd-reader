@@ -1232,19 +1232,23 @@ struct RcpScanMatch {
   // A unique XML record retains its index even if RCS verification fails.
   Id runtime = none;
 };
+namespace detail { struct RcpProjectLoader; }
 // Loads one RCP project XML and resolves its external RCS paths. Explicit
 // remaps win; otherwise RelativePath is tested beside the RCP, then saved
 // absolute Path, then caller search directories. Search collisions are
 // ambiguous. Each runtime occurrence remains distinct; identical resolved
 // files share the same RcsReader mapping.
 class RcpProjectReader {
+  friend struct detail::RcpProjectLoader;
   struct Impl;
+  explicit RcpProjectReader(std::shared_ptr<const Impl>);
   std::shared_ptr<const Impl> impl_;
 
 public:
   explicit RcpProjectReader(const std::filesystem::path &,
                             RcpProjectOptions = {});
   const RcpReader &archive() const noexcept;
+  const std::filesystem::path &source_path() const noexcept;
   const RcpProjectDocument &project() const noexcept;
   std::span<const RcpExternalRcsFile> external_rcs_files() const noexcept;
   // Uses the same GUID index as VXL. Never selects a duplicate by order.

@@ -1,5 +1,6 @@
 #include "internal.hpp"
 #include "utf8.hpp"
+#include "rcp_project_internal.hpp"
 #include "guid_text.hpp"
 #include "nwd/rcp_octree.hpp"
 #include "rcp_geometry_internal.hpp"
@@ -1371,14 +1372,24 @@ uint32_t rcp_xml_member(const RcpReader &archive,
   return *result;
 }
 RcpProjectDocument rcp_load_project_document(
-    const RcpReader &archive, const RcpProjectOptions &options) {
-  auto bytes = archive.read_entry(rcp_xml_member(archive, options));
+    const RcpReader &archive, const RcpProjectOptions &options,
+    detail::RcpProjectLoader *loader) {
+  const auto member = rcp_xml_member(archive, options);
+  const auto size = archive.entries()[member].uncompressed_size;
+  detail::require(size <= options.xml.max_bytes, "RCP XML input budget");
+  if (loader) {
+    detail::require(size <= loader->xml_left, "RCP attachment XML budget");
+    loader->xml_left -= size;
+  }
+  auto bytes = archive.read_entry(member);
   return RcpProjectDocument(bytes, options.xml);
 }
-std::string rcp_native_separators(std::string_view text) {
+std::filesystem::path rcp_native_separators(std::string_view text) {
   std::string result(text);
   std::replace(result.begin(), result.end(), '\\', '/');
-  return result;
+  // Expat returns UTF-8 even when the host ANSI code page differs.
+  return std::filesystem::path(std::u8string(
+      reinterpret_cast<const char8_t *>(result.data()), result.size()));
 }
 bool rcp_windows_absolute(std::string_view path) {
   return path.size() >= 3 &&
@@ -1391,21 +1402,9 @@ rcp_absolute_regular_file(const std::filesystem::path &path) {
   std::error_code ec;
   if (!std::filesystem::is_regular_file(path, ec) || ec)
     return std::nullopt;
-  auto absolute = std::filesystem::canonical(path, ec);
-  if (!ec)
-    return absolute;
-  ec.clear();
-  absolute = std::filesystem::absolute(path, ec);
-  if (ec)
-    return path.lexically_normal();
-  return absolute.lexically_normal();
+  return detail::rcp_canonical_file(path);
 }
-struct RcpPathResolution {
-  RcpExternalRcsStatus status = RcpExternalRcsStatus::missing;
-  std::filesystem::path path;
-  std::string diagnostic;
-};
-RcpPathResolution rcp_choose_file(
+detail::RcpPathResolution rcp_choose_file(
     std::span<const std::filesystem::path> candidates,
     std::string_view candidate_description) {
   std::vector<std::filesystem::path> found;
@@ -1422,8 +1421,48 @@ RcpPathResolution rcp_choose_file(
             std::string(candidate_description) + " matched multiple files"};
   return {RcpExternalRcsStatus::loaded, std::move(found.front()), {}};
 }
-RcpPathResolution rcp_resolve_external(
-    const RcpProjectVoxelTreeRuntime &runtime,
+} // namespace
+std::filesystem::path
+detail::rcp_canonical_file(const std::filesystem::path &path) {
+#ifdef _WIN32
+  // The standard library can preserve caller casing on Windows. Ask the
+  // filesystem for its stored name without folding case-sensitive paths.
+  struct File {
+    HANDLE handle;
+    ~File() {
+      if (handle != INVALID_HANDLE_VALUE)
+        CloseHandle(handle);
+    }
+  } file{CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                     FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr)};
+  if (file.handle != INVALID_HANDLE_VALUE) {
+    std::wstring name(512, L'\0');
+    auto length = GetFinalPathNameByHandleW(
+        file.handle, name.data(), static_cast<DWORD>(name.size()), 0);
+    if (length >= name.size()) {
+      name.resize(length);
+      length = GetFinalPathNameByHandleW(file.handle, name.data(), length, 0);
+    }
+    if (length && length < name.size()) {
+      name.resize(length);
+      if (name.starts_with(L"\\\\?\\UNC\\"))
+        return std::filesystem::path(L"\\\\" + name.substr(8));
+      if (name.starts_with(L"\\\\?\\") && name.size() >= 7 && name[5] == L':')
+        return std::filesystem::path(name.substr(4));
+      return std::filesystem::path(name);
+    }
+  }
+#endif
+  std::error_code ec;
+  auto absolute = std::filesystem::canonical(path, ec);
+  if (!ec)
+    return absolute;
+  absolute = std::filesystem::absolute(path, ec);
+  return (ec ? path : absolute).lexically_normal();
+}
+detail::RcpPathResolution detail::rcp_resolve_external(
+    std::optional<std::string_view> relative_path,
+    std::optional<std::string_view> saved_path,
     const std::filesystem::path &project_directory,
     std::span<const std::filesystem::path> search_paths,
     std::span<const RcpPathRemap> remaps) {
@@ -1439,21 +1478,21 @@ RcpPathResolution rcp_resolve_external(
       result.diagnostic = "explicit RCP path remap target is missing";
     return result;
   };
-  if (runtime.relative_path && !runtime.relative_path->empty()) {
-    auto mapped = by_saved_path(*runtime.relative_path);
+  if (relative_path && !relative_path->empty()) {
+    auto mapped = by_saved_path(*relative_path);
     if (!mapped.diagnostic.empty() || mapped.status == RcpExternalRcsStatus::loaded ||
         mapped.status == RcpExternalRcsStatus::ambiguous)
       return mapped;
   }
-  if (runtime.path && !runtime.path->empty()) {
-    auto mapped = by_saved_path(*runtime.path);
+  if (saved_path && !saved_path->empty()) {
+    auto mapped = by_saved_path(*saved_path);
     if (!mapped.diagnostic.empty() || mapped.status == RcpExternalRcsStatus::loaded ||
         mapped.status == RcpExternalRcsStatus::ambiguous)
       return mapped;
   }
 
-  if (runtime.relative_path && !runtime.relative_path->empty()) {
-    const auto text = *runtime.relative_path;
+  if (relative_path && !relative_path->empty()) {
+    const auto text = *relative_path;
     const std::filesystem::path relative(rcp_native_separators(text));
     if (relative.is_absolute() || !rcp_windows_absolute(text)) {
       const std::array candidates{project_directory / relative};
@@ -1462,8 +1501,8 @@ RcpPathResolution rcp_resolve_external(
         return direct;
     }
   }
-  if (runtime.path && !runtime.path->empty()) {
-    const auto text = *runtime.path;
+  if (saved_path && !saved_path->empty()) {
+    const auto text = *saved_path;
     const std::filesystem::path saved(rcp_native_separators(text));
     if (saved.is_absolute()) {
       const std::array candidates{saved};
@@ -1486,14 +1525,14 @@ RcpPathResolution rcp_resolve_external(
     for (const auto &root : search_paths)
       out.push_back(root / path);
   };
-  add_search_candidates(runtime.relative_path, relative_candidates);
+  add_search_candidates(relative_path, relative_candidates);
   if (!relative_candidates.empty()) {
     auto result = rcp_choose_file(relative_candidates,
                                   "RCP RelativePath in search directories");
     if (result.status != RcpExternalRcsStatus::missing)
       return result;
   }
-  add_search_candidates(runtime.path, saved_candidates);
+  add_search_candidates(saved_path, saved_candidates);
   if (!saved_candidates.empty()) {
     auto result = rcp_choose_file(saved_candidates,
                                   "RCP Path in search directories");
@@ -1512,8 +1551,8 @@ RcpPathResolution rcp_resolve_external(
       out.push_back(root / path.filename());
   };
   std::vector<std::filesystem::path> filename_candidates;
-  add_filename_candidates(runtime.relative_path, filename_candidates);
-  add_filename_candidates(runtime.path, filename_candidates);
+  add_filename_candidates(relative_path, filename_candidates);
+  add_filename_candidates(saved_path, filename_candidates);
   if (!filename_candidates.empty()) {
     auto result = rcp_choose_file(filename_candidates,
                                   "RCP external filename fallback");
@@ -1521,27 +1560,37 @@ RcpPathResolution rcp_resolve_external(
       return result;
   }
   return {RcpExternalRcsStatus::missing, {},
-          "RCP external RCS path did not resolve"};
+          "RCP external path did not resolve"};
 }
-} // namespace
 
 struct RcpProjectReader::Impl {
+  std::filesystem::path project_file;
   RcpReader archive;
   RcpProjectDocument project;
   std::vector<RcpExternalRcsFile> external;
   std::map<std::array<uint8_t, 16>, Id> runtime_by_guid;
-  Impl(const std::filesystem::path &path, RcpProjectOptions options)
+  Impl(const std::filesystem::path &path, const RcpProjectOptions &options,
+       detail::RcpProjectLoader *loader = nullptr)
       : archive(path, options.archive),
-        project(rcp_load_project_document(archive, options)) {
+        project(rcp_load_project_document(archive, options, loader)) {
     std::error_code ec;
-    auto project_file = std::filesystem::absolute(path, ec);
+    project_file = std::filesystem::absolute(path, ec);
     if (ec)
       project_file = path;
     const auto directory = project_file.parent_path();
-    std::map<std::filesystem::path, std::shared_ptr<const RcsReader>> cache;
+    detail::RcpProjectLoader::Cache local;
+    auto &cache = loader ? loader->scans : local;
     const auto runtime = project.voxel_tree_runtime();
     if (runtime.size() > options.max_runtime_records || runtime.size() >= none)
       throw Error("RCP runtime record limit");
+    if (loader) {
+      detail::require(runtime.size() <= loader->runtime_left,
+                      "RCP attachment runtime budget");
+      loader->runtime_left -= runtime.size();
+      const auto &xml = project.xml();
+      detail::require(xml.nodes()[xml.root()].name == "Autodesk",
+                      "expected Autodesk RCP project XML");
+    }
     external.reserve(runtime.size());
     for (uint32_t i = 0; i < runtime.size(); ++i) {
       const auto &record = runtime[i];
@@ -1569,9 +1618,9 @@ struct RcpProjectReader::Impl {
         external.push_back(std::move(file));
         continue;
       }
-      auto resolved = rcp_resolve_external(record, directory,
-                                           options.search_paths,
-                                           options.remaps);
+      auto resolved = detail::rcp_resolve_external(
+          record.relative_path, record.path, directory, options.search_paths,
+          options.remaps);
       file.status = resolved.status;
       file.resolved_path = std::move(resolved.path);
       file.diagnostic = std::move(resolved.diagnostic);
@@ -1601,7 +1650,17 @@ struct RcpProjectReader::Impl {
 };
 RcpProjectReader::RcpProjectReader(const std::filesystem::path &path,
                                    RcpProjectOptions options)
-    : impl_(std::make_shared<Impl>(path, std::move(options))) {}
+    : impl_(std::make_shared<Impl>(path, options)) {}
+RcpProjectReader::RcpProjectReader(std::shared_ptr<const Impl> impl)
+    : impl_(std::move(impl)) {}
+RcpProjectReader detail::RcpProjectLoader::open(
+    const std::filesystem::path &path, const RcpProjectOptions &options) {
+  return RcpProjectReader(
+      std::make_shared<RcpProjectReader::Impl>(path, options, this));
+}
+const std::filesystem::path &RcpProjectReader::source_path() const noexcept {
+  return impl_->project_file;
+}
 const RcpReader &RcpProjectReader::archive() const noexcept {
   return impl_->archive;
 }

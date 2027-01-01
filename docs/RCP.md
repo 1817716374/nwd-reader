@@ -70,6 +70,39 @@ for (const auto &link : project.external_geometry_files) {
 
 `load_project()` shares an RCP reader across references to the same resolved project. Opening an RCP indexes its external scans, subject to its runtime record limit. Search paths, exact path remaps and the per-file voxel limit also apply to these scans. Set `ProjectOptions::max_external_rcp_runtime_records` to zero to disable linked RCP projects, or `load_external_rcs` to false to disable both RCP and RCS loading. For standalone readers, `RcpProjectOptions::max_runtime_records` bounds the number of records before opening external files.
 
+## Attached projects
+
+对可信工程显式构造 `RcpAttachmentGraph`，沿 `Measurements/AttachedProject/FileReference` 加载 RCP 文件。普通 `RcpProjectReader` 和 `RcpAnnotationIndex` 不会跟随这类引用。可传入已有的批注索引复用根工程。下面的示例按引用顺序返回成功加载的文件路径，共用的子工程可出现多次。
+
+Construct `RcpAttachmentGraph` explicitly for trusted projects to follow `Measurements/AttachedProject/FileReference` records. The regular reader and annotation index leave these references unopened. An existing annotation index can serve as the root. This example returns loaded paths in occurrence order, including repeated instances of shared projects.
+
+```cpp
+#include <nwd/rcp_attachments.hpp>
+
+std::vector<std::filesystem::path> attached_files(
+    const nwd::RcpProjectReader& root) {
+    nwd::RcpAttachmentOptions options;
+    options.children.load_external_rcs = false;
+    nwd::RcpAttachmentGraph graph(root, options);
+    std::vector<std::filesystem::path> result;
+    for (const auto& occurrence : graph.occurrences()) {
+        const auto& edge = graph.references()[occurrence.reference];
+        if (edge.target == nwd::none || occurrence.cycle)
+            continue;
+        const auto& child = graph.projects()[edge.target].project();
+        result.push_back(child.source_path());
+    }
+    return result;
+}
+```
+
+- 根工程为 `projects()[0]`。每条 `references()` 记录用 `owner` 和 `annotation` 定位原始批注，用 `target` 指向子工程。`annotation(edge_id)` 保留名称、路径和可见标志。通过 `outgoing()`、`incoming()` 正反查找，结果都是引用编号。加载失败时检查 `status`、`resolved_path` 和 `diagnostic`。工程加载成功后，仍应分别检查 `external_rcs_files()` 和扫描标识。
+- The root is `projects()[0]`. Each edge in `references()` identifies its source by `owner` and `annotation`, and its child by `target`. Use `annotation(edge_id)` for the original title, paths and visibility. Both `outgoing()` and `incoming()` return edge indices. Check `status`, `resolved_path` and `diagnostic` for failures. A loaded project can still have unresolved scans. Inspect `external_rcs_files()` and scan identity separately.
+- 路径按库的规则查找，依次检查显式重映射、相对于当前引用方的 `relativePath`、绝对 `path`、搜索目录及文件名回退。同级多匹配报告歧义。子工程的 `children` 设置独立于根读取器，适用于附加工程及其扫描。相同规范路径复用读取器，批注标识只在所属工程内查找。库不会根据可见性丢弃引用，也不会将批注坐标当成工程放置矩阵。
+- The library tries exact remaps, `relativePath` beside the referencing project, absolute `path`, search folders and finally filename fallback. Ties at one search stage are ambiguous. Set `children` independently of the root for child archives and scans. Canonical paths share readers. Annotation identities remain project-local. Visibility does not filter references, and annotation coordinates do not define project placement.
+- `cyclic` 标记处于有向环上的边。`occurrences()` 遇到当前路径的祖先时，保留该项并设置 `cycle`，停止沿这条边深入。其 `parent` 指向父出现项。构图按最短深度限制加载，达到深度或工程数上限时保留 `disabled` 引用。工程预算包含根和失败的文件尝试。展开深度独立控制，`truncated` 表示还有子边未展开。引用数或展开数超限抛出 `nwd::Error`。
+- `cyclic` marks edges in directed cycles. `occurrences()` retains an edge back to an ancestor with `cycle` set and stops that branch. Its `parent` addresses the parent occurrence. Graph loading follows shortest depth and keeps disabled edges at the depth or project limit. The project budget includes the root and failed file attempts. Expansion has a separate depth limit. `truncated` indicates omitted outgoing edges. Reference and occurrence count overflow throw `nwd::Error`.
+
 ## Measurements and annotations
 
 用 `RcpAnnotationIndex index(project)` 为一个 `RcpProjectReader` 建立只读索引。`annotations()` 保留 `Measurements` 里的记录顺序，未知类型保留 XML 节点。`display()` 返回工程中的测量、注记和标签显示设置。`issues()` 记录异常字段及对应节点。多线程查询时共享同一索引，使用返回的指针、引用、字符串或数组视图期间请保留索引。
