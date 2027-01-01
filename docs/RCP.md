@@ -70,6 +70,38 @@ for (const auto &link : project.external_geometry_files) {
 
 `load_project()` shares an RCP reader across references to the same resolved project. Opening an RCP indexes its external scans, subject to its runtime record limit. Search paths, exact path remaps and the per-file voxel limit also apply to these scans. Set `ProjectOptions::max_external_rcp_runtime_records` to zero to disable linked RCP projects, or `load_external_rcs` to false to disable both RCP and RCS loading. For standalone readers, `RcpProjectOptions::max_runtime_records` bounds the number of records before opening external files.
 
+## Measurements and annotations
+
+用 `RcpAnnotationIndex index(project)` 为一个 `RcpProjectReader` 建立只读索引。`annotations()` 保留 `Measurements` 里的记录顺序，未知类型保留 XML 节点。`display()` 返回工程中的测量、注记和标签显示设置。`issues()` 记录异常字段及对应节点。多线程查询时共享同一索引，使用返回的指针、引用、字符串或数组视图期间请保留索引。
+
+Construct a read-only `RcpAnnotationIndex index(project)` from a `RcpProjectReader`. `annotations()` preserves the order of `Measurements` and retains XML nodes for unknown records. `display()` reports project settings for measurements, notes and tags. Check `issues()` for field diagnostics and XML nodes. Concurrent readers can share the index. Keep it alive while using borrowed data.
+
+```cpp
+#include <nwd/rcp_annotations.hpp>
+
+std::vector<nwd::Id> listed_annotations(const nwd::RcpAnnotationIndex& index,
+                                         nwd::Id saved_view) {
+    std::vector<nwd::Id> result;
+    const auto& list = index.visible_annotations(saved_view);
+    for (const auto& entry : list.entries) {
+        if (entry.target.status == nwd::RcpIdentityLinkStatus::unique)
+            result.push_back(entry.target.index);
+    }
+    return result;
+}
+```
+
+返回的编号指向 `index.annotations()`。可将同一工程的 `RcpSavedViewQuery` 直接传给 `visible_annotations()`。列表按原顺序保留重复项，`xml_node == nwd::none` 表示没有唯一的列表，`complete` 为假表示结构有误或有未解析的引用。显式列表不决定最终可见性。`find()` 以 Windows 字节顺序的 GUID 查找记录，兼容原文中的连字符与下划线。记录的 `GUID` 与 `AnnotationInfo.ID` 冲突或多条记录共用编号时，结果为 `ambiguous`。空 GUID 不参与匹配。
+
+The returned indices address `index.annotations()`. You can also pass a same-project `RcpSavedViewQuery` to `visible_annotations()`. Explicit entries retain order and duplicates. A missing or nonunique list has `xml_node == nwd::none`. Check `complete` for structural errors or unresolved references. The list alone does not establish final visibility. `find()` takes a GUID in Windows byte order. Both hyphenated and underscore-separated text are recognized. Conflicting `GUID` and `AnnotationInfo.ID` values or shared identities produce `ambiguous`. Nil GUIDs never match.
+
+- `related_3d` 和 `related_25d` 分别保留两个方向的引用。`navigator_25d()` 通过唯一 ID 关联 `views_25d()`，父组索引沿用工程的 `navigator_view_groups()`。扫描引用的 `match` 按运行时 GUID 查询，`shot` 独立匹配 `shots()` 的 ID。若匹配到采集记录，通过其 `voxel_tree_runtime_index` 查询对应扫描。
+- `related_3d` and `related_25d` preserve the two reference directions separately. `navigator_25d()` links to `views_25d()` by unique ID. Parent indices address `navigator_view_groups()`. A scan reference exposes a runtime GUID lookup in `match` and an independent shot ID lookup in `shot`. For a unique shot, follow its optional `voxel_tree_runtime_index` to the scan.
+- `picks` 分开提供原始坐标、嵌套端点、25D 坐标及角度。可读取圆柱端点拟合参数、正交捕捉、颜色及批注网格。`mesh` 保留顶点、法线与三角形槽位，使用前检查每项及索引范围。附件、标签和附加工程仅提供引用，索引不会打开外部路径。
+- `picks` separates coordinates, nested endpoints, 25D coordinates and angles. Cylinder fit data, orthogonal snaps, colors and markup meshes are available. Check optional slots and index ranges before using mesh vertices, normals or triangles. Attachments, tags and attached projects remain references. The index never opens their paths.
+- `rcp_saved_transform(document, node)` 接收 `tform` 节点，返回文件中保存的平移、行主序旋转和缩放。缺项留空，重复分量或无效数值抛出 `nwd::Error`。接口不自动套用变换或换算单位。
+- `rcp_saved_transform(document, node)` reads a `tform` node as stored translation, row-major rotation and scale. Missing components stay unset. Duplicate components and invalid values throw `nwd::Error`. Transforms and unit conversions are left to the caller.
+
 ## Point classifications
 
 `RcpClassificationIndex(project)` 读取工程分类定义，保留原顺序、XML 节点、名称、RGB 数值、可见及锁定标志。缺少的标志保持未知。重复编号可在 `definitions()` 和 `issues()` 中检查，`definition(id)` 返回首个有效编号匹配项。索引持有工程，请在使用返回的指针和字符串视图期间保留索引。

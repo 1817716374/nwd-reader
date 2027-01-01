@@ -217,6 +217,10 @@ Use `RcpSelectionFilter` from `<nwd/rcp_filters.hpp>` for per-scan point and box
 
 Use [`<nwd/rcp_regions.hpp>`](include/nwd/rcp_regions.hpp) to read region assignments, deletion status and their sources in batches by original RCS point index. Check region visibility separately or test points and boxes against a single operation tree. See [point region queries](docs/RCP.md#point-region-queries).
 
+[测量与批注](docs/RCP.md#measurements-and-annotations) 可从 RCP 保存视图查找测量点、注记、网格批注及关联的 25D 视图。支持读取扫描局部变换、附件 GUID 和附加工程路径。
+
+[Measurements and annotations](docs/RCP.md#measurements-and-annotations) link RCP saved views to picks, notes, markup meshes and related 25D records. Read local scan transforms, attachment GUIDs and attached project paths.
+
 [点云分类](docs/RCP.md#point-classifications) 支持按体素统计 RCS 点的分类编号，关联 RCP 分类定义、扫描列表和保存视图，并区分原始、分类和区域删除标志。
 
 [Point classifications](docs/RCP.md#point-classifications) count RCS class IDs by voxel, link RCP definitions, scan lists and saved views, and separate raw, class and region deletion flags.
