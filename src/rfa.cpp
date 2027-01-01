@@ -1,9 +1,11 @@
 #include "nwd/rfa.hpp"
 #include "nwd/rfa_properties.hpp"
+#include "nwd/rfa_storage.hpp"
 #include "nwd/rfa_assembly.hpp"
 #include "nwd/native_paths.hpp"
 #include "matrix4.hpp"
 #include <algorithm>
+#include <charconv>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -1067,8 +1069,6 @@ template <class Result> struct Projection {
     b.take(result.graph.objects.size(), sizeof(RfaObject));
     b.take(result.graph.values.size(), sizeof(RfaValue));
   }
-};
-struct PropertyReader : Projection<RfaProperties> {
   using K = RfaValue::Kind;
   const RfaClass &cls(const RfaObject &o) const {
     return f.classes.at(o.class_id);
@@ -1108,6 +1108,8 @@ struct PropertyReader : Projection<RfaProperties> {
     for (Id i = 0; i < v.count; i++)
       fn(nested(child(v, i)), i);
   }
+};
+struct PropertyReader : Projection<RfaProperties> {
   std::vector<Id> ids(const RfaObject &o, std::string_view name) {
     auto &v = value(o, name);
     check(v.kind == K::array, "expected RFA property IDs");
@@ -1567,6 +1569,392 @@ struct PropertyReader : Projection<RfaProperties> {
   }
 };
 } // namespace
+namespace {
+template <class Result, class Fn>
+std::optional<Result>
+storage_record(const RfaData &f, const Options &options, std::string_view path,
+               std::string_view type, Id version, Fn extract,
+               std::optional<RfaGuid> key = {}) {
+  check(f.globals.size() < none && f.globals.size() <= options.max_objects,
+        "RFA global index limit");
+  Id index = none;
+  for (Id i = 0; i < f.globals.size(); ++i) {
+    const auto stream = f.globals[i].stream;
+    check(stream < f.streams.size(), "RFA storage stream index");
+    if (f.streams[stream].path != path || f.globals[i].content_key != key)
+      continue;
+    check(index == none, "duplicate RFA global record");
+    index = i;
+  }
+  if (index == none)
+    return {};
+  Projection<Result> reader{f,
+                            f.globals[index].record,
+                            {},
+                            {options.max_objects, options.max_decoded_chunk}};
+  reader.read_graph(options);
+  reader.result.global = index;
+  const auto &root = reader.object(0);
+  const auto &schema = reader.cls(root);
+  check(schema.name == type && schema.version == version,
+        "unsupported RFA storage schema");
+  extract(reader, root);
+  return std::move(reader.result);
+}
+constexpr std::string_view revision_names[] = {
+    "m_previewStreamRevision",          "m_globalStreamRevision",
+    "m_historyStreamRevision",          "m_elemTableStreamRevision",
+    "m_contentDocumentsStreamRevision", "m_partitionTableStreamRevision",
+    "m_incrementTableStreamRevision",   "m_basicFileInfoStreamRevision",
+    "m_transmissionDataStreamRevision", "m_partAtomStreamRevision",
+    "m_projectXMLInfoStreamRevision"};
+bool revision_match(const RfaStorageIndex &index,
+                    const RfaIncrement &increment) {
+  for (size_t i = 0; i < index.revisions.size(); ++i)
+    if (index.revisions[i] != increment.revisions[i + (i >= 7)])
+      return false;
+  return true;
+}
+template <class Row, class T>
+Id unique_field(const std::vector<Row> &rows, const T &key,
+                T Row::*field) noexcept {
+  Id result = none;
+  if (rows.size() >= none)
+    return none;
+  for (Id i = 0; i < rows.size(); ++i) {
+    if (rows[i].*field != key)
+      continue;
+    if (result != none)
+      return none;
+    result = i;
+  }
+  return result;
+}
+} // namespace
+
+std::optional<RfaStorageIndex> rfa_storage_index(const RfaData &f,
+                                                 const Options &options) {
+  return storage_record<RfaStorageIndex>(
+      f, options, "Contents", "DocumentStorageIndexImpl", 29,
+      [&](Projection<RfaStorageIndex> &r, const RfaObject &o) {
+        auto &v = r.result;
+        auto inner = [&](const RfaObject &a, std::string_view name) {
+          return r.nested(r.value(a, name));
+        };
+        v.software = r.text(o, "m_softwareVersion");
+        v.owner = r.text(o, "m_ownerName");
+        v.version = r.get(o, "m_version");
+        v.worksharing_increment = r.get(o, "m_incrementWhenWorksharingEnabled");
+        v.max_backups = r.get(o, "m_maxBackups");
+        v.masters_max_backups = r.get(o, "m_mastersMaxBackups");
+        v.open_workset_default = r.get(o, "m_openWorksetDefault");
+        v.single_user = r.bit(o, "m_bSingleUser");
+        v.relativize_master_path = r.bit(o, "m_alwaysRelativizeMasterPath");
+        v.separate_files = r.bit(o, "m_dataInSeparateFiles");
+        v.permissions = r.ref(o, "m_oPermissions");
+        v.requests = r.ref(o, "m_oRequests");
+        auto loc = inner(o, "m_centralLocation");
+        auto path = inner(loc, "m_lastKnownModelPath");
+        v.central.server = r.text(path, "m_centralServerPath");
+        v.central.path = r.text(path, "m_path");
+        v.central.region = r.text(path, "m_region");
+        v.central.type = r.get(path, "m_type");
+        v.central.project = r.get<RfaGuid>(loc, "m_projectIdentity");
+        v.central.model = r.get<RfaGuid>(loc, "m_modelIdentity");
+        r.each(inner(o, "m_userTable"), "m_IDtoName",
+               [&](const RfaObject &a, Id) {
+                 r.push(v.users) = r.text(a, "m_name");
+               });
+        r.each(o, "m_checkoutRecords", [&](const RfaObject &a, Id) {
+          r.push(v.checkouts) = {r.get<RfaGuid>(a, "m_guid"),
+                                 r.get<uint16_t>(a, "m_userID"),
+                                 r.bit(a, "m_atRisk")};
+        });
+        auto revisions = inner(o, "m_streamRevisions");
+        check(r.cls(revisions).name == "NonelementStreamRevisions" &&
+                  r.cls(revisions).version == 7 &&
+                  revisions.count == std::size(revision_names),
+              "unknown RFA stream revisions");
+        for (Id i = 0; i < v.revisions.size(); i++)
+          v.revisions[i] = r.get(revisions, revision_names[i]);
+        if (!f.increment_table)
+          return;
+        auto matches = [&](const std::vector<RfaIncrement> &table,
+                           std::vector<Id> &rows) {
+          check(table.size() < none && table.size() <= options.max_objects,
+                "RFA increment lookup limit");
+          for (Id i = 0; i < table.size(); ++i)
+            if (revision_match(v, table[i]))
+              r.push(rows) = i;
+        };
+        matches(f.increment_table->increments, v.increments);
+        matches(f.increment_table->local, v.local);
+      });
+}
+std::optional<RfaPartitionTable> rfa_partition_table(const RfaData &f,
+                                                     const Options &options) {
+  return storage_record<RfaPartitionTable>(
+      f, options, "Global/PartitionTable", "PartitionTable", 9,
+      [](Projection<RfaPartitionTable> &r, const RfaObject &o) {
+        auto &v = r.result;
+        v.next_id = r.get(o, "m_nextPartitionId");
+        v.active_id = r.get(o, "m_activePartition");
+        v.known_episode_set = r.get(o, "m_knownEpisodeSetImplementation");
+        r.each(o, "m_set", [&](const RfaObject &a, Id) {
+          check(r.cls(a).name == "Partition" && r.cls(a).version == 25,
+                "unsupported RFA logical partition");
+          auto &p = r.push(v.partitions);
+          p.id = r.get(a, "m_id");
+          p.dependency = r.get(a, "m_dependentPartitionId");
+          p.type = r.get(a, "m_type");
+          p.guid = r.get<RfaGuid>(a, "m_PGuidValue");
+          p.created = r.get(a, "m_creationDate");
+          p.modified = r.get(a, "m_lastModificationDate");
+          p.deleted = r.bit(a, "m_deleted");
+          p.name = r.text(a, "m_name");
+        });
+      });
+}
+Id RfaPartitionTable::find(Id id) const noexcept {
+  return id == none ? none
+                    : unique_field(partitions, id, &RfaLogicalPartition::id);
+}
+Id RfaPartitionTable::find(const RfaGuid &guid) const noexcept {
+  return guid == RfaGuid{}
+             ? none
+             : unique_field(partitions, guid, &RfaLogicalPartition::guid);
+}
+Id RfaDocumentInfo::find_content(const RfaGuid &key) const noexcept {
+  return key == RfaGuid{} ? none
+                          : unique_field(contents, key, &RfaContentEntry::key);
+}
+std::optional<RfaDocumentInfo> rfa_document_info(const RfaData &f,
+                                                 std::optional<RfaGuid> key,
+                                                 const Options &options) {
+  return storage_record<RfaDocumentInfo>(
+      f, options, key ? "Global/ContentDocuments" : "Global/Latest",
+      "ADocument", 2662,
+      [&](Projection<RfaDocumentInfo> &r, const RfaObject &o) {
+        auto &v = r.result;
+        v.key = key;
+        v.owner_family = r.get(o, "m_ownerFamilyId");
+        v.containing_group = r.get(o, "m_ownerFamilyContainingGroupId");
+        auto branch = r.nested(r.value(o, "m_devBranchInfo"));
+        v.branch = r.get(branch, "m_devBranchId");
+        v.sync_version = r.get(branch, "m_syncVersion");
+        v.group_file = r.bit(o, "m_groupFile");
+        v.corrupt = r.bit(o, "m_corruptDocument");
+        v.core = r.bit(o, "m_bIsCoreDocument");
+        v.host_wire_id = r.value(o, "m_pHostDocument").wire_reference;
+        v.host = r.ref(o, "m_pHostDocument");
+        v.content_table = r.ref(o, "m_oContentTable");
+        v.style_settings = r.ref(o, "m_pStyleSettings");
+        v.history = r.ref(o, "m_pHistory");
+        v.partition_table = r.ref(o, "m_pPartitionTable");
+        v.element_table = r.ref(o, "m_elemTable");
+        r.each(o, "m_executedUpgrades", [&](const RfaObject &x, Id) {
+          r.push(v.upgrades) = r.get<RfaGuid>(x, "m_guid");
+        });
+        r.each(o, "m_storedByRevitBuild", [&](const RfaObject &x, Id) {
+          r.push(v.builds) = r.text(x, "m_str");
+        });
+        auto history = [&](const RfaObject &x, auto &entry) {
+          auto h = r.nested(r.value(x, "m_history"));
+          check(r.cls(h).name == "ElementHistory" && r.cls(h).version == 8,
+                "unsupported RFA element history");
+          entry.original = r.get(h, "m_originalElementId");
+          entry.created = r.get(h, "m_creationDate");
+          entry.modified = r.get(h, "m_lastModificationDate");
+          entry.user_modified = r.get(h, "m_lastUserModificationDate");
+        };
+        if (v.content_table != none) {
+          const auto &table = r.object(v.content_table);
+          check(r.cls(table).name == "ContentTable" &&
+                    r.cls(table).version == 1,
+                "unsupported RFA content table");
+          r.each(table, "m_ContentRecSet", [&](const RfaObject &x, Id) {
+            auto &row = r.push(v.contents);
+            row.key = r.get<RfaGuid>(x, "m_ContentKey");
+            row.author = r.text(x, "m_author");
+            history(x, row);
+            r.each(x, "m_EpisodeCounts", [&](const RfaObject &pair, Id) {
+              r.push(row.counts) = {r.get(pair, "first"),
+                                    r.get<int32_t>(pair, "second")};
+            });
+          });
+        }
+        if (v.element_table == none)
+          return;
+        const auto &table = r.object(v.element_table);
+        check(r.cls(table).name == "ElemTable" && r.cls(table).version == 9,
+              "unsupported RFA document element table");
+        v.expand_on_load = r.bit(table, "m_bExpandAllOnLoad");
+        auto source = r.ref(table, "m_pSource");
+        if (source != none)
+          v.last_id = r.get(r.object(source), "m_last");
+        auto rows = [&](std::string_view name, auto &target, bool active) {
+          r.each(table, name, [&](const RfaObject &x, Id) {
+            auto &e = r.push(target);
+            e.id = r.get(x, "m_id");
+            e.partition = r.get(x, "m_partitionId");
+            e.owner = active ? r.get(x, "m_OwningElementId") : none;
+            history(x, e);
+          });
+        };
+        rows("m_elemArr", v.elements, true);
+        rows("m_graveyardRecs", v.graveyard, false);
+      },
+      key);
+}
+std::vector<RfaContentLink> rfa_content_links(const RfaData &f, Id partition,
+                                              const Options &options) {
+  check(partition < f.partitions.size(), "RFA content partition index");
+  const auto &docs = f.partitions[partition].documents;
+  Budget budget{options.max_objects, options.max_decoded_chunk};
+  using Index = std::map<RfaGuid, RfaContentLink::Target>;
+  Index local, global;
+  auto add = [&](Index &index, const std::optional<RfaGuid> &key, Id pos) {
+    if (!key || *key == RfaGuid{})
+      return;
+    budget.bytes(sizeof(Index::value_type));
+    auto [it, inserted] =
+        index.try_emplace(*key, RfaContentLink::Target{pos, false});
+    if (!inserted)
+      it->second = {none, true};
+  };
+  budget.take(docs.size());
+  for (Id i = 0; i < docs.size(); ++i)
+    add(local, docs[i].content_key, i);
+  budget.take(f.globals.size());
+  for (Id i = 0; i < f.globals.size(); ++i) {
+    auto &g = f.globals[i];
+    check(g.stream < f.streams.size(), "RFA content stream index");
+    if (f.streams[g.stream].path == "Global/ContentDocuments")
+      add(global, g.content_key, i);
+  }
+  std::vector<RfaContentLink> result;
+  for (Id i = 0; i < docs.size(); ++i) {
+    auto &doc = docs[i];
+    budget.take(doc.elements.size());
+    for (Id j = 0; j < doc.elements.size(); ++j) {
+      auto &element = doc.elements[j];
+      check(element.class_id < f.classes.size(), "RFA content class index");
+      if (f.classes[element.class_id].name != "Family")
+        continue;
+      auto info = rfa_properties(f, element, options);
+      if (!info.family || !info.family->content_key)
+        continue;
+      budget.take(1, sizeof(RfaContentLink));
+      auto &e = result.emplace_back();
+      e.document = i;
+      e.element = j;
+      e.key = *info.family->content_key;
+      if (auto it = local.find(e.key); it != local.end())
+        e.local = it->second;
+      if (auto it = global.find(e.key); it != global.end())
+        e.global = it->second;
+    }
+  }
+  return result;
+}
+std::vector<RfaPartitionEvidence>
+rfa_partition_evidence(const RfaData &f, const RfaStorageIndex &index,
+                       const Options &options) {
+  Budget budget{options.max_objects, options.max_decoded_chunk};
+  std::vector<RfaPartitionEvidence> result;
+  budget.take(f.partitions.size(), sizeof(RfaPartitionEvidence));
+  result.reserve(f.partitions.size());
+  for (Id i = 0; i < f.partitions.size(); ++i) {
+    const auto &part = f.partitions[i];
+    check(part.stream < f.streams.size(), "RFA partition stream index");
+    auto &entry = result.emplace_back();
+    entry.partition = i;
+    entry.stream = part.stream;
+    budget.take(part.documents.size());
+    for (auto &doc : part.documents) {
+      check(doc.elements.size() < none, "RFA document size");
+      entry.elements += doc.elements.size();
+    }
+    std::string_view name = f.streams[part.stream].path;
+    constexpr std::string_view prefix = "Partitions/";
+    if (!name.starts_with(prefix))
+      continue;
+    name.remove_prefix(prefix.size());
+    if (name.empty() || (name.size() > 1 && name.front() == '0'))
+      continue;
+    Id n = none;
+    auto a = std::from_chars(name.data(), name.data() + name.size(), n);
+    if (a.ec != std::errc{} || a.ptr != name.data() + name.size() || n == none)
+      continue;
+    entry.suffix = n;
+    if (!f.increment_table)
+      continue;
+    auto compare = [&](const auto &table, std::optional<bool> &count,
+                       std::optional<bool> &match) {
+      if (n >= table.size())
+        return;
+      count = table[n].elements == entry.elements;
+      match = revision_match(index, table[n]);
+    };
+    compare(f.increment_table->increments, entry.increment_count_match,
+            entry.storage_match);
+    compare(f.increment_table->local, entry.local_count_match,
+            entry.local_storage_match);
+  }
+  return result;
+}
+std::vector<RfaElementComparison>
+rfa_compare_documents(const RfaDocument &a, const RfaDocument &b,
+                      const Options &options) {
+  check(a.content_key == b.content_key, "different RFA document keys");
+  auto validate = [&](const RfaDocument &d) {
+    check(d.elements.size() == d.by_id.size() && d.elements.size() < none &&
+              d.elements.size() <= options.max_objects,
+          "RFA document comparison limit");
+    Id previous = none;
+    for (Id i : d.by_id) {
+      check(i < d.elements.size(), "invalid RFA comparison index");
+      Id id = d.elements[i].id;
+      check(id != none && (previous == none || previous < id),
+            "ambiguous RFA comparison ID");
+      previous = id;
+    }
+  };
+  validate(a);
+  validate(b);
+  Budget budget{options.max_objects, options.max_decoded_chunk};
+  std::vector<RfaElementComparison> result;
+  const auto lower = std::max(a.by_id.size(), b.by_id.size());
+  check(lower <= budget.remaining / sizeof(RfaElementComparison),
+        "RFA comparison size limit");
+  result.reserve(lower);
+  size_t i = 0, j = 0;
+  while (i < a.by_id.size() || j < b.by_id.size()) {
+    Id x = i < a.by_id.size() ? a.elements[a.by_id[i]].id : none;
+    Id y = j < b.by_id.size() ? b.elements[b.by_id[j]].id : none;
+    budget.take(1, sizeof(RfaElementComparison));
+    auto &v = result.emplace_back();
+    v.id = std::min(x, y);
+    if (x <= y)
+      v.before = a.by_id[i++];
+    if (y <= x)
+      v.after = b.by_id[j++];
+    if (x == y)
+      for (size_t k = 0; k < 3; ++k) {
+        auto &left = a.elements[v.before].records[k].data;
+        auto &right = b.elements[v.after].records[k].data;
+        if (&left == &right)
+          v.equal[k] = true;
+        else if (left.size() != right.size())
+          v.equal[k] = false;
+        else {
+          budget.bytes(left.size());
+          v.equal[k] = left == right;
+        }
+      }
+  }
+  return result;
+}
 RfaProperties rfa_properties(const RfaData &f, const RfaElement &e,
                              const Options &options) {
   PropertyReader reader{

@@ -465,6 +465,49 @@ Field offsets are relative to the record. Keep it alive while using byte views. 
 
 `geometry` extracts selected fields including bounds, lines, arcs, ellipses and some instance transforms. Check `consumed` for the extent of this projection. `rfa_path_candidates(project, owner_node, path_index)` matches the NWF reference and entity ID against each partition's primary document. Callers must resolve revision and coordinate differences. Native RFA sources lack a converted NWC partition and leave the project incomplete.
 
+#### 族文档与分区 / Family documents and partitions
+
+用 [nwd/rfa_storage.hpp](include/nwd/rfa_storage.hpp) 按需读取存储索引、逻辑分区和文档。下例的 `partition` 是 `family.partitions` 的数组下标。逻辑分区 ID、物理流名中的数字和增量表行号各自独立。
+
+Use [nwd/rfa_storage.hpp](include/nwd/rfa_storage.hpp) to read storage, logical partitions and documents on demand. The example takes an index into `family.partitions`. Keep logical partition IDs, physical stream suffixes and increment table positions separate.
+
+```cpp
+#include <nwd/rfa_storage.hpp>
+
+void inspect_storage(const nwd::RfaData &family, nwd::Id partition) {
+    if (auto storage = nwd::rfa_storage_index(family)) {
+        auto evidence = nwd::rfa_partition_evidence(family, *storage);
+        // evidence.at(partition).storage_match is optional<bool>.
+    }
+    if (auto table = nwd::rfa_partition_table(family)) {
+        auto active = table->find(table->active_id);
+        if (active != nwd::none) {
+            const auto &logical = table->partitions.at(active);
+            // logical.guid can be compared with workset checkout GUIDs.
+            (void)logical;
+        }
+    }
+    auto host = nwd::rfa_document_info(family);
+    for (const auto &edge : nwd::rfa_content_links(family, partition)) {
+        if (!host || host->find_content(edge.key) == nwd::none) continue;
+        if (edge.global.index == nwd::none) continue;
+        auto nested = nwd::rfa_document_info(family, edge.key);
+        if (!nested || edge.local.index == nwd::none) continue;
+        const auto &doc = family.partitions.at(partition).documents.at(edge.local.index);
+        // Match nested->elements to doc.elements by saved ID within this document.
+        (void)doc;
+    }
+}
+```
+
+`rfa_content_links` 扫描指定分区内所有文档的族引用，保留每个来源。分别检查当前分区的文档下标和全局记录下标。缺失或重复的键返回 `none`，重复时 `ambiguous` 为真。可按内容键缓存嵌套文档信息。主文档元素表在 `family.elements`，嵌套表在 `nested->elements`。直接读取全局记录时，缺失返回 `nullopt`，重复记录或不支持的结构会抛出 `nwd::Error`。
+
+`rfa_content_links` scans family references in every document of the specified partition, preserving each source. Check the local document and global record indices independently. Missing and duplicate keys return `none`, with `ambiguous` set for duplicates. Cache nested metadata by content key. The primary element table is in `family.elements` and embedded rows are in `nested->elements`. Direct global reads return `nullopt` for missing records and throw `nwd::Error` for duplicates or unsupported layouts.
+
+`rfa_partition_evidence` 按流名中的十进制编号分别检查两张增量表的元素总数和 11 个修订字段。无法比较时返回空值。调用 `rfa_compare_documents(a, b)` 可按元素 ID 比较两个主文档或内容键相同的嵌套文档。`equal[0..2]` 依次表示头部、正文和图形记录的字节是否相同，任一侧缺失时为空。库不会自动选定或合并修订。
+
+`rfa_partition_evidence` tests the decimal stream suffix against both increment tables, comparing total element counts and eleven revision fields independently. Unavailable comparisons stay empty. Use `rfa_compare_documents(a, b)` on two primary documents or nested documents with the same key. Results align elements by ID. Each entry in `equal[0..2]` reports byte equality for the header, body or graphics record, respectively, and is empty if either side is missing. The library leaves revision selection and merging to the caller.
+
 #### 族图形与保存历史 / Family graphics and save history
 
 `rfa_topology(family, element)` 按需读取图形记录。它保留对象图，并提取组、显示条件、实例放置、实体、面、环、边、曲面、轮廓曲线、填充、点、折线和位图记录。对象引用指向 `graph.objects`，通过 `by_object` 的类型和索引访问对应数组。空引用为 `nwd::none`。实例的 `symbol` 是所在文档的元素编号。重复放置保留各自的变换，可按文档和符号编号共享符号几何。
