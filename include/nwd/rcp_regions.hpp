@@ -1,5 +1,6 @@
 #pragma once
 #include "rcp_filters.hpp"
+#include "rcs_spatial.hpp"
 
 namespace nwd {
 struct RcpRegionOptions {
@@ -57,6 +58,8 @@ struct RcpPointRegion {
 };
 
 class RcpRegionQuery {
+  friend class RcpRegionHierarchy;
+  friend class RcpRegionVoxel;
   struct Impl;
   std::shared_ptr<const Impl> impl_;
 
@@ -103,12 +106,14 @@ public:
                        std::optional<uint8_t> voxel_code = {}) const;
 };
 class RcpRegionVoxel {
+  friend class RcpRegionHierarchy;
   friend class RcpRegionScan;
   RcpRegionScan scan_;
   Id voxel_;
   uint32_t count_;
   RcpRegionInput inherited_;
   std::shared_ptr<const RcpPointLayers> layers_;
+  std::shared_ptr<const std::vector<Id>> candidates_;
   RcpRegionVoxel(const RcpRegionScan &, Id, RcpRegionInput);
   RcpPointRegion region_at(Id, RcpSelectionPoint) const;
 
@@ -120,5 +125,39 @@ public:
   // Writes one result per point in the supplied range. Reuse a small buffer
   // for large voxels. Inherited and cached hits skip raw point decoding.
   void regions(Id first, std::span<RcpPointRegion> output) const;
+};
+
+// Explicit reconstruction of the scan and voxel passes. The full mode
+// revisits all active layers at each level. The refined mode passes only
+// partial user layers down to the next level.
+enum class RcpRegionMode { full, refined };
+struct RcpRegionBounds {
+  RcpSelectionPoint minimum{}, maximum{};
+};
+struct RcpRegionDecision {
+  enum class Status { assigned, partial, unknown };
+  Status status = Status::unknown;
+  RcpRegionBounds bounds{};
+  RcpPointRegion region;
+  RcpFilterResult deletion = RcpFilterResult::unknown;
+  bool intersected = false;
+};
+class RcpRegionHierarchy {
+  struct Impl;
+  std::shared_ptr<const Impl> impl_;
+
+public:
+  RcpRegionHierarchy(const RcpRegionScan &, RcpRegionMode,
+                     uint64_t max_voxels = 1000000);
+  const RcpRegionScan &scan() const noexcept;
+  const RcpRegionDecision &scan_decision() const noexcept;
+  // The effective decision includes any scan-wide assignment.
+  RcpRegionDecision decision(Id descriptor) const;
+  RcpRegionVoxel voxel(Id descriptor) const;
+  // Borrowed flags in original descriptor order, for rcs_voxel_order and
+  // NwfScanRegions. Unresolved box tests prevent export.
+  bool complete() const noexcept;
+  RcsRegions regions() const &;
+  RcsRegions regions() const && = delete;
 };
 } // namespace nwd

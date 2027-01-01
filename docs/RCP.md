@@ -153,6 +153,32 @@ std::array<uint64_t, 3> count_regions(const nwd::RcpRegionScan& scan,
 
 For points already in selection coordinates use `RcpRegionQuery(index, runtime)`. Query a single entry of `index.trees` with `RcpOperationFilter(index, tree, runtime)` and its `point(p)` or `box(lo, hi)` methods. Omit the runtime to skip scan tests. Composite point queries check parent scan membership by default. Set `RcpRegionOptions::check_composite_scan` to false to check leaves alone. Box queries check scans at the leaves. Empty trees return `outside`. Unresolved branches retain diagnostics even when another branch determines the result. Construction bounds nesting, instruction count and aggregate octree data.
 
+### Scan and voxel assignments / 扫描与体素区域
+
+整块归类时，用 `RcpRegionHierarchy` 先判断扫描，再判断仍需细分的体素。选择 `RcpRegionMode::full` 会在各级重查全部活动用户图层，`refined` 只向下传递部分相交的用户图层。两种模式都先检查删除树。整块删除返回 61，否则第一个完全覆盖的活动图层胜出，即使之前有部分相交的删除或图层。重叠时，`levels.voxel(i)` 的继承结果可能与直接调用 `scan.voxel(i)` 逐点判断不同。
+
+Use `RcpRegionHierarchy` for whole-scan assignments followed by voxel tests where needed. `RcpRegionMode::full` tests all active user layers at each level. The `refined` mode passes only partially overlapping user layers to the next level. Both test deletion first. Full deletion yields 61. Otherwise the first layer covering the entire box wins, even after a partial deletion or partial layer hit. For overlapping edits, inherited results from `levels.voxel(i)` can differ from evaluating individual points with `scan.voxel(i)`.
+
+```cpp
+#include <nwd/rcp_regions.hpp>
+
+nwd::RcsVoxelOrder grouped_voxels(const nwd::RcpRegionScan& scan,
+                                   nwd::RcpRegionMode mode) {
+    nwd::RcpRegionHierarchy levels(scan, mode);
+    if (!levels.complete())
+        throw nwd::Error("Unresolved region assignment");
+    return nwd::rcs_voxel_order(scan.reader().index(), levels.regions());
+}
+```
+
+- `scan_decision()` 和 `decision(i)` 返回扫描和原始描述符的有效判断。体素继承扫描结果时返回扫描包围盒。扫描取文件头的 `secondary_bounds`，体素取 `primary_bounds`。变换八角点后，若两盒有正体积交集，体素使用交集并标记 `intersected`。
+- `assigned` 表示整块已归类，0 是默认区域。`partial` 表示需继续细分，导出值为 -1。`unknown` 表示无法判定，例如扫描命中层的数组序号与 `Index` 不一致。此时 `complete()` 为假，`regions()` 抛出异常。仍可用 `voxel(i)` 查询缓存或逐点结果。
+- `regions()` 借用分层对象的数据。向 `nwf_native_paths()` 传递 `NwfScanRegions{node, runtime, levels.regions()}` 时保持该对象有效，并分别指定每次引用。分层查询不推断当前视图的裁剪和编辑缓存是否过期。
+
+- `scan_decision()` and `decision(i)` report effective assignments for the scan and original descriptor. A scan-wide result includes the scan box. Scan bounds come from the header's `secondary_bounds`, voxel bounds from `primary_bounds`. After transforming all eight corners of each box, a positive-volume intersection replaces the voxel box and sets `intersected`.
+- `assigned` covers the entire box. Code 0 denotes the default region. `partial` requires finer tests and exports as -1. An `unknown` result, such as a scan layer ordinal conflicting with its `Index`, makes `complete()` false and `regions()` throw. Use `voxel(i)` for cached or individual point results in unresolved boxes.
+- `regions()` borrows storage from the hierarchy. Keep it alive when passing `NwfScanRegions{node, runtime, levels.regions()}` to `nwf_native_paths()`. Specify each occurrence separately. The hierarchy does not infer current view clipping or cache freshness after edits.
+
 ## Selection geometry
 
 `RcpSelectionGeometry` 接收 `index.selections` 的下标，支持矩形、套索、圆柱、平面、多平面、八叉树和球组。构造一次后可在多个线程中只读调用 `point(p)` 和 `box(lo, hi)`。对象持有解码后的数据，返回的指针和视图依赖该数据的生命周期。组合选择需通过 `parent` 逐项访问子选择。

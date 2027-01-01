@@ -1,5 +1,4 @@
 #include "nwd/rcp_regions.hpp"
-#include "nwd/rcs_spatial.hpp"
 #include "rcp_geometry_internal.hpp"
 #include <algorithm>
 
@@ -13,6 +12,15 @@ using Op = RcpOperationNode::Operation;
 using Link = RcpIdentityLinkStatus;
 using Source = RcpPointRegion::Source;
 constexpr unsigned slots = 512;
+static P registered_position(const std::array<double, 16> &matrix,
+                             P p) noexcept {
+  const auto &[x, y, z] = p;
+  P result;
+  for (unsigned i = 0; i < 3; ++i)
+    result[i] =
+        matrix[i] * x + matrix[i + 4] * y + matrix[i + 8] * z + matrix[i + 12];
+  return result;
+}
 struct Program {
   enum class Action { literal, test, combine, skip, gate };
   struct Instruction {
@@ -256,7 +264,7 @@ R RcpOperationFilter::box(P a, P b) const noexcept {
 }
 struct RcpRegionQuery::Impl {
   struct Entry {
-    Id layer = none, tree = none;
+    Id layer = none, tree = none, ordinal = none;
     std::optional<uint8_t> code;
     std::optional<bool> visible, removed;
     Program program;
@@ -323,6 +331,7 @@ struct RcpRegionQuery::Impl {
     else if (deletion != none)
       erase = compiler.compile(deletion);
     bool has_default = false;
+    Id ordinal = 0;
     for (Id i = 0; i < layers.size(); ++i) {
       const auto &l = layers[i];
       if (l.default_layer) {
@@ -332,11 +341,13 @@ struct RcpRegionQuery::Impl {
         default_visible = flag(l.visible);
         continue;
       }
+      ++ordinal;
       auto removed = flag(l.removed);
       if (removed == true)
         continue;
       auto &e = users.emplace_back();
       e.layer = i;
+      e.ordinal = ordinal;
       e.tree = trees[i];
       e.removed = removed;
       e.visible = flag(l.visible);
@@ -365,7 +376,9 @@ struct RcpRegionQuery::Impl {
             code == 61 ? RcpLayerLink{Link::no_match, none} : links[code],
             tree};
   }
-  RcpPointRegion point(P p, RcpRegionInput in) const noexcept {
+  RcpPointRegion
+  point(P p, RcpRegionInput in,
+        const std::vector<Id> *candidates = nullptr) const noexcept {
     if (in.scan)
       return resolve(Source::scan, *in.scan);
     if (in.voxel)
@@ -381,7 +394,9 @@ struct RcpRegionQuery::Impl {
       return resolve(Source::deletion_tree, 61, deletion);
     if (ambiguous_layers)
       return {};
-    for (const auto &e : users) {
+    auto n = candidates ? candidates->size() : users.size();
+    for (size_t i = 0; i < n; ++i) {
+      const auto &e = users[candidates ? (*candidates)[i] : i];
       auto hit = e.program.run<false>(p);
       if (hit == R::outside)
         continue;
@@ -465,12 +480,7 @@ struct RcpRegionScan::Impl {
                 : open_rcp_layer_cache(idx.project, node, file, limits);
   }
   P position(const RcsRawPoint &raw) const noexcept {
-    const auto &[x, y, z] = raw.position;
-    P result;
-    for (unsigned i = 0; i < 3; ++i)
-      result[i] = matrix[i] * x + matrix[i + 4] * y + matrix[i + 8] * z +
-                  matrix[i + 12];
-    return result;
+    return registered_position(matrix, raw.position);
   }
 };
 RcpRegionScan::RcpRegionScan(const RcpSelectionIndex &idx, Id runtime,
@@ -511,7 +521,7 @@ RcpPointRegion RcpRegionVoxel::region_at(Id i, P position) const {
   auto input = inherited_;
   if (layers_)
     input.cached = layers_->layer(i);
-  return scan_.query().point(position, input);
+  return scan_.query().impl_->point(position, input, candidates_.get());
 }
 RcpRegionPoint RcpRegionVoxel::point(Id i) const {
   auto raw = scan_.reader().point(voxel_, i);
@@ -534,8 +544,181 @@ void RcpRegionVoxel::regions(Id first, std::span<RcpPointRegion> output) const {
         continue;
       }
     }
-    result =
-        query.point(scan_.impl_->position(scan_.reader().point(voxel_, i)));
+    result = query.impl_->point(
+        scan_.impl_->position(scan_.reader().point(voxel_, i)), {},
+        candidates_.get());
   }
+}
+
+namespace {
+using Bounds = RcpRegionBounds;
+using Decision = RcpRegionDecision;
+using Status = Decision::Status;
+std::optional<Bounds> transformed_bounds(const std::array<double, 16> &m,
+                                         const std::array<double, 6> &box) {
+  if (!valid_box({box[0], box[1], box[2]}, {box[3], box[4], box[5]}))
+    return {};
+  Bounds b;
+  for (unsigned i = 0; i < 8; ++i) {
+    P p = registered_position(
+        m, {box[i & 1 ? 3 : 0], box[i & 2 ? 4 : 1], box[i & 4 ? 5 : 2]});
+    if (!valid_point(p))
+      return {};
+    if (!i)
+      b.minimum = b.maximum = p;
+    else
+      for (unsigned k = 0; k < 3; ++k) {
+        b.minimum[k] = std::min(b.minimum[k], p[k]);
+        b.maximum[k] = std::max(b.maximum[k], p[k]);
+      }
+  }
+  return b;
+}
+bool intersect_bounds(Bounds &voxel, const Bounds &scan) {
+  Bounds clipped;
+  for (unsigned k = 0; k < 3; ++k) {
+    if (voxel.maximum[k] <= scan.minimum[k] ||
+        scan.maximum[k] <= voxel.minimum[k])
+      return false;
+    clipped.minimum[k] = std::max(voxel.minimum[k], scan.minimum[k]);
+    clipped.maximum[k] = std::min(voxel.maximum[k], scan.maximum[k]);
+  }
+  voxel = clipped;
+  return true;
+}
+} // namespace
+struct RcpRegionHierarchy::Impl {
+  RcpRegionScan scan;
+  RcpRegionMode mode;
+  Decision whole;
+  std::vector<Id> partial;
+  std::vector<int16_t> flags;
+  bool known = false;
+
+  Decision classify(Bounds b, bool top, std::vector<Id> *next) const {
+    Decision d;
+    d.bounds = b;
+    const auto &q = *scan.query().impl_;
+    if (q.ambiguous_deletion)
+      return d;
+    d.deletion = q.erase.run<true>(b.minimum, b.maximum);
+    if (d.deletion == R::unknown)
+      return d;
+    auto src = top ? Source::scan : Source::voxel;
+    if (d.deletion == R::inside) {
+      d.status = Status::assigned;
+      d.region = q.resolve(src, 61, q.deletion);
+      return d;
+    }
+    if (q.ambiguous_layers)
+      return d;
+    bool mixed = d.deletion == R::partial;
+    bool subset = !top && mode == RcpRegionMode::refined;
+    size_t count = subset ? partial.size() : q.users.size();
+    for (size_t j = 0; j < count; ++j) {
+      auto i = subset ? partial[j] : static_cast<Id>(j);
+      const auto &e = q.users[i];
+      auto test = e.program.run<true>(b.minimum, b.maximum);
+      if (test == R::outside)
+        continue;
+      if (test == R::unknown || !e.removed || !e.code)
+        return d;
+      if (test == R::inside) {
+        // The first covering layer terminates this pass even after a partial
+        // test. The scan pass writes the array ordinal, the voxel pass Index.
+        if (top && (e.ordinal != *e.code))
+          return d;
+        d.region = {src, e.code, {Link::unique, e.layer}, e.tree};
+        d.status = Status::assigned;
+        return d;
+      }
+      mixed = true;
+      if (next)
+        next->push_back(i);
+    }
+    if (mixed)
+      d.status = Status::partial;
+    else {
+      d.region = q.resolve(src, 0);
+      d.status = Status::assigned;
+    }
+    return d;
+  }
+
+  Decision at(Id id, std::vector<Id> *candidates = nullptr) const {
+    const auto &v = scan.reader().index().voxels;
+    require(id < v.size(), "invalid RCP hierarchy descriptor");
+    if (whole.status != Status::partial)
+      return whole;
+    auto b = transformed_bounds(scan.matrix(), v[id].primary_bounds);
+    if (!b)
+      return {};
+    bool clipped = intersect_bounds(*b, whole.bounds);
+    auto d = classify(*b, false, candidates);
+    d.intersected = clipped;
+    return d;
+  }
+
+  Impl(const RcpRegionScan &source, RcpRegionMode policy, uint64_t max_voxels)
+      : scan(source), mode(policy) {
+    const auto &file = scan.reader().index();
+    require(mode == RcpRegionMode::full || mode == RcpRegionMode::refined,
+            "invalid RCP region mode");
+    require(file.voxels.size() <= max_voxels && file.voxels.size() < none,
+            "RCP region voxel limit");
+    auto b = transformed_bounds(scan.matrix(), file.header.secondary_bounds);
+    if (!b)
+      return;
+    whole =
+        classify(*b, true, mode == RcpRegionMode::refined ? &partial : nullptr);
+    if (whole.status == Status::unknown)
+      return;
+    known = true;
+    if (whole.status == Status::assigned)
+      return;
+    flags.resize(file.voxels.size(), -1);
+    for (Id id = 0; id < flags.size(); ++id) {
+      auto d = at(id);
+      if (d.status == Status::unknown)
+        known = false;
+      else if (d.region.code)
+        flags[id] = *d.region.code;
+    }
+  }
+};
+RcpRegionHierarchy::RcpRegionHierarchy(const RcpRegionScan &s, RcpRegionMode m,
+                                       uint64_t max_voxels)
+    : impl_(std::make_shared<Impl>(s, m, max_voxels)) {}
+const RcpRegionScan &RcpRegionHierarchy::scan() const noexcept {
+  return impl_->scan;
+}
+const Decision &RcpRegionHierarchy::scan_decision() const noexcept {
+  return impl_->whole;
+}
+Decision RcpRegionHierarchy::decision(Id id) const { return impl_->at(id); }
+RcpRegionVoxel RcpRegionHierarchy::voxel(Id id) const {
+  const auto &h = *impl_;
+  require(id < h.scan.reader().index().voxels.size(),
+          "invalid RCP hierarchy descriptor");
+  if (h.whole.status == Status::assigned)
+    return h.scan.voxel(id, h.whole.region.code);
+  if (h.whole.status == Status::unknown)
+    return h.scan.voxel(id);
+  if (h.flags[id] >= 0)
+    return h.scan.voxel(id, {}, static_cast<uint8_t>(h.flags[id]));
+  auto voxel = h.scan.voxel(id);
+  if (h.mode == RcpRegionMode::refined) {
+    auto ids = std::make_shared<std::vector<Id>>();
+    if (h.at(id, ids.get()).status == Status::partial)
+      voxel.candidates_ = std::move(ids);
+  }
+  return voxel;
+}
+bool RcpRegionHierarchy::complete() const noexcept { return impl_->known; }
+RcsRegions RcpRegionHierarchy::regions() const & {
+  require(complete(), "unresolved RCP region bounds or filters");
+  if (impl_->whole.region.code)
+    return {*impl_->whole.region.code, {}};
+  return {-1, impl_->flags};
 }
 } // namespace nwd
