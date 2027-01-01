@@ -790,6 +790,49 @@ Each fragment’s `triangles` follow the triples returned by `triangle_indices`.
 | `planar` | 平面与圆角共边，平面有共享顶点槽的相邻网格支持 / Shared edge samples and connected vertex slots favor the plane over a tangent fillet |
 | `ambiguous`, `unmatched`, `degenerate` | 多解、无匹配或退化，`face` 保持为 `none` / Multiple matches, no match or collapsed triangle. The face stays `none` |
 
+#### 族材质与外观覆盖 / Family materials and appearance overrides
+
+`rfa_material_map` 按需核对同一对项目和合并场景。按 `group.matches` 的下标与 `base.instances` 配对，保留同组内不同片段的外观。原生材质与外观元素分别保存，多个材质可以共享一个外观。单独读取族文件时，可把 `RfaMaterial::appearance` 传给 `rfa_appearance_link`，检查返回状态后再访问元素。
+
+Call `rfa_material_map` on the same project and merged scene. Pair `group.matches` with `base.instances` by position to preserve different fragment appearances within a group. Native material and appearance elements are stored separately. Several materials can share an appearance. For a standalone family, pass `RfaMaterial::appearance` to `rfa_appearance_link` and check its status before accessing the element.
+
+```cpp
+#include <nwd/rfa_materials.hpp>
+
+void inspect_materials(const nwd::Project& project, nwd::Id node,
+                       const nwd::Scene& merged, nwd::Id model) {
+    auto map = nwd::rfa_material_map(project, node, merged, model);
+    for (const auto& group : map.groups) {
+        const auto& base = map.conversion.groups.at(group.group);
+        for (std::size_t i = 0; i < group.matches.size(); ++i) {
+            auto instance = base.instances.at(i);
+            const auto& match = map.matches.at(group.matches[i]);
+            const auto& source = map.sources.at(match.source);
+            const auto& native = map.records.at(source.record).properties;
+            (void)instance;
+            (void)native;
+            if (match.converted_asset == nwd::none)
+                continue;
+            const auto& values = map.assets.at(match.converted_asset).values;
+            for (const auto& uri : values.graph.description.uris) {
+                if (uri.thumbnail)
+                    continue;
+                auto mapping = nwd::texture_mapping(values, uri.owner);
+                (void)mapping;
+            }
+        }
+    }
+}
+```
+
+`match` 中的可选布尔值分别报告环境色、漫反射色、光泽度、透明度和外观显示名是否一致。无值表示无法比较。资产关联使用唯一根节点的显示名，存在显式属性时还核对架构。子节点通过属性名、单一连接和架构匹配。每个关联的 `fields` 只列出双方名称唯一且相同的参数。`equal` 区分相等、不等和无法比较，已知长度单位统一换算为米。版本 GUID 可能随转换变化。检查 `values.graph` 中的连接、启用路径和文件候选。缩略图、纹理引用和可用纹理文件应分别处理。
+
+The optional comparison fields report ambient color, diffuse color, shininess, transparency and appearance display name independently. An empty value means unavailable. Asset matching checks the single root’s display name and, for explicit properties, its schema. Child links use the property name, a single connection and the child schema. Each binding lists `fields` with a unique matching name on both sides. The optional `equal` flag distinguishes equal, different and incomparable values. Known lengths are compared in meters. Version GUIDs can change on conversion. Check connections, enabled paths and file candidates in `values.graph`. Thumbnail entries and texture references do not guarantee usable texture files.
+
+开启 `bind_native_rfa_paths` 后，全局路径表上的族外观选择可通过 `NwfAppearanceBinding::rfa_target` 查询。每组的 `layers` 保留直接所属 NWF 中的选择顺序，`action` 报告最后一次快照中的重置、默认值或选择结果。`group.appearance` 属于该 NWF 的 `appearance_values`，与合并模型中的 `match.appearance` 分开。请检查 `map.unresolved`。外层项目和动画覆盖不在此接口内。
+
+Enable `bind_native_rfa_paths` for family appearance selections in the global path map. Use `NwfAppearanceBinding::rfa_target` for a native binding. Each group retains direct owner selections in `layers` and reports the last snapshot’s action, including resets. Look up `group.appearance` in the owning NWF’s `appearance_values` and `match.appearance` in the merged model. Check `map.unresolved` before relying on a selection. Enclosing projects and animation overrides are outside this query.
+
 ### FBX 几何与引用 / FBX geometry and references
 
 包含 [nwd/fbx.hpp](include/nwd/fbx.hpp) 后，可直接构造 `nwd::FbxData(file, options)`，也可从 `load_project()` 返回的 `ProjectSource::fbx` 读取。NWF 的多次引用共享同一文件的 FBX 数据，各自保留引用节点。优先级仍遵循工程的重映射和 NWC 缓存规则。`resolve_external_geometry = false` 会关闭 NWF 中直接引用的 FBX 加载。原生 FBX 源的 `scene` 和 `nwf` 均为空，文件版本见 `fbx->version`。字符串和数组视图要求源对象保持存活。

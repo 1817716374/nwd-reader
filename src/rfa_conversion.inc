@@ -173,6 +173,21 @@ struct ConversionRoot {
   std::map<Id, ConversionStyles> styles;
   bool consistent = false;
 };
+struct SourceMaterial {
+  Id element = none;
+  std::u16string name;
+  std::unique_ptr<RfaProperties> properties;
+};
+RfaProperties read_material_record(const RfaData &data, const RfaElement &e,
+                                   Budget &budget) {
+  PropertyReader reader{{data, e.records[1], {}, budget}};
+  reader.read_graph();
+  check(reader.result.graph.objects.front().class_id == e.class_id,
+        "RFA material class mismatch");
+  reader.project(e.id);
+  budget = reader.b;
+  return std::move(reader.result);
+}
 struct ConversionContext {
   const RfaData &data;
   const Model &m;
@@ -183,7 +198,8 @@ struct ConversionContext {
   Budget &budget;
   const RfaDocument &doc;
   std::map<Id, ConversionRoot> roots;
-  std::map<Id, std::u16string> materials;
+  std::map<Id, SourceMaterial> materials;
+  bool retain_materials = false;
 
   bool guid_equal(Id path, const RfaGuid &expected) const {
     auto g = guids.resolve(out.model, path);
@@ -234,9 +250,10 @@ struct ConversionContext {
   }
   const std::u16string &material_name(Id id) {
     if (auto it = materials.find(id); it != materials.end())
-      return it->second;
-    budget.take(1, 128);
-    auto &name = materials[id];
+      return it->second.name;
+    budget.take(1, sizeof(SourceMaterial) + 64);
+    auto &entry = materials[id];
+    auto &name = entry.name;
     auto link = rfa_material_link(data, 0, 0, id);
     if (link.status != RfaMaterialLink::Status::resolved)
       return name;
@@ -245,14 +262,18 @@ struct ConversionContext {
     if (!equal_definitions(data, material, budget))
       return name;
     const auto &e = doc.elements.at(link.element);
-    PropertyReader reader{{data, e.records[1], {}, budget}};
-    reader.read_graph();
-    check(reader.result.graph.objects.front().class_id == e.class_id,
-          "RFA material class mismatch");
-    reader.project(e.id);
-    budget = reader.b;
-    if (reader.result.material)
-      name = std::move(reader.result.material->name);
+    auto properties = read_material_record(data, e, budget);
+    if (properties.material) {
+      if (retain_materials) {
+        budget.bytes(properties.material->name.size() * sizeof(char16_t));
+        name = properties.material->name;
+        entry.element = link.element;
+        budget.bytes(sizeof(RfaProperties));
+        entry.properties =
+            std::make_unique<RfaProperties>(std::move(properties));
+      } else
+        name = std::move(properties.material->name);
+    }
     return name;
   }
   ConversionStatus identify(RfaConversionGroup &g) {
@@ -424,10 +445,12 @@ struct ConversionContext {
 };
 } // namespace
 
+#include "rfa_materials.inc"
 static RfaConversion convert_family(const Project &project, Id node,
                                     const Scene &merged, Id model,
                                     const Options &options,
-                                    std::vector<RfaFragmentFaces> *fragments) {
+                                    std::vector<RfaFragmentFaces> *fragments,
+                                    RfaMaterialMap *materials = nullptr) {
   using namespace detail::matrix4;
   using S = RfaConversion::Status;
   RfaConversion out;
@@ -489,8 +512,11 @@ static RfaConversion convert_family(const Project &project, Id node,
       *data, m,   index,  guids,
       boxes, out, budget, data->partitions.front().documents.front(),
       {},    {}};
+  context.retain_materials = materials != nullptr;
   context.saved_links(project, *owner, meters);
   context.groups();
+  if (materials)
+    collect_materials(context, project, child.parent, *owner, *materials);
   if (fragments) {
     attribution::Jobs jobs;
     for (Id i = 0; i < out.groups.size(); ++i) {
@@ -539,5 +565,14 @@ RfaTriangleMap rfa_triangle_map(const Project &project, Id node,
   RfaTriangleMap result;
   result.conversion =
       convert_family(project, node, merged, model, options, &result.fragments);
+  return result;
+}
+
+RfaMaterialMap rfa_material_map(const Project &project, Id node,
+                                const Scene &merged, Id model,
+                                const Options &options) {
+  RfaMaterialMap result;
+  result.conversion =
+      convert_family(project, node, merged, model, options, nullptr, &result);
   return result;
 }

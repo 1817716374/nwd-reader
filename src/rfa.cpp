@@ -6,6 +6,7 @@
 #include "matrix4.hpp"
 #include "rfa_paths.hpp"
 #include "nwd/rfa_conversion.hpp"
+#include "nwd/rfa_materials.hpp"
 #include "grid_project.hpp"
 #include "logical_box.hpp"
 #include <numbers>
@@ -2032,6 +2033,10 @@ RfaElementLink element_link(const RfaData &f, Id partition, Id document, Id id,
 RfaMaterialLink rfa_material_link(const RfaData &f, Id partition, Id document,
                                   Id id) {
   return element_link(f, partition, document, id, "MaterialElem");
+}
+RfaElementLink rfa_appearance_link(const RfaData &f, Id partition, Id document,
+                                   Id id) {
+  return element_link(f, partition, document, id, "AppearanceAssetElem");
 }
 RfaElementLink rfa_style_link(const RfaData &f, Id partition, Id document,
                               Id id) {

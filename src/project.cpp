@@ -3618,6 +3618,13 @@ class Loader {
         if (id == 0) {
           b.node = owner;
           b.project_root = true;
+        } else if (!set && id < families.size() && families[id] != none) {
+          // A direct family has no converted Model in this project.
+          // Keep this occurrence separate from the ordinary fragment stack.
+          b.status = ProductBindingStatus::native_rfa;
+          b.rfa_target = families[id];
+          b.node = out.rfa_targets.at(b.rfa_target).node;
+          continue;
         } else if (b.multiple_paths || locations.size() == 1) {
           b.node = locations.front().first;
           if (!b.multiple_paths)

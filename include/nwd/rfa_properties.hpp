@@ -207,6 +207,9 @@ struct RfaMaterialLink {
   Id id = none, document = none, element = none;
 };
 using RfaElementLink = RfaMaterialLink;
+// Resolve a material's appearance ID using the same document scope.
+RfaElementLink rfa_appearance_link(const RfaData &, Id partition, Id document,
+                                   Id appearance);
 RfaElementLink rfa_style_link(const RfaData &, Id partition, Id document,
                               Id style);
 RfaElementLink rfa_category_link(const RfaData &, Id partition, Id document,

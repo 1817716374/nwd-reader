@@ -5731,6 +5731,7 @@ struct NwfAppearanceBinding {
   // Resolved split: node identifies the occurrence, path stays none.
   // Read every source path from appearance_candidates[candidate].related_paths.
   bool multiple_paths = false;
+  Id rfa_target = none; // Project::rfa_targets for status native_rfa
 };
 // The block selects the namespace. With a SavedItems::embedded_path_map(),
 // path_link is the local map ID, including signed null markers. For a pre-3
