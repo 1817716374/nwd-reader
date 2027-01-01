@@ -1354,6 +1354,35 @@ For type 71 (wire version 23 onwards), `metadata_geometry_result(object)` return
 
 In inline partitions, types 62, 80 and 81 combine a reference and an anonymous triangle strip, point set or line strip. `Object::type` retains the original type. The reference and primitive entries in the geometry arena have the same `owner`. The primitive has no separate object ID, so `inline_geometry` is `nwd::none`. Use `model.geometry_references[instance.geometry_reference].geometry` to find the shared geometry. Its projected type is 94, 96 or 95 respectively. Cache node 87 retains its identity with an empty body.
 
+**几何校验与跨文件法线查询 / Geometry checksums and cross-file normal lookup**
+
+`geometry_checksums(scene, model_id)` 按 `geometry_references` 的顺序返回保存值和可重建的候选值。直接布局支持类型 94–96、103–105，以及具有场景架构的 VXL v1。NW3 候选包含每条引用的原点，限于没有颜色和显式索引的带或点集。内联投影请用 `InlineModelProjection::checksum`。比较结果为空表示缺少保存值或候选值。量化、类型转换或早期保存方式都可能导致不匹配。
+
+`geometry_checksums(scene, model_id)` returns saved and reconstructed values in `geometry_references` order. The direct layout covers types 94–96 and 103–105, plus VXL v1 with scene schemas. The NW3 candidate includes each reference origin and handles strips or point sets without colors or explicit indices. Use `InlineModelProjection::checksum` for inline projections. An empty comparison means a key or candidate was unavailable. Quantization, conversion or an older save layout can cause mismatches.
+
+```cpp
+#include <nwd/geometry_checksums.hpp>
+
+std::vector<nwd::Id> normal_candidates(const nwd::Scene& source,
+                                       const nwd::Scene& compressed) {
+    const auto& model = compressed.models.at(0);
+    auto checks = nwd::geometry_checksums(compressed, 0);
+    nwd::NormalSourceIndex index(source.models.at(0));
+    std::vector<nwd::Id> ids(checks.size(), nwd::none);
+    for (nwd::Id i = 0; i < checks.size(); ++i) {
+        if (checks[i].direct_match() != false) continue;
+        auto match = index.find(model, i);
+        if (match.status == nwd::NormalSourceMatch::Status::unique)
+            ids[i] = match.references.front();
+    }
+    return ids;
+}
+```
+
+索引借用源模型，使用期间须保持模型存活且不变。仅查询坐标未量化、只带类型 100 法线的三角带。源法线须为 16 位且直接校验吻合。查询会核对引用原点、包围盒、容差、带长、索引顺序、坐标和法线保留位。`references` 保留源模型中的所有候选引用编号。即使只有一个候选，也不能据此推断实例身份或自动替换几何。
+
+Keep the borrowed source model alive and unchanged. Lookup covers triangle strips with unquantized positions and a single type 100 normal channel. Source normals must have 16 bits and a matching direct checksum. Lookup compares origins, bounds, tolerance, strip lengths, index order, coordinates and retained normal bits. `references` contains every candidate reference ID in the source model. Even a unique candidate is insufficient to establish instance identity or justify automatic substitution.
+
 **第三方缓存几何 / Third-party cache geometry**
 
 对于带零目录指针、64 KiB 分页标记和三个缓存块的 `lizlib` 448 文件，读取器可直接解码坐标表、压缩条带长度和索引。文件未保存压缩设置时，`Model::geometry_compression` 仍为空。缺少分区或逻辑层级时，请检查 `Scene::warnings`，保留实例中的原始路径 ID，仅在 `Model::paths` 非空时构造 `ModelIndex`。

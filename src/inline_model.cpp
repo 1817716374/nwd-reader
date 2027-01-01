@@ -1,7 +1,9 @@
 #include "geometry_stream.hpp"
 #include "fragment_order.hpp"
-#include "archive_checksum.hpp"
+#include "vxl_checksum.hpp"
 #include <nwd/text.hpp>
+#include <nwd/geometry_checksums.hpp>
+#include <cmath>
 namespace nwd::detail {
 template <class T>
 static const T &owned(const std::vector<T> &values, Id owner) {
@@ -638,3 +640,4 @@ void project_inline_model(Model &model, uint32_t version,
   model.inline_projection = std::move(projection);
 }
 } // namespace nwd::detail
+#include "geometry_checksums.inc"

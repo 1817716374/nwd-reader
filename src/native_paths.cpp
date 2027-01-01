@@ -3,7 +3,7 @@
 #include "nwd/rcs_spatial.hpp"
 #include "grid_project.hpp"
 #include "cloud_paths.hpp"
-#include "archive_checksum.hpp"
+#include "vxl_checksum.hpp"
 #include "matrix4.hpp"
 #include <algorithm>
 #include <cmath>
@@ -52,32 +52,9 @@ const NwfData &context(const ProjectSource &source) {
     throw Error("native binding requires a SceneSet owner");
   return *source.nwf;
 }
-using Prefix = std::optional<detail::ArchiveChecksum>;
-Prefix vxl_prefix(std::string_view path) {
-  if (path.empty())
-    return {};
-  detail::ArchiveChecksum sink;
-  sink.word(100);
-  sink.word(181);
-  if (!sink.string("lcldrc") || !sink.string("VXL") || !sink.string(path))
-    return {};
-  return sink;
-}
-uint32_t vxl_checksum(detail::ArchiveChecksum sink, Id schema, Id scan,
-                      const Guid &guid, Id voxel, uint32_t flags,
-                      const std::array<float, 6> &bounds, uint32_t flags2,
-                      uint32_t kind) {
-  sink.word(schema + 1);
-  sink.word(scan);
-  sink.append(guid.data(), guid.size());
-  sink.word(voxel);
-  sink.word(flags);
-  sink.append(bounds.data(), bounds.size() * sizeof(float));
-  sink.word(flags2);
-  sink.word(kind);
-  sink.align(8);
-  return sink.sum;
-}
+using detail::vxl_prefix;
+using detail::vxl_checksum;
+using Prefix = detail::VxlPrefix;
 struct CloudMatrices {
   using Matrix = detail::matrix4::Matrix;
   Budget &budget;
