@@ -926,6 +926,7 @@ struct RcpProjectDocument::Impl {
   std::vector<RcpProjectGroup> groups;
   std::vector<RcpProjectRegionLayer> region_layers;
   std::vector<RcpProjectSpatialFilter> clip_filters;
+  std::vector<RcpProjectViewGroup> navigator_view_groups;
   std::vector<RcpProjectViewState> navigator_view_states;
   std::vector<RcpProjectSavedView> saved_view_states;
   Impl(std::span<const uint8_t> bytes, RcpXmlOptions options)
@@ -1066,15 +1067,38 @@ struct RcpProjectDocument::Impl {
           record.isolate_visible = xml.attribute(node, "IsolateVisible");
           scans.push_back(std::move(record));
         }
-      if (const auto states = rcp_child_element(xml, *navigator, "States"))
-        for (const auto node :
-             rcp_child_elements(xml, *states, "ViewState")) {
-          RcpProjectViewState record;
-          record.xml_node = node;
-          record.id = xml.attribute(node, "ID");
-          record.title = xml.attribute(node, "Title");
-          navigator_view_states.push_back(std::move(record));
+      if (const auto states = rcp_child_element(xml, *navigator, "States")) {
+        // StateGroup may contain both groups and entries. Traverse only
+        // this schema path and avoid recursion with caller-defined XML limits.
+        struct Frame {
+          Id next, group;
+        };
+        const auto all = xml.nodes();
+        std::vector<Frame> stack{{all[*states].first_child, none}};
+        while (!stack.empty()) {
+          const auto [node, parent] = stack.back();
+          if (node == none) {
+            stack.pop_back();
+            continue;
+          }
+          const auto &item = all[node];
+          stack.back().next = item.next_sibling;
+          if (item.kind != RcpXmlNodeKind::element)
+            continue;
+          if (item.name == "StateGroup") {
+            auto group = static_cast<Id>(navigator_view_groups.size());
+            navigator_view_groups.push_back({node, parent,
+                xml.attribute(node, "ID"), xml.attribute(node, "Title")});
+            stack.push_back({item.first_child, group});
+          } else if (item.name == "ViewState") {
+            auto &record = navigator_view_states.emplace_back();
+            record.xml_node = node;
+            record.id = xml.attribute(node, "ID");
+            record.title = xml.attribute(node, "Title");
+            record.parent_group = parent;
+          }
         }
+      }
     }
     if (const auto project = rcp_child_element(xml, root, "Project")) {
       for (const auto node : rcp_child_elements(xml, *project, "ShotInfo")) {
@@ -1298,6 +1322,10 @@ RcpProjectDocument::region_layers() const noexcept {
 std::span<const RcpProjectSpatialFilter>
 RcpProjectDocument::clip_filters() const noexcept {
   return impl_->clip_filters;
+}
+std::span<const RcpProjectViewGroup>
+RcpProjectDocument::navigator_view_groups() const noexcept {
+  return impl_->navigator_view_groups;
 }
 std::span<const RcpProjectViewState>
 RcpProjectDocument::navigator_view_states() const noexcept {

@@ -217,6 +217,10 @@ Use `RcpSelectionFilter` from `<nwd/rcp_filters.hpp>` for per-scan point and box
 
 Use [`<nwd/rcp_regions.hpp>`](include/nwd/rcp_regions.hpp) to read region assignments, deletion status and their sources in batches by original RCS point index. Check region visibility separately or test points and boxes against a single operation tree. See [point region queries](docs/RCP.md#point-region-queries).
 
+[RCP 保存视图](docs/RCP.md#saved-views) 可按导航组和 ID 访问相机、扫描与区域可见性、裁剪边界、背景色、隐藏分类及可见注释 GUID。
+
+Use [RCP saved views](docs/RCP.md#saved-views) to look up cameras, scan and region visibility, clipping boundaries, background colors, hidden classes and visible annotation GUIDs by navigator group and ID.
+
 通过 [RCP 分层查询](docs/RCP.md#scan-and-voxel-assignments--扫描与体素区域) 可整批获取扫描和体素的区域编号，并将结果按引用传给 NWF 路径查询。需要逐点判断时，可直接使用 `RcpRegionScan::voxel()`。
 
 Use [RCP region queries](docs/RCP.md#scan-and-voxel-assignments--扫描与体素区域) to compute scan and voxel regions and pass them to NWF path lookup per occurrence. For point queries without automatic inheritance, use `RcpRegionScan::voxel()`.

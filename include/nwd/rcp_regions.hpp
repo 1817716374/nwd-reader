@@ -58,6 +58,7 @@ struct RcpPointRegion {
 };
 
 class RcpRegionQuery {
+  friend class RcpSavedViewQuery;
   friend class RcpRegionHierarchy;
   friend class RcpRegionVoxel;
   struct Impl;

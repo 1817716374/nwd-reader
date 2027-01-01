@@ -1,4 +1,4 @@
-#include "nwd/rcp_filters.hpp"
+#include "nwd/rcp_views.hpp"
 #include "nwd/rcs_spatial.hpp"
 #include "rcp_geometry_internal.hpp"
 #include <limits>
@@ -266,6 +266,102 @@ Hit cylinder_box(const RcpSelectionCylinder &c, P a, P b) noexcept {
   return Hit::outside;
 }
 } // namespace
+RcpLimitBox::RcpLimitBox(const RcpProjectDocument &doc, Id node) : node_(node) {
+  const auto &xml = doc.xml();
+  auto nodes = xml.nodes();
+  require(node < nodes.size() && nodes[node].kind == RcpXmlNodeKind::element &&
+              nodes[node].name == "LimitBox" &&
+              nodes[node].parent < nodes.size(),
+          "invalid RCP limit box node");
+  auto owner = nodes[nodes[node].parent].name;
+  bool grouped = owner == "LimitBoxes";
+  require(grouped || owner == "ViewState", "unsupported RCP limit box owner");
+  auto bit = [&](std::string_view key) -> std::optional<bool> {
+    auto v = xml.attribute(node, key);
+    if (!v)
+      return {};
+    auto x = layer_number(v);
+    require(x && *x <= 1, "invalid RCP limit box flag");
+    return *x != 0;
+  };
+  visible_ = bit("Visible");
+  first_time_ = bit("FirstTime");
+  size_t count = 0;
+  auto append = [&](Id i) {
+    require(nodes[i].name == "Vertex" && count < vertices_.size(),
+            "unexpected RCP limit box entry");
+    auto &p = vertices_[count++];
+    for (unsigned j = 0; j < 3; ++j) {
+      char key = static_cast<char>('x' + j);
+      auto field = xml.attribute(i, {&key, 1});
+      if (!field) {
+        key = static_cast<char>('X' + j);
+        field = xml.attribute(i, {&key, 1});
+      }
+      p[j] = detail::rcp_number(field);
+    }
+    if (count % 4 == 1)
+      planes_[count / 4].xml_node = grouped ? nodes[i].parent : i;
+  };
+  for (Id i = nodes[node].first_child; i != none; i = nodes[i].next_sibling) {
+    if (nodes[i].kind != RcpXmlNodeKind::element)
+      continue;
+    if (!grouped) {
+      append(i);
+      continue;
+    }
+    require(nodes[i].name == "Face", "unexpected RCP limit box child");
+    auto start = count;
+    for (Id j = nodes[i].first_child; j != none; j = nodes[j].next_sibling)
+      if (nodes[j].kind == RcpXmlNodeKind::element)
+        append(j);
+    require(count - start == 4, "RCP limit box face requires four vertices");
+  }
+  require(count == vertices_.size(), "RCP limit box requires six quads");
+  for (size_t i = 0; i < planes_.size(); ++i) {
+    const auto *v = vertices_.data() + 4 * i;
+    auto &f = planes_[i];
+    f.normal = cross(difference(v[1], v[0]), difference(v[2], v[0]));
+    normalize(f.normal);
+    f.d = -dot(v[0], f.normal);
+    require(std::isfinite(f.d), "invalid RCP limit box plane");
+  }
+}
+Hit RcpLimitBox::point(P p) const noexcept {
+  if (!valid_point(p))
+    return Hit::unknown;
+  for (size_t i = 0; i < planes_.size(); ++i) {
+    double distance = dot(planes_[i].normal, difference(p, vertices_[4 * i]));
+    if (!std::isfinite(distance))
+      return Hit::unknown;
+    if (distance > 0)
+      return Hit::outside;
+  }
+  return Hit::inside;
+}
+Hit RcpLimitBox::box(P a, P b) const noexcept {
+  if (!valid_box(a, b))
+    return Hit::unknown;
+  Hit result = Hit::inside;
+  for (size_t i = 0; i < planes_.size(); ++i) {
+    // Keep distances relative to the original anchor to avoid cancellation
+    // at survey coordinates. Never merge vertices from neighboring faces.
+    auto lo = difference(a, vertices_[4 * i]),
+         hi = difference(b, vertices_[4 * i]);
+    const auto &n = planes_[i].normal;
+    for (unsigned j = 0; j < 3; ++j)
+      if (n[j] < 0)
+        std::swap(lo[j], hi[j]);
+    auto lower = dot(n, lo), upper = dot(n, hi);
+    if (!std::isfinite(lower) || !std::isfinite(upper))
+      return Hit::unknown;
+    if (lower > 0)
+      return Hit::outside;
+    if (upper > 0)
+      result = Hit::partial;
+  }
+  return result;
+}
 double RcpSelectionPlane::signed_distance(P p) const noexcept {
   return dot(normal, p) + d;
 }

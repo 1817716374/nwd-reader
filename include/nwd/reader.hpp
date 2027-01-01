@@ -1097,11 +1097,16 @@ struct RcpProjectShot {
   RcpIdentityLinkStatus group_link = RcpIdentityLinkStatus::missing_id;
   std::optional<uint32_t> group_index;
 };
+struct RcpProjectViewGroup {
+  Id xml_node = none, parent_group = none;
+  std::optional<std::string_view> id, title;
+};
 struct RcpProjectViewState {
   Id xml_node = none;
   std::optional<std::string_view> id, title;
   RcpIdentityLinkStatus saved_view_link = RcpIdentityLinkStatus::missing_id;
   std::optional<uint32_t> saved_view_index;
+  Id parent_group = none; // index into navigator_view_groups()
 };
 struct RcpProjectViewScanStatus {
   Id xml_node = none;
@@ -1182,6 +1187,8 @@ public:
   std::span<const RcpProjectGroup> groups() const noexcept;
   std::span<const RcpProjectRegionLayer> region_layers() const noexcept;
   std::span<const RcpProjectSpatialFilter> clip_filters() const noexcept;
+  // Depth-first XML order. Groups and entries share the XML node order.
+  std::span<const RcpProjectViewGroup> navigator_view_groups() const noexcept;
   std::span<const RcpProjectViewState> navigator_view_states() const noexcept;
   std::span<const RcpProjectSavedView> saved_view_states() const noexcept;
 };

@@ -1,4 +1,4 @@
-#include "nwd/rcp_regions.hpp"
+#include "nwd/rcp_views.hpp"
 #include "rcp_geometry_internal.hpp"
 #include <algorithm>
 
@@ -273,11 +273,12 @@ struct RcpRegionQuery::Impl {
   std::vector<RcpFilterIssue> errors;
   std::vector<Entry> users;
   std::optional<bool> default_visible;
-  Id deletion = none;
+  RcpProjectDocument document;
+  Id deletion = none, default_layer = none;
   Program erase;
   bool ambiguous_deletion = false, ambiguous_layers = false;
   Impl(const RcpSelectionIndex &idx, Id runtime, RcpRegionOptions opt)
-      : links(idx.layers) {
+      : links(idx.layers), document(idx.project.project()) {
     Compiler compiler(idx, runtime, opt, errors);
     auto layers = idx.project.project().region_layers();
     std::vector<Id> trees(layers.size(), none);
@@ -338,6 +339,7 @@ struct RcpRegionQuery::Impl {
         if (has_default)
           ambiguous_layers = true;
         has_default = true;
+        default_layer = i;
         default_visible = flag(l.visible);
         continue;
       }
@@ -406,24 +408,29 @@ struct RcpRegionQuery::Impl {
     }
     return resolve(Source::unassigned, 0);
   }
-  std::optional<bool> hidden(P p) const noexcept {
-    if (!default_visible || ambiguous_layers || !valid_point(p))
+  template <class Visibility>
+  std::optional<bool> hidden(P p, Visibility get) const {
+    if (default_layer == none || ambiguous_layers || !valid_point(p))
+      return {};
+    auto base = get(default_layer, default_visible);
+    if (!base)
       return {};
     bool unresolved = false;
     for (const auto &e : users) {
-      if (e.visible == default_visible)
+      auto visible = get(e.layer, e.visible);
+      if (visible == base)
         continue;
       auto hit = e.program.run<false>(p);
       if (hit == R::outside)
         continue;
-      if (hit == R::unknown || !e.visible || !e.removed)
+      if (hit == R::unknown || !visible || !e.removed)
         unresolved = true;
       else
-        return *default_visible;
+        return *base;
     }
     if (unresolved)
       return {};
-    return !*default_visible;
+    return !*base;
   }
 };
 RcpRegionQuery::RcpRegionQuery(const RcpSelectionIndex &idx, Id runtime,
@@ -436,7 +443,24 @@ RcpPointRegion RcpRegionQuery::point(P p, RcpRegionInput input) const noexcept {
   return impl_->point(p, input);
 }
 std::optional<bool> RcpRegionQuery::hidden(P p) const noexcept {
-  return impl_->hidden(p);
+  return impl_->hidden(p, [](Id, auto v) { return v; });
+}
+std::optional<bool>
+RcpSavedViewQuery::region_hidden(const RcpRegionQuery &query, P p,
+                                 RcpViewFallback policy) const {
+  const auto &q = *query.impl_;
+  require(&q.document.xml() == &document().xml(),
+          "RCP saved view and region query belong to different documents");
+  require(policy == RcpViewFallback::unknown ||
+              policy == RcpViewFallback::project,
+          "invalid RCP view fallback");
+  return q.hidden(p, [&](Id i, auto original) {
+    auto status = layer(i);
+    if (status.source == RcpViewVisibility::Source::absent &&
+        policy == RcpViewFallback::project)
+      return original;
+    return status.visible;
+  });
 }
 
 struct RcpRegionScan::Impl {

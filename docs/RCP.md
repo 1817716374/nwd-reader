@@ -70,6 +70,37 @@ for (const auto &link : project.external_geometry_files) {
 
 `load_project()` shares an RCP reader across references to the same resolved project. Opening an RCP indexes its external scans, subject to its runtime record limit. Search paths, exact path remaps and the per-file voxel limit also apply to these scans. Set `ProjectOptions::max_external_rcp_runtime_records` to zero to disable linked RCP projects, or `load_external_rcs` to false to disable both RCP and RCS loading. For standalone readers, `RcpProjectOptions::max_runtime_records` bounds the number of records before opening external files.
 
+## Saved views
+
+从 `navigator_view_states()` 取导航条目，沿 `parent_group` 向上访问 `navigator_view_groups()`，直到 `nwd::none`。两个数组分别按 XML 深度优先顺序存放。要还原组与条目的混合顺序，可在同一父组中按 `xml_node` 排序。用 `saved_view_index` 访问完整视图，重名或不同排列不影响唯一 ID 的关联。
+
+Start with `navigator_view_states()` and follow `parent_group` through `navigator_view_groups()` to `nwd::none`. Both arrays use depth-first XML order. Within a parent, sort by `xml_node` to interleave groups and entries. Use `saved_view_index` to reach the full view. Unique IDs work even when titles repeat or the arrays differ in order.
+
+```cpp
+#include <nwd/rcp_views.hpp>
+
+std::optional<bool> saved_scan_visibility(
+    const nwd::RcpSelectionIndex& index, nwd::Id entry, nwd::Id runtime) {
+    auto entries = index.project.project().navigator_view_states();
+    if (entry >= entries.size() || !entries[entry].saved_view_index)
+        return {};
+    nwd::RcpSavedViewQuery view(index, *entries[entry].saved_view_index);
+    return view.runtime(runtime).visible;
+}
+```
+
+- 为每个视图构造一次 `RcpSavedViewQuery`，可供多个线程只读共享。返回的引用、指针和跨度依赖查询对象的生命周期。`view()` 保留原始记录，`issues()` 提供异常字段的 XML 节点和说明。
+- `scan(i)`、`runtime(i)`、`layer(i)` 分别使用工程扫描、运行时记录和区域图层数组下标。结果区分 `saved`、`absent`、`unresolved`。只有 `saved` 包含可见性。运行时关联只核对 XML 身份，外部文件另查 `scan_guid_matches`。
+- `region_hidden(scan.query(), p, policy)` 复用同一文档的区域树，使用保存的区域可见性。`RcpViewFallback::project` 对缺失条目沿用工程设置，`unknown` 保留未知。冲突不会触发回退。此查询独立于扫描可见性、`regions_isolated()`、删除和裁剪。可分别检查 `clips()`、`hidden_classifications()` 和 `visible_annotations()`。分类数值和注释 GUID 保留顺序与重复项。
+- `camera()` 读取保存的弧度视场角、相机向量与显示选项。坐标逐轴优先读大写，边界顶点优先读小写，缺失时再查另一套。不会从活动视口补算视场角。`gradient()` 保留渐变色的 RGBA 顺序和原值。
+- `limit_box()` 读取视图中的 24 个顶点。工程级边界可将 `LimitBoxes/LimitBox` 的 XML 节点传给 `RcpLimitBox(document, node)`。每个面按原顺序保留四个顶点，前三个确定平面。点在六个面的内侧或面上即命中。`box(lo, hi)` 对轴对齐包围盒作保守测试，`partial` 表示可能相交。调用方自行决定是否启用边界，查询使用文件坐标。无效几何仍可通过视图的 `limit_vertices()` 检查。
+
+- Construct one `RcpSavedViewQuery` per view and share it for read-only queries. Keep it alive for borrowed references, pointers and spans. Use `view()` for the original record and `issues()` for diagnostics with XML node IDs.
+- `scan(i)`, `runtime(i)` and `layer(i)` take indices into the project's scan, runtime and region layer arrays respectively. Only `saved` has a visibility value. `absent` and `unresolved` are distinct. Runtime links check XML identity. Verify external files separately via `scan_guid_matches`.
+- `region_hidden(scan.query(), p, policy)` reuses region trees from the same document with saved visibility flags. `RcpViewFallback::project` applies project values for absent entries. Choose `unknown` to leave them unresolved. Conflicts never fall back. This query excludes scan visibility, `regions_isolated()`, deletion and clipping. Inspect `clips()`, `hidden_classifications()` and `visible_annotations()` separately. Class values and annotation GUIDs retain order and duplicates.
+- `camera()` returns the stored field of view in radians, camera vectors and display options. Each camera axis prefers uppercase, limit vertices prefer lowercase. A missing field uses the other spelling. No angle is inferred from the active viewport. `gradient()` preserves RGBA values in source order.
+- `limit_box()` reads 24 saved vertices. For a project box, pass the XML ID of a `LimitBoxes/LimitBox` node to `RcpLimitBox(document, node)`. Each face retains four ordered vertices. The first three define its plane. Points on or inside all six planes are included. For axis-aligned bounds, `box(lo, hi)` returns `partial` for possible overlap. The caller controls activation. Use file coordinates. Inspect `limit_vertices()` even when the saved shape is invalid.
+
 ## Regions and point layers
 
 `RcpSelectionIndex` 按 XML 顺序保留区域和删除操作树、左右分支、裁剪节点、扫描引用和嵌套选择。可读取矩形、套索、圆柱、平面、多平面、八叉树、球体和组合选择。坐标、距离和变换保留原始字符串。八叉树的 `Data` 可另行解码。检查 `xml_node` 可回到原始节点，查看其他字段和重复值。
