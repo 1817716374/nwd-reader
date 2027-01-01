@@ -253,14 +253,31 @@ geometry_checksums(const Scene &s, Id id, const Options &o) {
   return compare_pages(s.models.at(id), o, s.schemas);
 }
 namespace {
-bool normal_page(const Geometry &g, bool source) {
-  if (g.type != 94 || g.coordinate_quantization || g.attributes.size() != 1 ||
+struct Channels {
+  const AttributeArray *normal = nullptr, *uv = nullptr, *color = nullptr;
+};
+Channels normal_page(const Geometry &g, bool source) {
+  Channels out;
+  if (g.type != 94 || (source && g.coordinate_quantization) ||
+      g.attributes.empty() || g.attributes.size() > 3 ||
       g.coordinate_indices.empty() || g.strip_lengths.empty() ||
       g.strip_encoding.lengths == StripEncoding::Lengths::absent)
-    return false;
-  auto &a = g.attributes.front();
-  return a.type == 100 && a.indices.size() == g.coordinate_indices.size() &&
-         (source ? a.bits == 16 : !a.raw && a.bits > 0 && a.bits < 16);
+    return {};
+  for (auto &a : g.attributes) {
+    if (a.indices.size() != g.coordinate_indices.size() || !a.finite)
+      return {};
+    if (a.type == 100 && !out.normal &&
+        (source ? a.bits == 16 : !a.raw && a.bits > 0 && a.bits < 16))
+      out.normal = &a;
+    else if (a.type == 58 && !out.color && a.bits > 0 && a.bits <= 8 &&
+             (!source || a.bits == 8))
+      out.color = &a;
+    else if (a.type == 61 && !out.uv && (!source || a.raw))
+      out.uv = &a;
+    else
+      return {};
+  }
+  return out;
 }
 bool finite_frame(const GeometryReference &ref) {
   for (auto x : ref.origin)
@@ -271,7 +288,15 @@ bool finite_frame(const GeometryReference &ref) {
       return false;
   return std::isfinite(ref.tolerance);
 }
-bool normal_pair(const Geometry &a, const Geometry &b, uint64_t &limit) {
+bool normal_pair(const Geometry &a, const Geometry &b, Channels left_channels,
+                 const std::optional<GeometryCompression> &compression,
+                 const Options &opts, unsigned pass_limit, unsigned &passes,
+                 uint64_t &limit) {
+  auto right_channels = normal_page(b, true);
+  if (!right_channels.normal ||
+      bool(left_channels.color) != bool(right_channels.color) ||
+      bool(left_channels.uv) != bool(right_channels.uv))
+    return false;
   auto n = a.coordinate_indices.size();
   if (n != b.coordinate_indices.size() ||
       a.strip_lengths.size() != b.strip_lengths.size())
@@ -296,36 +321,123 @@ bool normal_pair(const Geometry &a, const Geometry &b, uint64_t &limit) {
         return false;
     }
   }
-  auto &low = a.attributes.front();
-  auto &high = b.attributes.front();
+  if (auto &packed = a.coordinate_quantization) {
+    if (!compression || !packed->finite ||
+        packed->saved_precision != compression->coordinate_precision)
+      return false;
+    charge(n);
+    require(n <= opts.max_objects && n <= opts.max_decoded_chunk / 140,
+            "normal source XYZ replay limit");
+    std::vector<std::array<float, 3>> slots(n);
+    for (size_t i = 0; i < n; ++i) {
+      size_t v = b.coordinate_indices[i];
+      require(v < b.coordinates.size() / 3, "normal source XYZ index");
+      for (unsigned j = 0; j < 3; ++j)
+        slots[i][j] = b.coordinates[3 * v + j];
+    }
+    charge(n);
+    auto replay = replay_coordinate_encoding(slots, *compression, opts);
+    auto &q = replay.quantization;
+    if (!q || q->bounds != packed->bounds ||
+        q->component_bits != packed->component_bits ||
+        q->palette_count != packed->palette_count ||
+        q->packed_palette != packed->packed_palette ||
+        replay.indices != a.coordinate_indices ||
+        replay.values != a.coordinates)
+      return false;
+  }
+  auto &low = *left_channels.normal;
+  auto &high = *right_channels.normal;
   charge(n);
   for (size_t i = 0; i < n; ++i) {
-    size_t u = a.coordinate_indices[i], v = b.coordinate_indices[i];
-    require(u < a.coordinates.size() / 3 && v < b.coordinates.size() / 3,
-            "normal source coordinate index");
-    for (unsigned j = 0; j < 3; ++j) {
-      float left = a.coordinates[3 * u + j], right = b.coordinates[3 * v + j];
-      if (!std::isfinite(left) || left != right)
-        return false;
+    if (!a.coordinate_quantization) {
+      size_t u = a.coordinate_indices[i], v = b.coordinate_indices[i];
+      require(u < a.coordinates.size() / 3 && v < b.coordinates.size() / 3,
+              "normal source coordinate index");
+      for (unsigned j = 0; j < 3; ++j) {
+        float left = a.coordinates[3 * u + j], right = b.coordinates[3 * v + j];
+        if (!std::isfinite(left) || left != right)
+          return false;
+      }
     }
     auto first = attribute_value(low, i), second = attribute_value(high, i);
-    for (unsigned j = 0; j < 3; ++j) {
-      // Compare high bits in two's complement, including the six axis
-      // codes. An axis may have replaced an almost axial source vector.
-      auto code = [&](float f) {
-        return static_cast<uint16_t>(
-                   static_cast<int16_t>(std::round(f * 32767.f))) >>
-               (16 - low.bits);
-      };
-      if (code(first[j]) != code(second[j]))
+    std::array<int, 3> code;
+    for (unsigned j = 0; j < 3; ++j)
+      code[j] =
+          static_cast<int>(std::round(second[j] * 32767.f)) >> (16 - low.bits);
+    int axis = detail::normal_axis(code, low.bits);
+    if (axis || low.indices[i] < 0) {
+      if (low.indices[i] != axis)
         return false;
+    } else {
+      for (unsigned j = 0; j < 3; ++j)
+        if ((static_cast<int>(std::round(first[j] * 32767.f)) >>
+             (16 - low.bits)) != code[j])
+          return false;
     }
   }
-  return true;
+  if (left_channels.color) {
+    auto &l = *left_channels.color, &h = *right_channels.color;
+    if (l.color_binding()->mode != h.color_binding()->mode)
+      return false;
+    charge(n);
+    for (size_t i = 0; i < n; ++i) {
+      auto v = attribute_value(l, i), w = attribute_value(h, i);
+      for (unsigned j = 0; j < 4; ++j)
+        if ((int(std::round(v[j] * 255.f)) >> (8 - l.bits)) !=
+            (int(std::round(w[j] * 255.f)) >> (8 - l.bits)))
+          return false;
+    }
+  }
+  if (!left_channels.uv)
+    return true;
+  auto &l = *left_channels.uv, &h = *right_channels.uv;
+  charge(n);
+  if (l.raw) {
+    for (size_t i = 0; i < n; ++i)
+      if (attribute_value(l, i) != attribute_value(h, i))
+        return false;
+    return true;
+  }
+  if (!compression || !pass_limit)
+    return false;
+  require(n <= opts.max_objects && n <= opts.max_decoded_chunk / 104,
+          "normal source UV replay limit");
+  std::vector<std::array<float, 2>> slots(n);
+  for (size_t i = 0; i < n; ++i) {
+    auto v = attribute_value(h, i);
+    slots[i] = {v[0], v[1]};
+  }
+  for (unsigned pass = 0; pass < pass_limit; ++pass) {
+    charge(n);
+    auto enc = replay_uv_encoding(slots, *compression, opts);
+    if (enc.raw)
+      return false;
+    if (enc.palette_count == l.palette_count &&
+        enc.quantization_bounds == l.quantization_bounds &&
+        enc.component_bits == l.component_bits && enc.indices == l.indices &&
+        enc.packed_palette == l.packed_palette) {
+      passes = pass + 1;
+      return true;
+    }
+    if (pass + 1 == pass_limit)
+      break;
+    charge(n);
+    bool changed = false;
+    for (size_t i = 0; i < n; ++i) {
+      auto v = attribute_value(enc, i);
+      changed |= v[0] != slots[i][0] || v[1] != slots[i][1];
+      slots[i] = {v[0], v[1]};
+    }
+    if (!changed)
+      break;
+  }
+  return false;
 }
 } // namespace
-NormalSourceIndex::NormalSourceIndex(const Model &source, const Options &opts)
-    : source_(&source) {
+NormalSourceIndex::NormalSourceIndex(const Model &source, const Options &opts,
+                                     NormalSourcePolicy policy)
+    : source_(&source), opts_(opts) {
   if (source.inline_projection || source.fragment_version < 5)
     return;
   const auto n = source.geometries.size(),
@@ -340,53 +452,70 @@ NormalSourceIndex::NormalSourceIndex(const Model &source, const Options &opts)
   std::vector<Key> keys(n);
   detail::parallel_for(n, opts.threads, [&](size_t i) {
     auto &g = source.geometries[i];
-    if (normal_page(g, true))
+    if (normal_page(g, true).normal)
       keys[i] = page_keys(source, g, opts, {}, false).direct;
   });
   auto eligible = [&](const GeometryReference &ref) {
-    return ref.checksum && ref.geometry < n &&
-           keys[ref.geometry] == ref.checksum && finite_frame(ref);
+    return ref.checksum && ref.geometry < n && keys[ref.geometry] &&
+           (policy == NormalSourcePolicy::include_retained ||
+            keys[ref.geometry] == ref.checksum) &&
+           finite_frame(ref);
   };
   const auto &refs = source.geometry_references;
   auto count = std::count_if(refs.begin(), refs.end(), eligible);
-  require(uint64_t(n) * sizeof(Key) +
-                  uint64_t(count) * sizeof(std::pair<uint32_t, Id>) <=
+  require(uint64_t(n) * sizeof(Key) + uint64_t(count) * sizeof(Entry) <=
               opts.max_decoded_chunk,
           "normal source index limit");
   by_key_.reserve(static_cast<size_t>(count));
   for (Id i = 0; i < r; ++i)
     if (eligible(refs[i]))
-      by_key_.emplace_back(refs[i].checksum, i);
-  std::sort(by_key_.begin(), by_key_.end());
+      by_key_.push_back(
+          {refs[i].checksum, i, keys[refs[i].geometry] == refs[i].checksum});
+  std::sort(by_key_.begin(), by_key_.end(), [](const Entry &a, const Entry &b) {
+    return a.key == b.key ? a.reference < b.reference : a.key < b.key;
+  });
 }
 NormalSourceMatch NormalSourceIndex::find(const Model &compressed, Id reference,
                                           uint64_t max_work,
-                                          uint64_t max_matches) const {
+                                          uint64_t max_matches,
+                                          unsigned max_uv_passes) const {
   using Status = NormalSourceMatch::Status;
   NormalSourceMatch result;
   auto &r = compressed.geometry_references.at(reference);
   if (compressed.inline_projection || compressed.fragment_version < 5 ||
-      r.geometry >= compressed.geometries.size() ||
-      !normal_page(compressed.geometries[r.geometry], false))
+      r.geometry >= compressed.geometries.size())
+    return result;
+  auto &geometry = compressed.geometries[r.geometry];
+  if (geometry.coordinate_quantization && !compressed.geometry_compression)
+    return result;
+  auto channels = normal_page(geometry, false);
+  if (!channels.normal ||
+      (channels.uv && !channels.uv->raw &&
+       (!compressed.geometry_compression || !max_uv_passes)))
     return result;
   result.status = Status::no_key;
   if (!r.checksum)
     return result;
-  auto first = std::lower_bound(by_key_.begin(), by_key_.end(),
-                                std::pair{r.checksum, Id(0)});
-  for (auto it = first; it != by_key_.end() && it->first == r.checksum; ++it) {
+  auto first =
+      std::lower_bound(by_key_.begin(), by_key_.end(), r.checksum,
+                       [](const Entry &e, uint32_t k) { return e.key < k; });
+  for (auto it = first; it != by_key_.end() && it->key == r.checksum; ++it) {
     require(max_work > 0, "normal source comparison limit");
     --max_work;
-    auto &candidate = source_->geometry_references[it->second];
+    auto &candidate = source_->geometry_references[it->reference];
+    unsigned passes = 0;
     result.status = Status::mismatch;
     if (r.origin != candidate.origin || r.bounds != candidate.bounds ||
         r.tolerance != candidate.tolerance ||
         !normal_pair(compressed.geometries[r.geometry],
-                     source_->geometries[candidate.geometry], max_work))
+                     source_->geometries[candidate.geometry], channels,
+                     compressed.geometry_compression, opts_, max_uv_passes,
+                     passes, max_work))
       continue;
     require(result.references.size() < max_matches,
             "normal source match limit");
-    result.references.push_back(it->second);
+    result.references.push_back(it->reference);
+    result.evidence.push_back({it->direct, passes});
   }
   if (!result.references.empty())
     result.status =

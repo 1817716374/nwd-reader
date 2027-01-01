@@ -31,6 +31,7 @@ struct CoordinatePayload {
   std::vector<uint32_t> indices;
   std::shared_ptr<const CoordinateQuantization> quantization;
 };
+void decode_coordinate_palette(CoordinateQuantization &, std::vector<float> &);
 CoordinatePayload read_coordinate_payload(Cursor &, bool raw,
                                           uint64_t max_entries);
 // Values belong to one source stream/model scope. Presence of a geometry chunk

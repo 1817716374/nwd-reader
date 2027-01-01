@@ -1379,9 +1379,30 @@ std::vector<nwd::Id> normal_candidates(const nwd::Scene& source,
 }
 ```
 
-索引借用源模型，使用期间须保持模型存活且不变。仅查询坐标未量化、只带类型 100 法线的三角带。源法线须为 16 位且直接校验吻合。查询会核对引用原点、包围盒、容差、带长、索引顺序、坐标和法线保留位。`references` 保留源模型中的所有候选引用编号。即使只有一个候选，也不能据此推断实例身份或自动替换几何。
+索引借用源模型，使用期间须保持模型存活且不变。三角带须带类型 100 法线，可同时带类型 58 颜色和类型 61 纹理坐标。源模型须提供未量化的 XYZ 和 UV、16 位法线及每分量 8 位的颜色。查询会核对原点、包围盒、容差、带长、索引顺序和顶点通道。目标 XYZ 量化时按其精度重编码一次。压缩 UV 默认最多重放四轮。每一轮都要核对完整的表、索引和边界。
 
-Keep the borrowed source model alive and unchanged. Lookup covers triangle strips with unquantized positions and a single type 100 normal channel. Source normals must have 16 bits and a matching direct checksum. Lookup compares origins, bounds, tolerance, strip lengths, index order, coordinates and retained normal bits. `references` contains every candidate reference ID in the source model. Even a unique candidate is insufficient to establish instance identity or justify automatic substitution.
+Keep the source model alive and unchanged. Triangle strips must carry type 100 normals and may include type 58 colors and type 61 UVs. Supply unquantized XYZ and UVs, 16-bit normals and full 8-bit color components when present. Lookup checks origins, bounds, tolerance, strip lengths, index order and vertex channels. Quantized XYZ uses one encoding pass at the target precision. Packed UVs allow up to four passes by default. Each pass compares the full palette, indices and bounds.
+
+默认只索引直接校验吻合的源引用。对保留旧校验值的转换文件，可显式使用 `nwd::NormalSourceIndex index(source, {}, nwd::NormalSourcePolicy::include_retained);`，其中 `source` 是 `nwd::Model`。所有候选仍须通过非零保存值和各通道核对。`references[i]` 是源引用编号，`evidence[i].direct_match` 表示源几何能否直接重建该校验值。`uv_passes` 是首次匹配的重放轮次，零表示未使用打包 UV。轮次不能证明实际保存次数。即使只有一个候选，也不能据此推断实例身份或自动替换几何。
+
+By default the index requires a matching direct source checksum. For converted files that retain earlier keys, opt in with `nwd::NormalSourceIndex index(source, {}, nwd::NormalSourcePolicy::include_retained);` where `source` is an `nwd::Model`. Candidates must still share a nonzero saved key and pass all channel checks. For each source ID in `references[i]`, `evidence[i].direct_match` reports whether the source geometry reproduces that key. `uv_passes` gives the first matching replay depth, or zero without packed UVs. It cannot establish the actual number of saves. Even a unique candidate is insufficient to establish instance identity or justify automatic substitution.
+
+**顶点编码重放 / Vertex encoding replay**
+
+`<nwd/primitives.hpp>` 提供下列函数。输入按几何槽位顺序排列，压缩参数取自 `Model::geometry_compression`。这些函数可用原始数据核对保存布局。仅凭降精度数据无法恢复被舍弃的低位。
+
+The following functions in `<nwd/primitives.hpp>` take original values in geometry slot order and settings from `Model::geometry_compression`. Use them to check the saved layout. Discarded low bits cannot be recovered from reduced-precision data alone.
+
+| 函数 / Function | 输入 / Input | 输出 / Result |
+| --- | --- | --- |
+| `replay_coordinate_encoding` | XYZ float | 坐标表、索引和可选量化参数 / XYZ palette, indices and optional quantization |
+| `replay_normal_encoding` | XYZ int16 | 类型 100，含轴码 / Type 100 including axis codes |
+| `replay_color_encoding` | RGBA uint8, mode | 类型 58，含颜色绑定 / Type 58 with color binding |
+| `replay_uv_encoding` | UV float | 类型 61 纹理坐标 / Type 61 texture coordinates |
+
+原始浮点表可能合并正零与负零，保留首次出现的符号。这会影响归档校验值。非零精度的 XYZ 重放尚缺真实文件验证。
+
+Raw float palettes can merge positive and negative zeros while keeping the first sign. This can affect archive checksums. XYZ replay at nonzero precision still needs verification against real files.
 
 **第三方缓存几何 / Third-party cache geometry**
 

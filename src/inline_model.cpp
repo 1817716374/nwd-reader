@@ -3,6 +3,8 @@
 #include "vxl_checksum.hpp"
 #include <nwd/text.hpp>
 #include <nwd/geometry_checksums.hpp>
+#include <nwd/primitives.hpp>
+#include "normal_axis.hpp"
 #include <cmath>
 namespace nwd::detail {
 template <class T>

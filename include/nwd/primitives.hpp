@@ -242,6 +242,22 @@ struct FragmentView {
 // Absent paths and geometry references keep none. Invalid stored IDs throw.
 FragmentView fragment_view(const Project &, Id node, Id instance);
 FragmentView fragment_view(Project &&, Id, Id) = delete;
+// Replay type 60 from geometry-local XYZ slots. The owner is none.
+// Values and indices use the same layout as GeometryCoordinateObject.
+// Quantized results also carry the exact packed palette and bounds.
+GeometryCoordinateObject
+replay_coordinate_encoding(std::span<const std::array<float, 3>> slots,
+                           const GeometryCompression &, const Options & = {});
+// Type 100 signed XYZ and type 58 RGBA, in geometry slot order. Supply
+// original integer values, before compression. The color mode is the saved
+// binding word. Results retain palette bytes, indices and axis shortcuts.
+AttributeArray
+replay_normal_encoding(std::span<const std::array<int16_t, 3>> slots,
+                       const GeometryCompression &, const Options & = {});
+AttributeArray
+replay_color_encoding(std::span<const std::array<uint8_t, 4>> slots,
+                      uint32_t mode, const GeometryCompression &,
+                      const Options & = {});
 // Reconstruct one type-61 attribute from finite, geometry-local UV slots.
 // The compression settings select direct floats, a float palette or a
 // packed palette. For another pass, decode each slot with attribute_value().

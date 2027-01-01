@@ -56,6 +56,41 @@ static std::vector<T> indices(Cursor &r, uint32_t n,
   r.align(4);
   return out;
 }
+void decode_coordinate_palette(CoordinateQuantization &q,
+                               std::vector<float> &values) {
+  const auto palette_count = q.palette_count;
+  std::array<float, 3> step{};
+  for (unsigned axis = 0; axis < 3; ++axis) {
+    const float extent = q.bounds[axis + 3] - q.bounds[axis];
+    const unsigned width = q.component_bits[axis];
+    if (width == 1) {
+      step[axis] = extent;
+    } else if (width > 1) {
+      const float ratio = std::fabs(extent) / q.saved_precision;
+      // CVTTSS2SI to int64 followed by retaining the low uint32. Invalid
+      // conversion produces INT64_MIN, whose low word is zero. Avoid C++ UB.
+      uint32_t intervals = 0;
+      if (std::isfinite(ratio) && double(ratio) >= -0x1p63 &&
+          double(ratio) < 0x1p63)
+        intervals = static_cast<uint32_t>(static_cast<int64_t>(ratio));
+      step[axis] = extent / static_cast<float>(intervals);
+    }
+  }
+  values.resize(uint64_t(palette_count) * 3);
+  uint64_t bit = 0;
+  for (uint32_t entry = 0; entry < palette_count; ++entry)
+    for (unsigned axis = 0; axis < 3; ++axis) {
+      const unsigned width = q.component_bits[axis];
+      const uint32_t value = packed_bits(q.packed_palette, bit, width);
+      bit += width;
+      // Native decoding performs separate binary32 multiply and addition.
+      // Retain this rounding even in consumer builds which enable FMA.
+      volatile float product = static_cast<float>(value) * step[axis];
+      const float decoded = product + q.bounds[axis];
+      values[uint64_t(entry) * 3 + axis] = decoded;
+      q.finite = q.finite && std::isfinite(decoded);
+    }
+}
 CoordinatePayload read_coordinate_payload(Cursor &r, bool raw,
                                           uint64_t max_entries) {
   const int64_t stored_count = r.read<int32_t>();
@@ -85,37 +120,7 @@ CoordinatePayload read_coordinate_payload(Cursor &r, bool raw,
     const uint64_t words = (uint64_t(palette_count) * stride + 31) / 32;
     auto packed = r.raw(words * 4);
     q->packed_palette.assign(packed.begin(), packed.end());
-    std::array<float, 3> step{};
-    for (unsigned axis = 0; axis < 3; ++axis) {
-      const float extent = q->bounds[axis + 3] - q->bounds[axis];
-      const unsigned width = q->component_bits[axis];
-      if (width == 1) {
-        step[axis] = extent;
-      } else if (width > 1) {
-        const float ratio = std::fabs(extent) / q->saved_precision;
-        // CVTTSS2SI to int64 followed by retaining the low uint32. Invalid
-        // conversion produces INT64_MIN, whose low word is zero. Avoid C++ UB.
-        uint32_t intervals = 0;
-        if (std::isfinite(ratio) && double(ratio) >= -0x1p63 &&
-            double(ratio) < 0x1p63)
-          intervals = static_cast<uint32_t>(static_cast<int64_t>(ratio));
-        step[axis] = extent / static_cast<float>(intervals);
-      }
-    }
-    out.values.resize(uint64_t(palette_count) * 3);
-    uint64_t bit = 0;
-    for (uint32_t entry = 0; entry < palette_count; ++entry)
-      for (unsigned axis = 0; axis < 3; ++axis) {
-        const unsigned width = q->component_bits[axis];
-        const uint32_t value = packed_bits(packed, bit, width);
-        bit += width;
-        // Native decoding performs separate binary32 multiply and addition.
-        // Retain this rounding even in consumer builds which enable FMA.
-        volatile float product = static_cast<float>(value) * step[axis];
-        const float decoded = product + q->bounds[axis];
-        out.values[uint64_t(entry) * 3 + axis] = decoded;
-        q->finite = q->finite && std::isfinite(decoded);
-      }
+    decode_coordinate_palette(*q,out.values);
     out.quantization = std::move(q);
   } else {
     const uint64_t floats = raw ? count * 3 : r.u32();

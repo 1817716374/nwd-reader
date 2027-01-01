@@ -31,26 +31,48 @@ geometry_checksums(const Model &, const Options & = {});
 std::vector<GeometryChecksumComparison>
 geometry_checksums(const Scene &, Id model, const Options & = {});
 
-// Index a possible high-precision source. Keep this model alive and
-// unchanged. Consumers can query multiple compressed models concurrently.
+enum class NormalSourcePolicy {
+  direct_only,
+  // Allow a retained, nonzero saved key if all supported channels match.
+  // Inspect evidence before using any candidate from a converted model.
+  include_retained
+};
+struct NormalSourceEvidence {
+  bool direct_match = false;
+  unsigned uv_passes = 0; // first exact replay, zero if no packed UV
+};
 struct NormalSourceMatch {
   enum class Status { unsupported, no_key, mismatch, unique, ambiguous };
   Status status = Status::unsupported;
   // Reference IDs in the source model, never compressed-model IDs.
   std::vector<Id> references;
+  std::vector<NormalSourceEvidence> evidence; // parallel to references
 };
+// Keep the source alive and unchanged. Concurrent queries are supported.
 class NormalSourceIndex {
   const Model *source_;
-  std::vector<std::pair<uint32_t, Id>> by_key_;
+  struct Entry {
+    uint32_t key;
+    Id reference;
+    bool direct;
+  };
+  std::vector<Entry> by_key_;
+  Options opts_;
 
 public:
-  explicit NormalSourceIndex(const Model &source, const Options & = {});
-  NormalSourceIndex(const Model &&, const Options & = {}) = delete;
-  // Type 94, one type 100 channel, unquantized coordinates. Compare the
-  // reference frame, strip order, XYZ slots and every retained normal bit.
+  explicit NormalSourceIndex(
+      const Model &source, const Options & = {},
+      NormalSourcePolicy = NormalSourcePolicy::direct_only);
+  NormalSourceIndex(const Model &&, const Options & = {},
+                    NormalSourcePolicy = NormalSourcePolicy::direct_only) =
+      delete;
+  // Type 94 with type 100 normals, optional type 58 color and type 61 UV.
+  // Source positions and UV must be unquantized, source colors full width.
+  // Match reference frame, strip order, slots and encoded attributes.
   // Counts references and compared array entries against max_work.
   NormalSourceMatch find(const Model &compressed, Id reference,
                          uint64_t max_work = 50000000,
-                         uint64_t max_matches = 1000000) const;
+                         uint64_t max_matches = 1000000,
+                         unsigned max_uv_passes = 4) const;
 };
 } // namespace nwd
