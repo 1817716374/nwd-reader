@@ -32,7 +32,8 @@ class CacheComparison {
            text(l.strings[0], r.strings[0]) && text(l.strings[1], r.strings[1]);
   }
   bool option(const CacheOption &a, const CacheOption &b) const {
-    return a.flags == b.flags && a.name == b.name && value(a.value, b.value) &&
+    return a.flags == b.flags && a.name_is_null == b.name_is_null &&
+           a.name == b.name && value(a.value, b.value) &&
            options(a.children, b.children);
   }
   bool options(const std::vector<CacheOption> &a,
@@ -48,41 +49,112 @@ class CacheComparison {
 public:
   CacheComparison(const ObjectGraph &a, const ObjectGraph &b)
       : left(a), right(b) {}
-  bool matches(const NwfReference &ref, const CacheMetadata &cache) const {
-    if (cache.flags || cache.saved_state || cache.source_sheet != ref.partition ||
-        cache.source_filename != ref.original_path || !cache.source_size ||
-        cache.source_timestamp <= 0 || cache.plugins.empty() ||
-        cache.plugins.front().name != ref.plugin ||
-        cache.plugins.size() != ref.cache_plugins.size() ||
-        !options(ref.cache_options, cache.options))
-      return false;
-    for (size_t i = 0; i < cache.plugins.size(); ++i) {
-      const auto &a = ref.cache_plugins[i], &b = cache.plugins[i];
-      if (a.name != b.name || a.version != b.version ||
-          a.has_options != b.has_options || !option(a.options, b.options))
-        return false;
+  NwcCacheComparison compare(const NwfReference &ref,
+                             const CacheMetadata &cache) const {
+    using Status = NwcCacheStatus;
+    NwcCacheComparison result;
+    auto fail = [&](Status status) {
+      result.status = status;
+      return result;
+    };
+    const bool legacy = ref.cache_format == NwfCacheFormat::nw5_validation;
+    if (legacy) {
+      if (cache.version != 5 || !cache.legacy || cache.legacy->prefix_word ||
+          cache.legacy->trailing_words[0] || cache.legacy->trailing_words[1] ||
+          !ref.collapse_type)
+        return result;
+    } else if (ref.cache_format != NwfCacheFormat::plugin_options ||
+               cache.version != 7 || cache.legacy)
+      return result;
+    if (cache.source_filename.empty() || cache.source_filename_is_null ||
+        ref.original_path_is_null || cache.source_filename != ref.original_path)
+      return fail(Status::source_path);
+    if (cache.source_sheet != ref.partition)
+      return fail(Status::source_sheet);
+    if (cache.flags || cache.saved_state || !cache.source_size ||
+        cache.source_timestamp <= 0)
+      return fail(Status::source_metadata);
+    if (ref.plugin.empty() || ref.plugin_is_null)
+      return fail(Status::plugin);
+    if (legacy) {
+      const auto &v = *cache.legacy;
+      if (v.plugin_is_null || ref.cache_validation_plugin_is_null ||
+          v.plugin != ref.plugin || v.plugin != ref.cache_validation_plugin)
+        return fail(Status::plugin);
+      if (v.plugin_version < 0 ||
+          v.plugin_version != ref.cache_validation_version)
+        return fail(Status::plugin_version);
+      if (v.collapse_type != *ref.collapse_type)
+        return fail(Status::collapse_type);
+      if (v.option_count < 0 || v.option_count != ref.legacy_option_value_count ||
+          size_t(v.option_count) != v.option_values.size() ||
+          v.option_values.size() != ref.legacy_option_values.size())
+        return fail(Status::option_count);
+      for (size_t i = 0; i < v.option_values.size(); ++i)
+        if (!value(ref.legacy_option_values[i], v.option_values[i])) {
+          result.option = static_cast<Id>(i);
+          return fail(Status::option_value);
+        }
+    } else {
+      if (cache.plugins.empty() || cache.plugins.front().name != ref.plugin ||
+          cache.plugins.size() != ref.cache_plugins.size())
+        return fail(Status::plugin);
+      for (size_t i = 0; i < cache.plugins.size(); ++i) {
+        result.plugin = static_cast<Id>(i);
+        const auto &a = ref.cache_plugins[i], &b = cache.plugins[i];
+        if (a.name != b.name || a.name_is_null != b.name_is_null)
+          return fail(Status::plugin);
+        if (a.version != b.version)
+          return fail(Status::plugin_version);
+        if (a.has_options != b.has_options || !option(a.options, b.options))
+          return fail(Status::option_value);
+      }
+      result.plugin = none;
+      if (ref.cache_options.size() != cache.options.size())
+        return fail(Status::option_count);
+      for (size_t i = 0; i < cache.options.size(); ++i)
+        if (!option(ref.cache_options[i], cache.options[i])) {
+          result.option = static_cast<Id>(i);
+          return fail(Status::option_value);
+        }
     }
-    // The NWF additionally records the primary input among its XRefs.
-    // All other dependencies, including missing ones, must agree in order.
-    bool primary = false;
+    // Only the NWF includes the primary source among the XRefs.
     size_t i = 0;
-    for (const auto &a : ref.cached_files) {
-      if (a.path == ref.original_path) {
-        if (primary || a.size != cache.source_size ||
+    for (size_t j = 0; j < ref.cached_files.size(); ++j) {
+      const auto &a = ref.cached_files[j];
+      result.reference = static_cast<Id>(j);
+      if (!a.path_is_null && a.path == ref.original_path) {
+        if (result.primary != none)
+          return fail(Status::duplicate_primary);
+        result.primary = result.reference;
+        if (a.size != cache.source_size ||
             a.timestamp != uint64_t(cache.source_timestamp))
-          return false;
-        primary = true;
+          return fail(Status::primary_metadata);
         continue;
       }
       if (i == cache.references.size())
-        return false;
-      const auto &b = cache.references[i++];
+        return fail(Status::dependency);
+      const auto &b = cache.references[i];
       if (a.name != b.name || a.path != b.path ||
           a.name_is_null != b.name_is_null || a.path_is_null != b.path_is_null ||
-          a.size != b.size || a.timestamp != b.timestamp)
-        return false;
+          a.size != b.size || a.timestamp != b.timestamp) {
+        result.dependency = static_cast<Id>(i);
+        return fail(Status::dependency);
+      }
+      ++i;
     }
-    return primary && i == cache.references.size();
+    result.reference = none;
+    if (result.primary == none)
+      return fail(Status::missing_primary);
+    if (i != cache.references.size()) {
+      result.dependency = static_cast<Id>(i);
+      return fail(Status::dependency);
+    }
+    result.status = Status::matched;
+    return result;
+  }
+  bool matches(const NwfReference &ref, const CacheMetadata &cache) const {
+    return compare(ref, cache).matched();
   }
 };
 } // namespace nwd::detail

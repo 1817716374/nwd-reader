@@ -4157,12 +4157,14 @@ struct CacheOption {
                // or SavedItems.objects
   uint32_t flags = 0; // nested option-set flags when value.tag == 0
   std::vector<CacheOption> children;
+  bool name_is_null = false;
 };
 struct CachePlugin {
   std::string name;
   int32_t version = 0;
   bool has_options = false;
   CacheOption options; // root option set; unnamed
+  bool name_is_null = false;
 };
 enum class NwfCacheFormat : uint8_t {
   none,
@@ -4208,6 +4210,11 @@ struct NwfReference {
   int32_t cache_validation_version = -1, legacy_option_value_count = 0;
   std::optional<int32_t> collapse_type;
   std::vector<Value> legacy_option_values;
+  // Null markers for serialized strings. Absent versioned fields stay false.
+  bool name_is_null = false, original_path_is_null = false,
+       partition_is_null = false, display_name_is_null = false,
+       plugin_is_null = false, extra_is_null = false,
+       cache_validation_plugin_is_null = false;
 };
 // These legacy tables are flat in stream order. Rows parallel SavedItems.items
 // (normalized types 61 and 60). No modern name, parent or date flags are
@@ -4939,6 +4946,7 @@ struct LegacyCacheValidation {
   int32_t option_count = 0;
   std::vector<Value> option_values; // ordered, IDs in CacheMetadata.objects
   std::array<uint32_t, 2> trailing_words{}; // raw, may include padding
+  bool plugin_is_null = false;
 };
 struct CacheMetadata {
   int32_t version = 0;
@@ -4952,7 +4960,37 @@ struct CacheMetadata {
   bool saved_state = false;
   ObjectGraph objects;
   std::optional<LegacyCacheValidation> legacy; // cache module 5 only
+  bool source_filename_is_null = false, source_sheet_is_null = false;
 };
+enum class NwcCacheStatus : uint8_t {
+  matched,
+  unsupported_layout,
+  source_path,
+  source_sheet,
+  source_metadata,
+  plugin,
+  plugin_version,
+  collapse_type,
+  option_count,
+  option_value,
+  missing_primary,
+  duplicate_primary,
+  primary_metadata,
+  dependency
+};
+struct NwcCacheComparison {
+  NwcCacheStatus status = NwcCacheStatus::unsupported_layout;
+  Id primary = none; // first primary in NwfReference::cached_files
+  Id plugin = none;  // modern plugin index, or none for top-level options
+  Id option = none;  // first differing top-level or ordered option
+  Id reference = none, dependency = none; // failing rows in NWF and NWC
+  bool matched() const noexcept { return status == NwcCacheStatus::matched; }
+};
+// Compare complete decoded snapshots. Pass the reference's owning graph
+// (NwfData::option_values or SavedItems::objects). No filesystem access.
+NwcCacheComparison compare_nwc_cache(const NwfReference &reference,
+                                     const ObjectGraph &values,
+                                     const CacheMetadata &cache);
 struct CacheDocumentName {
   // Some third-party NWD writers store a filename as the complete
   // LcOpDBCache payload instead of a versioned cache metadata record.

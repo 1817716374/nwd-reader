@@ -2562,13 +2562,13 @@ void detail::read_cache_metadata(CacheMetadata &v, Cursor &r, uint32_t version,
   v.version = r.read<int32_t>();
   if (v.version == 5 && version >= 72 && version < 92) {
     auto &legacy = v.legacy.emplace();
-    legacy.plugin = r.string();
+    legacy.plugin = r.string(&legacy.plugin_is_null);
     legacy.plugin_version = r.read<int32_t>();
     legacy.collapse_type = r.read<int32_t>();
     legacy.prefix_word = r.u32();
     if (legacy.prefix_word != 0)
       throw UnsupportedLayout("legacy cache prefix word");
-    v.source_filename = r.string();
+    v.source_filename = r.string(&v.source_filename_is_null);
     v.source_timestamp = r.read<int64_t>();
     v.source_size = r.u64();
     ObjectReader objects(r.data, v.objects, version, options);
@@ -2584,8 +2584,8 @@ void detail::read_cache_metadata(CacheMetadata &v, Cursor &r, uint32_t version,
   if (v.version != 7)
     throw UnsupportedLayout("cache metadata module version");
   v.flags = r.u32();
-  v.source_filename = r.string();
-  v.source_sheet = r.string();
+  v.source_filename = r.string(&v.source_filename_is_null);
+  v.source_sheet = r.string(&v.source_sheet_is_null);
   v.source_timestamp = r.read<int64_t>();
   v.source_size = r.u64();
   ObjectReader objects(r.data, v.objects, version, options);

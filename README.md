@@ -971,6 +971,25 @@ For NWF references using `LcNwcLoaderPlugin:`, `load_project()` looks for a same
 
 Check `node.used_nwc_companion` and `node.requested_path` for the original reference. After a successful load, `project.sources[node.source].path` identifies the NWC. Unverified or ambiguous candidates leave the reference unresolved with `unverified_nwc_cache` or `ambiguous_nwc_cache`. The loader checks the size of a local input when available. It reads a saved snapshot and cannot detect same-size edits or convert source formats such as DWG or RVT.
 
+**旧版缓存和匹配诊断 / Legacy caches and match diagnostics**
+
+对于版本 72–91 的 NW5 引用，`load_project()` 仅在源文件缺失时查找同名的模块 5 NWC。候选文件须含几何和唯一的根缓存块。引用插件、验证插件和导出插件名称须一致。版本、折叠类型、有序选项、源路径、时间、大小和依赖都要匹配。仅使用唯一匹配的候选，显式 `remaps` 优先。设置 `use_nwc_companions = false` 可关闭查找。检查引用节点的 `used_nwc_companion` 和 `status`。这些检查只能核对保存的信息，无法证明源文件内容相同。
+
+For NW5 references in versions 72–91, `load_project()` checks same-stem module 5 NWC files only when the original input is missing. It requires embedded geometry, one root cache block and identical reference, validation and exporter plugin names. Plugin version, collapse type, ordered options, source path, timestamp, size and dependencies must agree. Only a unique match is used. Explicit `remaps` take priority. Disable lookup with `use_nwc_companions = false`. Inspect the reference node’s `used_nwc_companion` and `status`. Matching saved metadata does not establish file content identity.
+
+```cpp
+// nwf is an nwd::NwfData. cache is a fully decoded nwd::CacheMetadata.
+auto result = nwd::compare_nwc_cache(nwf.references.at(i), nwf.option_values, cache);
+if (result.matched()) {
+    const auto& input = nwf.references.at(i).cached_files.at(result.primary);
+    // input.path, input.timestamp, input.size
+}
+```
+
+`compare_nwc_cache` 比较模块 5 或 7 的已完整解码记录，不访问磁盘。碰撞块内的引用应传入所属的 `SavedItems::objects`。检查 `status` 及可用的 `plugin`、`option`、`reference`（NWF 行）和 `dependency`（NWC 行）索引，缺失索引为 `nwd::none`。插件内部选项不一致时返回插件索引。计数式引用表保留空名称的行。只有 `path_is_null` 为真时才省略时间和大小，保存为空字符串的路径仍包含这两个字段。
+
+`compare_nwc_cache` compares fully decoded module 5 or 7 records without filesystem access. Pass the owning `SavedItems::objects` for clash references. Inspect `status` and the available `plugin`, `option`, `reference` (NWF row) and `dependency` (NWC row) indices. Unavailable indices are `nwd::none`. A nested option mismatch identifies the plugin. Counted references retain rows with null names. Only `path_is_null` omits time and size. An allocated empty path still carries both fields.
+
 ### 节点 GUID
 
 当 NWF 的变换、材质等路径带有节点 GUID 时，`load_project()` 默认按需读取并复用所引用模型的 GUID 仓库。此时 `ProjectSource.products` 和 `Scene.products` 仍为空。如需在导入后查询仓库和其他产品块，请启用 `ProjectOptions.reader.products`。
@@ -3612,9 +3631,9 @@ Product support varies by block. Selection sets use a private path map before wi
 容器读取还识别带有明确 `lizlib` 标记的目录变体。若文件提供几何和实例、但没有原生分区或逻辑层级块，库会返回可读场景并在 `Scene::warnings` 中说明结构图缺失；不会伪造属性树或实例路径关联。四份同一第三方写入器的公开样本验证了该目录布局，但不能据此推断所有版本或写入器使用相同布局。对于其中短 UTF-8 basename 形式的 `LcOpDBCache`，产品块返回 `CacheDocumentName`；已知 version-7 二进制缓存元数据仍走原解析路径。
 Container reading also recognizes the explicitly tagged `lizlib` directory variant. If a file contains geometry and instances but omits the native partition or logical-hierarchy chunks, the library returns the available scene and reports the missing graph in `Scene::warnings`; it does not fabricate a property tree or instance-path associations. Four public samples from one third-party writer validate this directory layout, but do not imply that all versions or writers use it. For the short UTF-8 basename form of `LcOpDBCache` observed in those samples, the product block returns `CacheDocumentName`; the known version-7 binary cache metadata continues through its existing decoder.
 
-对于容器版本 72–91 的 `LcOpDBCache` 模块 5，`CacheMetadata::legacy` 提供导出插件、版本、折叠类型和按原顺序排列的 `option_values`。对象和字符串 ID 属于该块的 `CacheMetadata::objects`。源文件名、时间戳、大小和外部引用沿用公共字段。未确认含义的前缀和尾部字按原值保存，遇到非零变体时返回 `partial`。自动匹配同名 NWC 仍要求模块 7。
+对于容器版本 72–91 的 `LcOpDBCache` 模块 5，`CacheMetadata::legacy` 提供导出插件、版本、折叠类型和按原顺序排列的 `option_values`。对象和字符串 ID 属于该块的 `CacheMetadata::objects`。源文件名、时间戳、大小和外部引用沿用公共字段。未确认含义的前缀和尾部字按原值保存，遇到非零变体时返回 `partial`。旧版自动匹配的条件见[引用缓存](#nwf-引用的-nwc-缓存--nwc-snapshots-for-nwf-references)。
 
-For cache module 5 in container versions 72–91, `CacheMetadata::legacy` exposes the exporter, its version, the collapse type and ordered `option_values`. Resolve object and string IDs within `CacheMetadata::objects`. The source filename, timestamp, size and references use the common fields. Unknown prefix and trailing words are retained. Nonzero variants return `partial`. Automatic NWC companion matching still requires module 7.
+For cache module 5 in container versions 72–91, `CacheMetadata::legacy` exposes the exporter, its version, the collapse type and ordered `option_values`. Resolve object and string IDs within `CacheMetadata::objects`. The source filename, timestamp, size and references use the common fields. Unknown prefix and trailing words are retained. Nonzero variants return `partial`. See [NWC snapshots for NWF references](#nwf-引用的-nwc-缓存--nwc-snapshots-for-nwf-references) for the legacy matching rules.
 
 ```cpp
 nwd::Document file("model.nwd");

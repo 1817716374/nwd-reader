@@ -33,17 +33,39 @@ static std::array<uint8_t, 16> guid(Cursor &r) {
 static std::array<double, 3> vector3(Cursor &r) {
   return {r.f64(), r.f64(), r.f64()};
 }
+static uint32_t cache_count(Cursor &r, uint64_t &budget, size_t minimum) {
+  const auto n = r.u32();
+  require(n <= budget, "cache count limit");
+  require(n <= (r.data.size() - r.pos) / minimum, "truncated cache array");
+  budget -= n;
+  return n;
+}
+
+// All counted encodings (direct XRefs from 63, NW5 from 72, and modern
+// plugin data) consume both strings. Only a null path omits time and size.
+static void read_counted_cache_xrefs(Cursor &r,
+                                     std::vector<CachedReference> &files,
+                                     uint64_t &budget) {
+  const auto n = cache_count(r, budget, 8);
+  files.reserve(files.size() + n);
+  for (uint32_t i = 0; i < n; ++i) {
+    CachedReference file;
+    file.name = r.string(&file.name_is_null);
+    file.path = r.string(&file.path_is_null);
+    if (!file.path_is_null) {
+      file.timestamp = r.u64();
+      file.size = r.u64();
+    }
+    files.push_back(std::move(file));
+  }
+}
+
 void detail::read_cache_data(Cursor &r, std::vector<CachePlugin> &cache_plugins,
                              std::vector<CachedReference> &cached_files,
                              std::vector<CacheOption> &cache_options,
                              ObjectReader &object_reader,
                              const Options &options, uint64_t &budget) {
-  auto count = [&]() {
-    auto n = r.u32();
-    require(n <= std::min<uint64_t>(1000000, options.max_objects),
-            "NWF count limit");
-    return n;
-  };
+  budget = std::min({budget, uint64_t{1000000}, uint64_t(options.max_objects)});
   auto data_value = [&]() {
     return read_data_value(
         r, [&] { return object_reader.string(r); },
@@ -55,13 +77,11 @@ void detail::read_cache_data(Cursor &r, std::vector<CachePlugin> &cache_plugins,
         set.flags = r.u32();
         if (set.flags & 8)
           return;
-        auto n = count();
-        require(n <= budget, "cache option count limit");
-        budget -= n;
+        const auto n = cache_count(r, budget, 8);
         set.children.reserve(n);
         for (uint32_t i = 0; i < n; ++i) {
           CacheOption o;
-          o.name = r.string();
+          o.name = r.string(&o.name_is_null);
           o.value = data_value();
           if (o.value.tag == 0)
             option_set(o, depth + 1);
@@ -70,7 +90,7 @@ void detail::read_cache_data(Cursor &r, std::vector<CachePlugin> &cache_plugins,
       };
   auto plugin = [&]() {
     CachePlugin p;
-    p.name = r.string();
+    p.name = r.string(&p.name_is_null);
     p.version = r.read<int32_t>();
     auto has = r.u32();
     require(has <= 1, "invalid cache option boolean");
@@ -80,61 +100,23 @@ void detail::read_cache_data(Cursor &r, std::vector<CachePlugin> &cache_plugins,
     return p;
   };
   cache_plugins.push_back(plugin());
-  for (auto c = count(); c; --c)
+  for (auto c = cache_count(r, budget, 12); c; --c)
     cache_plugins.push_back(plugin());
-  for (auto c = count(); c; --c) {
-    CachedReference f;
-    f.name = r.string(&f.name_is_null);
-    r.align(4);
-    f.path = r.string(&f.path_is_null);
-    if (!f.path_is_null) {
-      f.timestamp = r.u64();
-      f.size = r.u64();
-    }
-    cached_files.push_back(std::move(f));
-  }
-  for (auto c = count(); c; --c) {
+  read_counted_cache_xrefs(r, cached_files, budget);
+  for (auto c = cache_count(r, budget, 8); c; --c) {
     CacheOption o;
-    o.name = r.string();
+    o.name = r.string(&o.name_is_null);
     o.value = data_value();
     cache_options.push_back(std::move(o));
   }
 }
-static void read_legacy_xrefs(Cursor &r,
-                              std::vector<CachedReference> &cached_files,
-                              uint32_t version, const Options &options,
-                              uint64_t &budget, bool skip_null_names) {
-  const auto xref_count = r.u32();
-  require(xref_count <= std::min<uint64_t>(1000000, options.max_objects),
-          "legacy NWF cache count limit");
-  require(xref_count <= budget, "legacy NWF cache resource limit");
-  require(xref_count <= (r.data.size() - r.pos) / 4,
-          "truncated legacy cache references");
-  budget -= xref_count;
-  cached_files.reserve(cached_files.size() + xref_count);
-  for (uint32_t i = 0; i < xref_count; ++i) {
-    CachedReference file;
-    file.name = r.string(&file.name_is_null);
-    // NW5 validation counts null names but does not construct an xref. The
-    // preceding xref-only encoding still reads the full xref object.
-    if (skip_null_names && file.name_is_null)
-      continue;
-    file.path = r.string(&file.path_is_null);
-    if (version >= 62 && !file.path_is_null) {
-      file.timestamp = r.u64();
-      file.size = r.u64();
-    }
-    cached_files.push_back(std::move(file));
-  }
-}
-
 static void read_legacy_cache_data(Cursor &r, NwfReference &reference,
                                    ObjectReader &object_reader,
                                    uint32_t version, const Options &options,
                                    uint64_t &budget) {
   reference.legacy_cache_encoding = true;
   reference.cache_format = NwfCacheFormat::nw5_validation;
-  reference.cache_validation_plugin = r.string();
+  reference.cache_validation_plugin = r.string(&reference.cache_validation_plugin_is_null);
   reference.cache_validation_version = r.read<int32_t>();
   if (version >= 72)
     reference.collapse_type = r.read<int32_t>();
@@ -149,7 +131,8 @@ void detail::read_nw5_cache_tail(Cursor &r, std::vector<CachedReference> &files,
                                  int32_t &count, std::vector<Value> &values,
                                  ObjectReader &objects, uint32_t version,
                                  const Options &options, uint64_t &budget) {
-  read_legacy_xrefs(r, files, version, options, budget, true);
+  require(version >= 72 && version < 92, "unsupported NW5 cache version");
+  read_counted_cache_xrefs(r, files, budget);
   count = r.read<int32_t>();
   if (count <= 0)
     return;
@@ -179,18 +162,19 @@ void detail::read_source_references(Cursor &r,
   };
   uint64_t budget = std::min<uint64_t>(1000000, options.max_objects);
   auto n = count();
+  require(n <= (r.data.size() - r.pos) / 112, "truncated source references");
   references.reserve(n);
   for (uint32_t i = 0; i < n; ++i) {
     NwfReference x;
-    x.name = r.string();
-    x.original_path = r.string();
+    x.name = r.string(&x.name_is_null);
+    x.original_path = r.string(&x.original_path_is_null);
     if (version >= 217)
-      x.partition = r.string();
+      x.partition = r.string(&x.partition_is_null);
     if (version >= 251) {
       x.source_guid = guid(r);
-      x.display_name = r.string();
+      x.display_name = r.string(&x.display_name_is_null);
     }
-    x.plugin = r.string();
+    x.plugin = r.string(&x.plugin_is_null);
     if (version < 64) {
       x.legacy_override_patch = NwfLegacyOverridePatch{r.u32(), r.u32()};
     }
@@ -212,12 +196,12 @@ void detail::read_source_references(Cursor &r,
     }
     if (version >= 80) {
       x.extra_enum = r.u32();
-      x.extra = r.string();
+      x.extra = r.string(&x.extra_is_null);
     }
     if (version >= 63 && version < 72) {
       x.legacy_cache_encoding = true;
       x.cache_format = NwfCacheFormat::legacy_xrefs;
-      read_legacy_xrefs(r, x.cached_files, version, options, budget, false);
+      read_counted_cache_xrefs(r, x.cached_files, budget);
     } else if (version >= 72 && version < 92)
       read_legacy_cache_data(r, x, object_reader, version, options, budget);
     else if (version >= 92) {

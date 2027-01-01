@@ -24,6 +24,11 @@
 #include <unordered_map>
 #include <unordered_set>
 namespace nwd {
+NwcCacheComparison compare_nwc_cache(const NwfReference &reference,
+                                     const ObjectGraph &values,
+                                     const CacheMetadata &cache) {
+  return detail::CacheComparison(values, cache.objects).compare(reference, cache);
+}
 namespace {
 using namespace detail;
 using Matrix = std::array<double, 16>;
@@ -748,13 +753,15 @@ class Loader {
           return nullptr;
         index = i;
       }
-      if (!geometry || index == doc.chunks().size() || doc.version() < 92)
+      if (!geometry || index == doc.chunks().size() || doc.version() < 72)
         return nullptr;
       auto raw = doc.read_chunk(index);
       Cursor cursor(raw, "NWC cache metadata");
       auto metadata = std::make_unique<CacheMetadata>();
       read_cache_metadata(*metadata, cursor, doc.version(), options.reader);
       cursor.exact();
+      if (metadata->version != (doc.version() < 92 ? 5 : 7))
+        return nullptr;
       entry.metadata = std::move(metadata);
       entry.document = std::move(doc);
     } catch (const Error &) {
@@ -768,9 +775,16 @@ class Loader {
                            ProjectNode &node) {
     auto direct = resolve(owner, r.original_path, data.path_remaps);
     if (!options.use_nwc_companions || direct.status == "ambiguous" ||
-        !r.plugin.starts_with("LcNwcLoaderPlugin:") ||
-        r.cache_format != NwfCacheFormat::plugin_options ||
-        r.original_path.empty() || r.cache_plugins.empty())
+        r.original_path.empty())
+      return direct;
+    if (r.cache_format == NwfCacheFormat::nw5_validation) {
+      // Old projects may reference a directly readable source (e.g. 3DS).
+      if (direct.status != "missing" || r.plugin.empty() ||
+          r.cache_validation_plugin != r.plugin || r.cached_files.empty())
+        return direct;
+    } else if (!r.plugin.starts_with("LcNwcLoaderPlugin:") ||
+               r.cache_format != NwfCacheFormat::plugin_options ||
+               r.cache_plugins.empty())
       return direct;
     auto original = path(r.original_path);
     const auto ext = key(original.extension());
@@ -806,8 +820,7 @@ class Loader {
       found = true;
       const auto *metadata = companion_metadata(candidate.file);
       if (!metadata ||
-          !CacheComparison(data.option_values, metadata->objects).matches(
-              r, *metadata))
+          !compare_nwc_cache(r, data.option_values, *metadata).matched())
         continue;
       if (!direct.file.empty()) {
         std::error_code ec;
