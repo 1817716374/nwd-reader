@@ -1,3 +1,12 @@
+namespace {
+bool complete_transform(const AnimationKeyFrame &k, uint32_t version,
+                        uint32_t mask) {
+  return !k.ignored_flags(version) &&
+         (version < 115 || !(k.flags & 0x67u & ~mask)) &&
+         k.scale_size.has_value() == k.scale_orientation.has_value();
+}
+} // namespace
+
 AnimatorFrame
 animator_frame(const AnimationKeyFrame &k, uint32_t version,
                double length_scale,
@@ -31,9 +40,7 @@ animator_frame(const AnimationKeyFrame &k, uint32_t version,
   }
   if (k.translation)
     translation = scaled(*k.translation);
-  if (!finite(translation) || k.ignored_flags(version) ||
-      (version >= 115 && (k.flags & 0x67u & ~mask)) ||
-      k.scale_size.has_value() != k.scale_orientation.has_value())
+  if (!finite(translation) || !complete_transform(k, version, mask))
     return out;
   auto rotate = [](const Quat &q) {
     auto r = detail::quaternion_matrix(q);

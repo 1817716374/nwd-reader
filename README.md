@@ -1629,6 +1629,44 @@ void inspect_tracks(const nwd::Project& project, nwd::Id owner, nwd::Id block,
 
 `animator_frame` returns a column-major matrix for one key in saved units. For metres, pass the owning scene’s metres per unit as the third argument. The optional fourth argument takes a raw pivot from `center_source`. Explicit centers take precedence. Tool orientation remains separate. Channel 16 passes from the raw `opacity` field to core frame `transparency` without inversion. Inspect the raw flags and channels when the matrix is absent. Track composition, interpolation and enclosing placement are outside this query.
 
+**按时间读取动画轨道 / Sampling Animator tracks**
+
+对已解码的 `LcAnSavedAnimationsElement` 块构建一次 `AnimatorTimeline`，可供多个线程只读查询。索引借用原始数据，使用期间请保留该数据，不要移动或修改它。`frames(id)` 按时间返回原始帧 ID，同一时刻按文件顺序排列。`interval` 只定位区间，`sample` 还返回该时刻的轨道值。两者都按秒查询，时间查找复杂度为 O(log n)。
+
+Build one `AnimatorTimeline` per decoded `LcAnSavedAnimationsElement` block and share it across readers. Keep the source alive, unmoved and unchanged. `frames(id)` lists original item IDs by time, preserving file order for ties. Both `interval` and `sample` locate the interval in O(log n) using seconds. Only `sample` evaluates the value.
+
+```cpp
+#include <nwd/animator.hpp>
+
+void inspect_time(const nwd::ProductData& data, nwd::Id block, double seconds) {
+    const nwd::AnimatorTimeline timeline(data, block);
+    for (auto id : timeline.tracks()) {
+        if (!timeline.valid(id))
+            continue;
+        auto sample = timeline.sample(id, seconds);
+        if (!sample)
+            continue;
+        const auto& span = sample->interval; // left and right are SavedItems IDs
+        if (auto frame = std::get_if<nwd::AnimatorFrame>(&sample->value)) {
+            (void)frame->matrix;
+        } else if (auto camera = std::get_if<nwd::Camera>(&sample->value)) {
+            (void)camera->position;
+        } else {
+            const auto& clip = std::get<nwd::LoadedClipSet>(sample->value);
+            (void)clip.planes;
+            (void)sample->clip_held;
+        }
+        (void)span;
+    }
+}
+```
+
+- `tracks()` 包含已加载但未激活的轨道。调用方负责判断激活状态、场景调度、轨道叠加和外层放置。循环和往返使用轨道标志。用 `AnimatorSampleOptions::clock` 指定播放窗口终点及倒放。空轨道或无效轨道没有区间。无法解码的通道可能导致取样为空，无效参数或数值错误可能抛出 `nwd::Error`。
+- 结果沿用文件单位。选择轨道返回矩阵、颜色和透明度，可用 `propagate_center` 为缺失中心的帧沿用首个显式中心。相机在帧间插值位置、朝向和视场高度，其他参数沿用起始帧。剖切面沿法向移动，剖切框插值两个角点。无法一起插值时保留起始剖切集并标记 `clip_held`。
+
+- `tracks()` includes inactive loaded tracks. The caller handles activation, scene scheduling, composition and enclosing placement. Track flags control looping and ping-pong. Set the playback window end and reverse direction with `AnimatorSampleOptions::clock`. Empty or invalid tracks have no interval. Unsupported channels can yield an empty sample. Invalid arguments and numeric errors can throw `nwd::Error`.
+- Values use saved units. Selection tracks return a matrix, color and transparency. Enable `propagate_center` to supply the first explicit pivot where missing. Cameras interpolate position, orientation and height field while retaining the starting key’s other parameters. Section planes move along their normals and boxes interpolate both corners. Incompatible sections keep the starting set and report `clip_held`.
+
 **旧版区域求值 / Evaluating legacy zones**
 
 `options.zone_space` 默认关闭。确认区域的坐标系后，选择 `nwd::ZoneSpace::source_model`（NWD/NWC 源模型单位）或 `project_meters`（工程世界坐标，米）。区域仿射按选定坐标系解释。闭合长方体测试支持保存的点、线段和三角形，以及按默认级别生成的圆盘和圆柱侧面三角形。退化圆盘和圆柱的测试结果为未知。相交模式只需一个片段相交。完全包含要求同一路径的所有直接片段都在同一个区域内，再合并各区域的路径。查看 `zone_hit`、`stats.zones` 和组内问题。缺少引用、无效变换、旧式内联投影和无法判定的图元可能使结果不完整。产品拾取容差、运行时可见性和动态几何仍可能影响结果。

@@ -25,4 +25,7 @@ std::array<double, 16> clip_box_transform(const ClipBounds &,
 // Does not perform document placement or mutate the serialized source.
 TransformedClipBox transformed_clip_box(const ClipBoxState &,
                                         const std::array<double, 16> &);
+// Native normalized Hamilton product (rotation * old orientation).
+std::array<double, 4> composed_clip_orientation(const std::array<double, 4> &,
+                                                const std::array<double, 4> &);
 } // namespace nwd::detail

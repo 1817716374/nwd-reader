@@ -77,4 +77,59 @@ AnimatorMap animator_targets(const Scene &, Id block,
 AnimatorMap animator_targets(const Project &, Id owner, Id block,
                              const SelectionSearchOptions & = {},
                              std::span<const AnimatorFamily> = {});
+
+struct AnimatorClock {
+  // Elapsed seconds on one track, before repeat and ping-pong mapping.
+  // Set end_time for a finite enclosing playback window. No scene scheduling.
+  std::optional<double> end_time;
+  bool reverse = false;
+};
+struct AnimatorInterval {
+  Id track = none, left = none, right = none; // original SavedItems IDs
+  double local_time = 0, fraction = 0;
+  bool interpolating = false;
+};
+struct AnimatorSampleOptions {
+  AnimatorClock clock;
+  // Opt into the loaded track's first explicit pivot for missing centers.
+  bool propagate_center = false;
+  ClipLoadProfile clip_profile = ClipLoadProfile::reader_2026;
+};
+// Native frame units. The selection matrix includes the interpolated pivot.
+// elements on an intermediate frame describes the starting key's channels.
+// Inspect both source keys for raw fields such as tool pose and focal distance.
+struct AnimatorSample {
+  AnimatorInterval interval;
+  std::variant<AnimatorFrame, Camera, LoadedClipSet> value;
+  // An incompatible pair of section keys holds the earlier set.
+  bool clip_held = false;
+};
+// Borrow a decoded Animator block. Keep it alive and unchanged. The index
+// stores item IDs, not frame payloads. Concurrent const queries are supported.
+class AnimatorTimeline {
+  struct Entry {
+    Id begin = 0, end = 0, center = none;
+    bool valid = true;
+  };
+  const SavedItems *saved_;
+  uint32_t version_;
+  std::vector<Id> lookup_, order_, tracks_;
+  std::vector<Entry> entries_;
+  const Entry &entry(Id track) const;
+
+public:
+  explicit AnimatorTimeline(const ProductData &, Id block,
+                            uint64_t max_items = 20000000);
+  AnimatorTimeline(const ProductData &&, Id, uint64_t = 20000000) = delete;
+  // Loaded tracks, including inactive ones. Apply activation separately.
+  std::span<const Id> tracks() const noexcept { return tracks_; }
+  // Empty and invalid tracks yield no interval. Invalid key times or
+  // incompatible children cannot be ordered. Check valid() first.
+  bool valid(Id track) const { return entry(track).valid; }
+  std::span<const Id> frames(Id track) const;
+  std::optional<AnimatorInterval> interval(Id track, double seconds,
+                                           AnimatorClock = {}) const;
+  std::optional<AnimatorSample> sample(Id track, double seconds,
+                                       AnimatorSampleOptions = {}) const;
+};
 } // namespace nwd

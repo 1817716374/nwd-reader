@@ -45,6 +45,12 @@ std::array<double, 4> compose(const std::array<double, 4> &old,
 }
 } // namespace
 
+std::array<double, 4>
+composed_clip_orientation(const std::array<double, 4> &old,
+                          const std::array<double, 4> &rotation) {
+  return compose(old, rotation);
+}
+
 ClipBounds affine_clip_bounds(const ClipBounds &source,
                               const std::array<double, 16> &m) {
   affine(m);
