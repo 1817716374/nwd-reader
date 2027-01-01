@@ -165,6 +165,9 @@ ConversionStyles conversion_styles(const RfaTopology &t,
   return out;
 }
 
+} // namespace
+#include "rfa_triangles.inc"
+namespace {
 struct ConversionRoot {
   RfaAssembly assembly;
   std::map<Id, ConversionStyles> styles;
@@ -421,9 +424,10 @@ struct ConversionContext {
 };
 } // namespace
 
-RfaConversion rfa_conversion(const Project &project, Id node,
-                             const Scene &merged, Id model,
-                             const Options &options) {
+static RfaConversion convert_family(const Project &project, Id node,
+                                    const Scene &merged, Id model,
+                                    const Options &options,
+                                    std::vector<RfaFragmentFaces> *fragments) {
   using namespace detail::matrix4;
   using S = RfaConversion::Status;
   RfaConversion out;
@@ -487,6 +491,20 @@ RfaConversion rfa_conversion(const Project &project, Id node,
       {},    {}};
   context.saved_links(project, *owner, meters);
   context.groups();
+  if (fragments) {
+    attribution::Jobs jobs;
+    for (Id i = 0; i < out.groups.size(); ++i) {
+      auto &group = out.groups[i];
+      if (group.status != ConversionStatus::corroborated)
+        continue;
+      auto root = lookup(context.doc, group.root_entity);
+      const auto &assembly = context.roots.at(root.index).assembly;
+      auto &frame = assembly.frames.at(group.frame);
+      jobs.add(group, i, assembly.definitions.at(frame.definition).topology,
+               multiply(out.to_merged, frame.to_root), *fragments, budget);
+    }
+    jobs.run(m, *fragments, budget, options.threads);
+  }
   out.status = S::indexed;
   return out;
 }
@@ -508,4 +526,18 @@ RfaMatrix rfa_converted_matrix(const RfaConversion &conversion,
       metric_frame(world_matrix(m, item), m.meters_per_unit));
   finite_matrix(matrix);
   return matrix;
+}
+
+RfaConversion rfa_conversion(const Project &project, Id node,
+                             const Scene &merged, Id model,
+                             const Options &options) {
+  return convert_family(project, node, merged, model, options, nullptr);
+}
+RfaTriangleMap rfa_triangle_map(const Project &project, Id node,
+                                const Scene &merged, Id model,
+                                const Options &options) {
+  RfaTriangleMap result;
+  result.conversion =
+      convert_family(project, node, merged, model, options, &result.fragments);
+  return result;
 }

@@ -44,4 +44,47 @@ RfaConversion rfa_conversion(const Project &, Id node, const Scene &merged,
 // Pass the same unchanged scene. Only corroborated groups are accepted.
 RfaMatrix rfa_converted_matrix(const RfaConversion &, const Scene &merged,
                                Id instance);
+// Triangle attribution is geometric evidence, not a serialized face key.
+// The face and body are topology object IDs in the group's definition.
+struct RfaTriangleCandidate {
+  Id face = none, body = none;   // none for no unique body
+  uint8_t boundary_vertices = 0; // tested when choosing among several faces
+  uint8_t chord_vertices =
+      0; // used a recorded edge chord instead of the analytic surface
+};
+struct RfaTriangleMatch {
+  // 'boundary' prefers a single candidate with all three vertices on
+  // recorded chords. Retain the other candidates for independent review.
+  // 'planar' uses shared native samples and a connected planar mesh
+  // with a unique seed. All candidates remain accessible.
+  enum class Status {
+    unmatched,
+    unique,
+    boundary,
+    ambiguous,
+    degenerate,
+    planar
+  };
+  Status status = Status::unmatched;
+  Id face = none;          // unique, boundary or planar
+  Id first = 0, count = 0; // range in RfaFragmentFaces::candidates
+};
+struct RfaFragmentFaces {
+  enum class Status { unavailable, unsupported, missing_normals, evaluated };
+  Status status = Status::unavailable;
+  Id instance = none, group = none; // merged instance, conversion group
+  bool partial = false;             // at least one unsupported native face
+  // Same order as triples from triangle_indices(), including distinct
+  // slots whose positions collapse. No triangle reorder or vertex welding.
+  std::vector<RfaTriangleMatch> triangles;
+  std::vector<RfaTriangleCandidate> candidates;
+};
+struct RfaTriangleMap {
+  RfaConversion conversion;
+  std::vector<RfaFragmentFaces> fragments; // corroborated groups only
+};
+// Optional comparison for loaded type 94 strips with normal slots.
+// Uses the same revision checks, assemblies and budgets as rfa_conversion.
+RfaTriangleMap rfa_triangle_map(const Project &, Id node, const Scene &merged,
+                                Id model, const Options & = {});
 } // namespace nwd

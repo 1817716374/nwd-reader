@@ -747,6 +747,49 @@ void inspect_conversion(const nwd::Project& project, nwd::Id rfa_node,
 
 Indexing requires an explicit reference transform, a unique file GUID match and an affine file placement in the merged model. Check each group even when the result is `indexed`. A `corroborated` group agrees on root entity GUID, family placement chain, relevant primary records across partitions, material and bounds. Face IDs belong to the element’s topology in the first partition’s primary document. Instance IDs belong to the merged model. The lists have no pairwise correspondence. Bounds use edge samples and selected extrema on rectangular trims of surfaces of revolution, with a maximum component tolerance of 0.000001 metres. Reuse the result with the same unchanged scene. The returned matrices exclude enclosing project placements, overrides and animation.
 
+#### 从三角形查找族中的面 / Tracing triangles to family faces
+
+需要逐三角形查询时，使用 `rfa_triangle_map`。它包含上面的分组结果，复用装配和拓扑，并按片段并行处理已加载的类型 94 三角带。仅在材质组通过核对后尝试关联。下例仅采用所有面都能参与比较且只有一个候选面的结果。
+
+Call `rfa_triangle_map` for triangle-level queries. It includes the group result above, reuses assemblies and topology, and processes loaded type 94 strips in parallel by fragment. Only corroborated material groups participate. This example requires complete face coverage for comparison and a single candidate.
+
+```cpp
+#include <nwd/rfa_conversion.hpp>
+
+void inspect_faces(const nwd::Project& project, nwd::Id node,
+                   const nwd::Scene& scene, nwd::Id model) {
+    nwd::Options options;
+    options.threads = 4;
+    auto map = nwd::rfa_triangle_map(project, node, scene, model, options);
+    for (const auto& fragment : map.fragments) {
+        if (fragment.status != nwd::RfaFragmentFaces::Status::evaluated ||
+            fragment.partial)
+            continue;
+        const auto& group = map.conversion.groups.at(fragment.group);
+        for (const auto& triangle : fragment.triangles) {
+            if (triangle.status != nwd::RfaTriangleMatch::Status::unique)
+                continue;
+            const auto& hit = fragment.candidates.at(triangle.first);
+            // group.entity scopes hit.face and hit.body in the RFA topology.
+            // fragment.instance indexes scene.models[model].instances.
+            (void)group;
+            (void)hit;
+        }
+    }
+}
+```
+
+每个片段的 `triangles` 与 `triangle_indices` 输出的三元组同序。`first` 和 `count` 指向该片段的 `candidates`。面和实体几何对象编号属于族定义的拓扑图，`body` 无唯一归属时为 `none`。关联依据是顶点、法线、裁剪轮廓与边界采样，文件没有提供可直接核实的逐三角形面编号。支持平面、圆柱面、部分旋转曲面和直纹面的边界。缺少法线、缺少几何、尚不支持的类型和未能参与比较的面分别通过片段状态和 `partial` 标记报告。
+
+Each fragment’s `triangles` follow the triples returned by `triangle_indices`. Use `first` and `count` to access that fragment’s `candidates`. Face and body IDs refer to topology objects in the family definition. A nonunique or missing body is `none`. Matches are inferred from vertices, normals, trims and edge samples. No per-triangle face key has been verified in the file. Coverage includes planes, cylinders, selected surfaces of revolution and boundary samples on selected ruled surfaces. Check fragment status and `partial` for missing normals, unavailable geometry, unsupported types or skipped faces.
+
+| 状态 / Status | 含义 / Meaning |
+| --- | --- |
+| `unique` | 仅一个候选面 / One candidate passed the geometric checks |
+| `boundary` | 多个候选中仅一个面与三个顶点的边界证据一致 / Only one candidate has boundary evidence at all three vertices |
+| `planar` | 平面与圆角共边，平面有共享顶点槽的相邻网格支持 / Shared edge samples and connected vertex slots favor the plane over a tangent fillet |
+| `ambiguous`, `unmatched`, `degenerate` | 多解、无匹配或退化，`face` 保持为 `none` / Multiple matches, no match or collapsed triangle. The face stays `none` |
+
 ### FBX 几何与引用 / FBX geometry and references
 
 包含 [nwd/fbx.hpp](include/nwd/fbx.hpp) 后，可直接构造 `nwd::FbxData(file, options)`，也可从 `load_project()` 返回的 `ProjectSource::fbx` 读取。NWF 的多次引用共享同一文件的 FBX 数据，各自保留引用节点。优先级仍遵循工程的重映射和 NWC 缓存规则。`resolve_external_geometry = false` 会关闭 NWF 中直接引用的 FBX 加载。原生 FBX 源的 `scene` 和 `nwf` 均为空，文件版本见 `fbx->version`。字符串和数组视图要求源对象保持存活。
