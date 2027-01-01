@@ -1,10 +1,12 @@
 #include "internal.hpp"
 #include "utf8.hpp"
 #include "rcp_project_internal.hpp"
+#include "rcp_number.hpp"
 #include "guid_text.hpp"
 #include "nwd/rcp_octree.hpp"
 #include "rcp_geometry_internal.hpp"
 #include <numeric>
+#include <type_traits>
 #include <charconv>
 #include "expat/nwd_expat_prefix.h"
 #define XML_STATIC 1
@@ -923,6 +925,7 @@ struct RcpProjectDocument::Impl {
   RcpProjectCoordinates coordinates;
   std::vector<RcpProjectVoxelTreeRuntime> runtime;
   std::vector<RcpProjectScan> scans;
+  std::vector<RcpProjectScanGroup> scan_groups;
   std::vector<RcpProjectShot> shots;
   std::vector<RcpProjectGroup> groups;
   std::vector<RcpProjectRegionLayer> region_layers;
@@ -1055,27 +1058,18 @@ struct RcpProjectDocument::Impl {
       }
     if (const auto navigator =
             rcp_child_element(xml, root, "ProjectNavigator")) {
-      if (const auto scan_container =
-              rcp_child_element(xml, *navigator, "Scans"))
-        for (const auto node :
-             rcp_child_elements(xml, *scan_container, "Scan")) {
-          RcpProjectScan record;
-          record.xml_node = node;
-          record.id = xml.attribute(node, "ID");
-          record.title = xml.attribute(node, "Title");
-          record.virtual_scan = xml.attribute(node, "VirtualScan");
-          record.visible = xml.attribute(node, "Visible");
-          record.isolate_visible = xml.attribute(node, "IsolateVisible");
-          scans.push_back(std::move(record));
-        }
-      if (const auto states = rcp_child_element(xml, *navigator, "States")) {
-        // StateGroup may contain both groups and entries. Traverse only
-        // this schema path and avoid recursion with caller-defined XML limits.
+      // The two navigator trees have identical nesting rules. Only descend
+      // through their own group elements, even for large custom depth limits.
+      auto visit_tree = [&](std::string_view container, std::string_view group,
+                            std::string_view leaf, auto &groups, auto &entries) {
+        const auto tree = rcp_child_element(xml, *navigator, container);
+        if (!tree)
+          return;
         struct Frame {
           Id next, group;
         };
         const auto all = xml.nodes();
-        std::vector<Frame> stack{{all[*states].first_child, none}};
+        std::vector<Frame> stack{{all[*tree].first_child, none}};
         while (!stack.empty()) {
           const auto [node, parent] = stack.back();
           if (node == none) {
@@ -1086,20 +1080,29 @@ struct RcpProjectDocument::Impl {
           stack.back().next = item.next_sibling;
           if (item.kind != RcpXmlNodeKind::element)
             continue;
-          if (item.name == "StateGroup") {
-            auto group = static_cast<Id>(navigator_view_groups.size());
-            navigator_view_groups.push_back({node, parent,
-                xml.attribute(node, "ID"), xml.attribute(node, "Title")});
-            stack.push_back({item.first_child, group});
-          } else if (item.name == "ViewState") {
-            auto &record = navigator_view_states.emplace_back();
+          auto fill = [&](auto &record) {
             record.xml_node = node;
+            record.parent_group = parent;
             record.id = xml.attribute(node, "ID");
             record.title = xml.attribute(node, "Title");
-            record.parent_group = parent;
-          }
+            if constexpr (requires { record.visible; }) {
+              record.visible = xml.attribute(node, "Visible");
+              record.isolate_visible = xml.attribute(node, "IsolateVisible");
+            }
+            if constexpr (requires { record.virtual_scan; })
+              record.virtual_scan = xml.attribute(node, "VirtualScan");
+          };
+          if (item.name == group) {
+            auto id = static_cast<Id>(groups.size());
+            fill(groups.emplace_back());
+            stack.push_back({item.first_child, id});
+          } else if (item.name == leaf)
+            fill(entries.emplace_back());
         }
-      }
+      };
+      visit_tree("Scans", "ScanGroup", "Scan", scan_groups, scans);
+      visit_tree("States", "StateGroup", "ViewState", navigator_view_groups,
+                 navigator_view_states);
     }
     if (const auto project = rcp_child_element(xml, root, "Project")) {
       for (const auto node : rcp_child_elements(xml, *project, "ShotInfo")) {
@@ -1209,10 +1212,23 @@ struct RcpProjectDocument::Impl {
         runtime, [](const auto &record) { return record.id; });
     const auto scan_index =
         rcp_identity_index(scans, [](const auto &record) { return record.id; });
+    // A virtual panorama can share text with a physical runtime ID. Only
+    // unflagged or explicitly physical entries participate in runtime links.
+    auto physical_id = [](const RcpProjectScan &scan) {
+      if (scan.virtual_scan && detail::rcp_integer(*scan.virtual_scan) != 0)
+        return decltype(scan.id){};
+      return scan.id;
+    };
+    std::optional<std::remove_const_t<decltype(scan_index)>> filtered;
+    if (std::any_of(scans.begin(), scans.end(), [&](const auto &scan) {
+          return scan.id && !physical_id(scan);
+        }))
+      filtered.emplace(rcp_identity_index(scans, physical_id));
+    const auto &physical_index = filtered ? *filtered : scan_index;
     const auto region_layer_index = rcp_identity_index(
         region_layers, [](const auto &record) { return record.id; });
     rcp_link_identities(
-        runtime, runtime_index, scan_index,
+        runtime, runtime_index, physical_index,
         [](const auto &record) { return record.id; },
         [&](uint32_t i, RcpIdentityLinkStatus status,
             std::optional<uint32_t> target) {
@@ -1220,10 +1236,12 @@ struct RcpProjectDocument::Impl {
           runtime[i].scan_index = target;
         });
     rcp_link_identities(
-        scans, scan_index, runtime_index,
-        [](const auto &record) { return record.id; },
+        scans, physical_index, runtime_index, physical_id,
         [&](uint32_t i, RcpIdentityLinkStatus status,
             std::optional<uint32_t> target) {
+          if (status == RcpIdentityLinkStatus::missing_id && scans[i].id &&
+              !scans[i].id->empty())
+            status = RcpIdentityLinkStatus::no_match;
           scans[i].runtime_link = status;
           scans[i].voxel_tree_runtime_index = target;
         });
@@ -1309,6 +1327,10 @@ RcpProjectDocument::voxel_tree_runtime() const noexcept {
 }
 std::span<const RcpProjectScan> RcpProjectDocument::scans() const noexcept {
   return impl_->scans;
+}
+std::span<const RcpProjectScanGroup>
+RcpProjectDocument::scan_groups() const noexcept {
+  return impl_->scan_groups;
 }
 std::span<const RcpProjectShot> RcpProjectDocument::shots() const noexcept {
   return impl_->shots;

@@ -70,6 +70,44 @@ for (const auto &link : project.external_geometry_files) {
 
 `load_project()` shares an RCP reader across references to the same resolved project. Opening an RCP indexes its external scans, subject to its runtime record limit. Search paths, exact path remaps and the per-file voxel limit also apply to these scans. Set `ProjectOptions::max_external_rcp_runtime_records` to zero to disable linked RCP projects, or `load_external_rcs` to false to disable both RCP and RCS loading. For standalone readers, `RcpProjectOptions::max_runtime_records` bounds the number of records before opening external files.
 
+## Navigator scans and project resources
+
+`RcpProjectDocument::scans()` 按 XML 顺序包含多层 `ScanGroup` 内的扫描。沿 `parent_group` 回溯 `scan_groups()`，直至 `nwd::none`。扫描组保存导航树的标题、可见性和隔离值，与配准组分别编号。扫描序号只在当前文档内有效。含有嵌套组的文件请按 ID 重新定位扫描。
+
+`RcpProjectDocument::scans()` includes nested `ScanGroup` entries in XML order. Follow `parent_group` through `scan_groups()` until `nwd::none`. Navigator titles, visibility and isolation values have their own group hierarchy, independent of registration. Scan positions are local to the current document. Resolve IDs again when reading projects with nested groups.
+
+```cpp
+#include <nwd/rcp_resources.hpp>
+
+std::optional<nwd::RcpEmbeddedImage> project_preview(
+    const nwd::RcpResourceIndex& resources) {
+    constexpr auto role = nwd::RcpImageRole::preview;
+    if (resources.image(role).status != nwd::RcpImageMember::Status::unique)
+        return std::nullopt;
+    return resources.read_image(role, 16ull << 20);
+}
+
+std::optional<nwd::Id> attachment_index(
+    const nwd::RcpResourceIndex& resources, const nwd::RcpAnnotationRef& ref) {
+    if (!ref.guid)
+        return std::nullopt;
+    auto link = resources.find_attachment(*ref.guid);
+    if (link.status != nwd::RcpIdentityLinkStatus::unique)
+        return std::nullopt;
+    return link.index;
+}
+```
+
+- 用同一 `RcpProjectReader` 构造 `RcpResourceIndex` 和 `RcpAnnotationIndex`。把 `annotation.info.attachments` 中的条目传给示例函数，返回值索引 `resources.attachments()`。同一工程的 25D 视图可用 `view.scan.guid` 查询 `find_virtual_scan()`。无效、缺失和重复标识不会选中目标。
+- `navigator_virtual_scan(i)` 仅对标为虚拟的导航扫描匹配非零 GUID。普通扫描通过 `voxel_tree_runtime_index` 找到点云。虚拟扫描保留相机中心、上向量和眼点。保存视图使用所有导航扫描的 ID，重名 ID 的可见性保持未解析。
+- `metadata()` 提供版本、兼容版本、保存历史及显示开关。`publications()` 和附件保留保存的路径、用户与云端标识。索引不会访问这些路径或联网。构造预算 `max_records` 包含扫描、保存记录、资源和诊断。
+- `image()` 只检查目录。预览图要求唯一的 JPG 条目与正数 `ImageSize` 一致，截图按文件名 `rs_screenshot__.bmp` 匹配。`read_image()` 先检查字节限制，再解压并检查 CRC 和图像头，返回原始编码字节和尺寸。超限、歧义或无效头会抛出 `nwd::Error`。像素解码及内容校验交由调用方处理。
+
+- Construct both indexes from the same `RcpProjectReader`. Pass a member of `annotation.info.attachments` to the example function to obtain an index into `resources.attachments()`. Use a 25D view's `scan.guid` with `find_virtual_scan()` in the same project. Missing, invalid and duplicate identities produce no selected target.
+- `navigator_virtual_scan(i)` matches nonzero GUIDs only for flagged virtual scans. Physical entries use `voxel_tree_runtime_index`. Virtual scans retain camera center, up and eye vectors. Saved visibility uses all navigator IDs and remains unresolved for duplicates.
+- `metadata()` exposes versions, save history and display flags. Publication and attachment records retain paths, user and cloud IDs. No paths or network resources are opened by this index. The constructor's `max_records` budget includes navigator scans, save records, resources and diagnostics.
+- `image()` checks the directory only. Previews require a unique JPG of the positive declared `ImageSize`. Screenshots match the filename `rs_screenshot__.bmp`. `read_image()` enforces a byte limit before decompression, checks the CRC and image header, and returns encoded bytes with dimensions. Limit violations, ambiguous selections and invalid headers throw `nwd::Error`. The caller handles pixel decoding and content validation.
+
 ## Scan registration
 
 `RcpRegistrationIndex` 复用已解析的 XML，不打开外部文件。以下示例返回有唯一配准组且该组标记为已配准的扫描包围盒。

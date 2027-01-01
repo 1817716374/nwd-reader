@@ -1,5 +1,6 @@
 #include "nwd/rcp_annotations.hpp"
 #include "guid_text.hpp"
+#include "rcp_guid_link.hpp"
 #include "rcp_number.hpp"
 #include <algorithm>
 #include <map>
@@ -189,23 +190,12 @@ struct RcpAnnotationIndex::Impl {
     RcpAnnotationScan out{ref(i, key), {}, {}};
     if (out.guid) {
       out.match = project.find_scan(*out.guid);
-      out.shot = lookup_link(shots, *out.guid);
+      out.shot = detail::rcp_guid_link(shots, *out.guid);
     }
     return out;
   }
   RcpAnnotationLink find(const Guid &guid) const noexcept {
-    return lookup_link(lookup, guid);
-  }
-  static RcpAnnotationLink lookup_link(const std::map<Guid, Id> &by_guid,
-                                       const Guid &guid) noexcept {
-    if (guid == Guid{})
-      return {};
-    auto it = by_guid.find(guid);
-    if (it == by_guid.end())
-      return {Status::no_match, none};
-    if (it->second == none)
-      return {Status::ambiguous, none};
-    return {Status::unique, it->second};
+    return detail::rcp_guid_link(lookup, guid);
   }
   void resolve(RcpAnnotationRelation &r) {
     if (!r.guid)

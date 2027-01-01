@@ -1,5 +1,5 @@
 #include "nwd/rcp_registration.hpp"
-#include "rcp_number.hpp"
+#include "rcp_fields.hpp"
 #include <algorithm>
 #include <map>
 
@@ -86,74 +86,12 @@ bool RcpOrientedBox::contains(Point p) const noexcept {
   return true;
 }
 
-struct RcpRegistrationIndex::Impl {
-  RcpProjectDocument doc;
-  const RcpXmlDocument &xml;
+struct RcpRegistrationIndex::Impl : detail::RcpFields {
   RcpRegistrationProject project;
   std::vector<RcpRegistrationShot> shots;
   std::vector<RcpRegistrationGroup> groups;
   std::vector<RcpRegistrationMap> maps;
   std::vector<RcpPairMatchResult> matches;
-  std::vector<RcpViewIssue> issues;
-  uint64_t remaining;
-  void take() {
-    require(remaining != 0, "RCP registration record limit");
-    --remaining;
-  }
-  void issue(Id i, std::string msg) {
-    take();
-    issues.push_back({i, std::move(msg)});
-  }
-  RcpField field(Id i, Key name) const {
-    return i == none ? RcpField{} : xml.attribute(i, name);
-  }
-  template <class F> void each(Id parent, Key name, F f) const {
-    if (parent == none)
-      return;
-    auto nodes = xml.nodes();
-    for (Id i = nodes[parent].first_child; i != none; i = nodes[i].next_sibling)
-      if (nodes[i].kind == RcpXmlNodeKind::element && nodes[i].name == name)
-        f(i);
-  }
-  Id child(Id parent, Key name) {
-    Id result = none;
-    bool duplicate = false;
-    each(parent, name, [&](Id i) {
-      if (result != none)
-        duplicate = true;
-      result = i;
-    });
-    if (duplicate) {
-      issue(parent, "duplicate RCP element " + std::string(name));
-      return none;
-    }
-    return result;
-  }
-  std::optional<int32_t> integer(Id i, Key name) {
-    auto text = field(i, name);
-    if (!text)
-      return {};
-    auto n = detail::rcp_integer(*text);
-    if (!n)
-      issue(i, "invalid integer " + std::string(name));
-    return n;
-  }
-  std::optional<bool> flag(Id i, Key name) {
-    if (auto v = integer(i, name))
-      return *v != 0;
-    return {};
-  }
-  std::optional<double> number(Id i, Key name) {
-    auto text = field(i, name);
-    if (!text)
-      return {};
-    try {
-      return detail::rcp_number(text);
-    } catch (const Error &) {
-      issue(i, "invalid number " + std::string(name));
-      return {};
-    }
-  }
   std::optional<RcpSavedTransform> transform(Id i) {
     Id node = child(i, "tform");
     if (node == none)
@@ -294,7 +232,7 @@ struct RcpRegistrationIndex::Impl {
     });
   }
   Impl(const RcpProjectDocument &source, uint64_t limit)
-      : doc(source), xml(doc.xml()), remaining(limit) {
+      : RcpFields(source, limit, "RCP registration record limit") {
     Id root = xml.root();
     each(root, "Project", [&](Id i) {
       if (project.xml_node == none)

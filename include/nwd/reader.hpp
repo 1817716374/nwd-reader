@@ -1077,12 +1077,17 @@ struct RcpProjectVoxelTreeRuntime {
   // XML Color preserves both attribute spellings without rescaling.
   std::array<std::optional<std::string_view>, 3> color_rgb{}, color_RGB{};
 };
+struct RcpProjectScanGroup {
+  Id xml_node = none, parent_group = none;
+  std::optional<std::string_view> id, title, visible, isolate_visible;
+};
 struct RcpProjectScan {
   Id xml_node = none;
   std::optional<std::string_view> id, title, virtual_scan, visible,
       isolate_visible;
   RcpIdentityLinkStatus runtime_link = RcpIdentityLinkStatus::missing_id;
   std::optional<uint32_t> voxel_tree_runtime_index;
+  Id parent_group = none; // scan_groups(), independent of registration groups
 };
 struct RcpProjectGroup {
   Id xml_node = none;
@@ -1182,7 +1187,9 @@ public:
   const RcpProjectCoordinates &coordinates() const noexcept;
   std::span<const RcpProjectVoxelTreeRuntime>
   voxel_tree_runtime() const noexcept;
+  // Navigator order, including scans inside nested ScanGroup elements.
   std::span<const RcpProjectScan> scans() const noexcept;
+  std::span<const RcpProjectScanGroup> scan_groups() const noexcept;
   std::span<const RcpProjectShot> shots() const noexcept;
   std::span<const RcpProjectGroup> groups() const noexcept;
   std::span<const RcpProjectRegionLayer> region_layers() const noexcept;
