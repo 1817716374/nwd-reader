@@ -1,7 +1,9 @@
 #include "nwd/native_paths.hpp"
+#include "nwd/cloud_conversion.hpp"
 #include "nwd/rcs_spatial.hpp"
 #include "grid_project.hpp"
 #include "cloud_paths.hpp"
+#include "archive_checksum.hpp"
 #include "matrix4.hpp"
 #include <algorithm>
 #include <cmath>
@@ -49,6 +51,32 @@ const NwfData &context(const ProjectSource &source) {
   if (!source.nwf)
     throw Error("native binding requires a SceneSet owner");
   return *source.nwf;
+}
+using Prefix = std::optional<detail::ArchiveChecksum>;
+Prefix vxl_prefix(std::string_view path) {
+  if (path.empty())
+    return {};
+  detail::ArchiveChecksum sink;
+  sink.word(100);
+  sink.word(181);
+  if (!sink.string("lcldrc") || !sink.string("VXL") || !sink.string(path))
+    return {};
+  return sink;
+}
+uint32_t vxl_checksum(detail::ArchiveChecksum sink, Id schema, Id scan,
+                      const Guid &guid, Id voxel, uint32_t flags,
+                      const std::array<float, 6> &bounds, uint32_t flags2,
+                      uint32_t kind) {
+  sink.word(schema + 1);
+  sink.word(scan);
+  sink.append(guid.data(), guid.size());
+  sink.word(voxel);
+  sink.word(flags);
+  sink.append(bounds.data(), bounds.size() * sizeof(float));
+  sink.word(flags2);
+  sink.word(kind);
+  sink.align(8);
+  return sink.sum;
 }
 struct CloudMatrices {
   using Matrix = detail::matrix4::Matrix;
@@ -409,6 +437,7 @@ NwfNativePaths nwf_native_paths(const Project &p, Id owner, const Options &opts,
     matrices.add_override(p, owner, item);
   std::map<Guid, std::vector<Id>> guids;
   std::map<std::string_view, std::vector<Id>> names;
+  std::map<Id, Prefix> prefixes;
   if (p.nodes.size() >= none)
     throw Error("native node index");
   for (Id i = 0; i < p.nodes.size(); ++i) {
@@ -465,10 +494,35 @@ NwfNativePaths nwf_native_paths(const Project &p, Id owner, const Options &opts,
       const auto &ref = nwf.references[node.reference];
       if (i == file.path)
         entry.kind = NwfNativePath::Kind::file;
-      else if ((s.rcs || s.rcp) && ref.plugin == "LcNwcLoaderPlugin:lcldrc")
+      else if ((s.rcs || s.rcp) && ref.plugin == "LcNwcLoaderPlugin:lcldrc") {
         cloud_path(entry, nwf, ref, node, s, matrices);
-      else if (s.rfa && ref.plugin == "LcNwcLoaderPlugin:lcldrevit" &&
-               entity_path(path)) {
+        // Single-scan grouped v1 profile. The NWF does not carry the
+        // converted schema table, so report the comparison separately.
+        if (source.version >= 434 && s.rcs && entry.corroborated_voxel() &&
+            path.terminal && (path.flags & 256) &&
+            path.fragment_checksums.size() == 1) {
+          auto [at, fresh] = prefixes.try_emplace(node.reference);
+          if (fresh) {
+            budget.take(1, 96);
+            at->second = vxl_prefix(ref.original_path);
+          }
+          auto &index = s.rcs->index();
+          auto &v = index.voxels.at(entry.voxel);
+          if (at->second && index.version_major == 3 &&
+              index.version_minor == 2) {
+            std::array<float, 6> bounds{};
+            for (unsigned j = 0; j < 3; ++j)
+              bounds[3 + j] = static_cast<float>(v.primary_bounds[3 + j] -
+                                                 v.primary_bounds[j]);
+            entry.vxl_checksum =
+                vxl_checksum(*at->second, 0, 0, *index.scan_guid, entry.voxel,
+                             3, bounds, v.point_count, 4);
+            entry.checksum_match =
+                *entry.vxl_checksum == path.fragment_checksums.front();
+          }
+        }
+      } else if (s.rfa && ref.plugin == "LcNwcLoaderPlugin:lcldrevit" &&
+                 entity_path(path)) {
         entry.kind = NwfNativePath::Kind::rfa_entity;
         append_elements(*s.rfa, path, id, entry.elements, budget);
       }
@@ -514,4 +568,5 @@ std::vector<RfaPathCandidate> rfa_path_candidates(const Project &p, Id owner,
   }
   return result;
 }
+#include "cloud_conversion.inc"
 } // namespace nwd

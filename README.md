@@ -1586,6 +1586,47 @@ for (const auto& use : result.uses) {
 - NWF 的 `member.binding` 可指向 `project.saved_path_bindings`，即使缺少转换后的模型路径。对同一工程和所属节点建立一次 `auto table = nwd::nwf_native_paths(project, owner);`，再调用 `table.find_saved(member.binding)` 查询原生引用候选。候选保留重复放置。族分组记录无法证明该组的全部成员。
 - An NWF member may have a `binding` into `project.saved_path_bindings` even when a converted path is unavailable. Build `auto table = nwd::nwf_native_paths(project, owner);` once for that project and owner. Use `table.find_saved(member.binding)` to inspect native candidates including repeated placements. A family group record alone cannot establish its full membership.
 
+**从点云选择定位合并片段 / Mapping cloud selections to merged fragments**
+
+对直接引用 RCS 或 RCP 的 NWF，启用 `reader.products` 和 `bind_native_cloud_paths`。另用 `reader.products`、`resolve_external_geometry` 和 `load_external_rcs` 载入合并 NWD。传入原生引用节点和合并工程的模型节点。可按 `native_cloud` 状态的选择成员、碰撞侧或产品绑定的 `cloud` 查询文件、扫描或体素。多个查询复用同一个 `CloudConversion`。
+
+For an NWF with a direct RCS or RCP reference, enable `reader.products` and `bind_native_cloud_paths`. Load the merged NWD separately with `reader.products`, `resolve_external_geometry` and `load_external_rcs`. Supply the native occurrence and the merged model node. Pass the `cloud` field of a selection member, clash side or product binding with `native_cloud` status to look up a file, scan or voxel. Reuse the conversion across queries.
+
+```cpp
+#include <nwd/animator.hpp>
+#include <nwd/rcs_spatial.hpp>
+
+void inspect_cloud(const nwd::Project& native, nwd::Id node,
+                   const nwd::Project& merged, nwd::Id model_node,
+                   nwd::NativeCloudTarget key, nwd::Id animation_block) {
+    auto conversion = nwd::cloud_conversion(native, node, merged, model_node);
+    if (conversion.status != nwd::CloudConversion::Status::indexed)
+        return;
+    for (const auto& row : conversion.find(key)) {
+        const auto& file = merged.external_geometry_files.at(row.file);
+        auto point = file.rcs->point(row.voxel, 0);
+        auto matrix = nwd::project_vxl_world_matrix(
+            merged, model_node, row.instance, row.file);
+        // Apply matrix to point.position for the merged placement.
+        (void)point;
+        (void)matrix;
+    }
+    if (!conversion.complete())
+        return; // This example requires all scans and fragments.
+    const nwd::AnimatorCloud inputs[] = {{&merged, &conversion}};
+    auto owner = native.nodes.at(node).parent;
+    auto targets = nwd::animator_targets(native, owner, animation_block, {}, {}, inputs);
+    for (const auto& group : targets.groups)
+        for (const auto& target : group.targets)
+            if (target.cloud == 0)
+                (void)conversion.fragments.at(target.cloud_fragment);
+}
+```
+
+仅匹配唯一的文件与扫描 GUID、相同解析路径的扫描资源、直接 VXL 描述符和单片段体素。还会核对点数、原点和局部边界。检查 `status`、`issues` 和 `complete()`。部分匹配时仍可查询已核对的体素。合并模型可用 `row.checksum_match()` 检查 VXL 记录。对直接引用的 RCS 3.2，`nwf_native_paths` 的 `vxl_checksum` 和 `checksum_match` 另按 NWF 原始引用路径、首项 v1 架构和扫描 0 的分组布局计算。两种记录保存的路径不同，校验值也可能不同。空值表示无法比较。原生与合并放置分别使用 `project_scan_world_matrix` 和 `project_vxl_world_matrix`。动画结果的 `cloud` 标识输入，`cloud_fragment` 指向该输入的片段行。保持两个项目和转换表不变。
+
+Matching requires unique file and scan GUIDs, the same resolved scan path, direct VXL descriptors and one fragment per voxel. It also checks point counts, origins and local bounds. Inspect `status`, `issues` and `complete()`. Partial results retain verified voxels. Use `row.checksum_match()` to check the merged VXL record. For direct RCS 3.2 references, `nwf_native_paths` reports `vxl_checksum` and `checksum_match` separately for a grouped v1 layout with the first schema, scan zero and the original NWF reference path. Different saved paths can produce different checksums. An empty optional means no comparison was possible. Use `project_scan_world_matrix` for native placement and `project_vxl_world_matrix` for merged placement. In animation targets, `cloud` identifies the input and `cloud_fragment` indexes its fragment table. Keep both projects and the conversion unchanged.
+
 **Animator 选择轨道与片段 / Animator selection tracks and fragments**
 
 启用产品数据后，将已解码的 `LcAnSavedAnimationsElement` 块编号传给 `animator_targets`。NWF 用所属工程节点，NWD/NWC 用模型所在节点或直接调用 `animator_targets(scene, block)`。若 NWF 直接引用 RFA，启用 `bind_native_rfa_paths`。可传入同一工程和合并场景的 `RfaConversion`，包括材质或三角形查询中已有的 `conversion`。
@@ -1730,7 +1771,7 @@ void inspect_transforms(const nwd::AnimatorTimeline& timeline,
             if (!values.matrices[i])
                 continue;
             auto ids = std::span(targets.instances).subspan(range.first, range.count);
-            // Use range.node, range.model and range.family to identify the occurrence.
+            // Use range.node, range.model, range.family and range.cloud for identity.
             (void)ids;
             (void)*values.matrices[i];
             (void)values.overrides[i];

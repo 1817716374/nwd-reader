@@ -24,6 +24,11 @@ struct NwfNativePath {
   Id saved_sibling = none; // child ordinal before mapping to the descriptor
   bool regions_supplied = false, scan_excluded = false;
   bool order_incomplete = false; // unsupported level before this sibling
+  // Optional comparison against a direct RCS 3.2 grouped VXL v1 profile
+  // (first schema, scan 0, original NWF reference path). Independent of
+  // bounds and scan identity. A mismatch may indicate other export settings.
+  std::optional<uint32_t> vxl_checksum;
+  std::optional<bool> checksum_match;
   bool corroborated_voxel() const noexcept {
     return kind == Kind::rcs_voxel && file_guid && voxel != none &&
            scan_guid_match == true && bounds_match == true;

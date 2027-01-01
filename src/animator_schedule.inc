@@ -173,7 +173,7 @@ struct ScheduledRange {
   Id order, group, target;
   const AnimatorTarget *value;
   auto scope() const {
-    return std::tie(value->node, value->model, value->family);
+    return std::tie(value->node, value->model, value->family, value->cloud);
   }
 };
 void charge_work(SelectionMemberLimits &limits, size_t n) {
@@ -278,7 +278,7 @@ AnimatorOverlapReport animator_overlaps(const AnimatorMap &map,
       out.overlaps.push_back(
           {t.node, t.model, t.family, t.first, std::min(end, stop) - t.first,
            schedule.tracks[a->order].track, schedule.tracks[b->order].track,
-           a->target, b->target});
+           a->target, b->target, t.cloud});
     }
     active.emplace(end, &r);
   }
@@ -322,7 +322,7 @@ AnimatorTransformIndex::AnimatorTransformIndex(const AnimatorMap &map,
       auto &t = *scope.value;
       spans_.push_back({t.node, t.model, t.family, pos, next - pos,
                         static_cast<Id>(contributors_.size()),
-                        static_cast<Id>(active.size())});
+                        static_cast<Id>(active.size()), t.cloud});
       for (auto &[slot, r] : active)
         contributors_.push_back({slot, r->group, r->target});
       pos = next;

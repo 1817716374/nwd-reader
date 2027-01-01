@@ -4,10 +4,12 @@ namespace {
 struct AnimatorReader {
   MembershipReader &reader;
   std::span<const AnimatorFamily> families;
+  std::span<const AnimatorCloud> clouds;
   AnimatorMap out;
   AnimatorReader(MembershipReader &reader,
-                 std::span<const AnimatorFamily> families)
-      : reader(reader), families(families) {}
+                 std::span<const AnimatorFamily> families,
+                 std::span<const AnimatorCloud> clouds)
+      : reader(reader), families(families), clouds(clouds) {}
   struct Range {
     Id first = 0, count = 0;
   };
@@ -216,6 +218,61 @@ struct AnimatorReader {
              id);
     }
   }
+  struct CloudIndex {
+    Id input = none;
+    // Allocate once on first use. An input may be referenced by many
+    // overlapping file, scan and voxel selections.
+    std::vector<Id> slots;
+  };
+  std::map<Id, CloudIndex> cloud_nodes;
+  void cloud(AnimatorGroup &g, Id member, NativeCloudTarget key) {
+    auto at = cloud_nodes.find(key.node);
+    if (at == cloud_nodes.end())
+      return gap(g, Reason::native_cloud, member, key.node);
+    auto &index = at->second;
+    auto &input = clouds[index.input];
+    auto &c = *input.conversion;
+    auto rows = c.find(key);
+    if (rows.empty())
+      return gap(g, Reason::unverified_path, member, key.node);
+    // A unique verified voxel is independent of missing siblings. Broader
+    // selections retain known contributions and report incomplete coverage.
+    if (key.kind != NativeCloudTarget::Kind::voxel && !c.complete())
+      gap(g, Reason::incomplete_cloud, member, key.node);
+    auto &n = input.merged->nodes.at(c.model_node);
+    auto &s = input.merged->sources.at(n.source).scene;
+    require(s && n.model == c.model && c.model < s->models.size(),
+            "animation cloud model");
+    auto &m = s->models[c.model];
+    if (index.slots.empty()) {
+      reader.work(c.fragments.size());
+      index.slots.assign(c.fragments.size(), none);
+    }
+    reader.work(rows.size());
+    for (auto &row : rows) {
+      Id id = static_cast<Id>(&row - c.fragments.data());
+      auto &slot = index.slots[id];
+      if (slot == none) {
+        slot = static_cast<Id>(out.instances.size());
+        require(row.path < m.paths.size() &&
+                    row.instance < m.instances.size() &&
+                    m.instances[row.instance].path == row.path &&
+                    row.file < input.merged->external_geometry_files.size(),
+                "animation cloud fragment identity");
+        auto &f = input.merged->external_geometry_files[row.file];
+        auto ref = m.instances[row.instance].geometry_reference;
+        require(f.source == n.source && f.model == n.model &&
+                    f.rcs_voxel == row.voxel &&
+                    ref < m.geometry_references.size() &&
+                    m.geometry_references[ref].geometry == f.geometry,
+                "animation cloud descriptor identity");
+        append(std::span(&row.instance, 1));
+      }
+      target(g, member, key.node, c.model, row.path, {slot, 1});
+      g.targets.back().cloud = index.input;
+      g.targets.back().cloud_fragment = id;
+    }
+  }
   void all(AnimatorGroup &g, Id member, const SavedItems &saved, Id item) {
     SavedItemLocation source{out.block, item};
     if (!reader.active_namespace(source, saved))
@@ -237,10 +294,10 @@ struct AnimatorReader {
       auto &s = reader.context.source(node);
       if (s.rfa)
         family(g, member, node, none);
+      else if (s.rcs || s.rcp)
+        cloud(g, member, {NativeCloudTarget::Kind::file, node});
       else
-        gap(g,
-            (s.rcs || s.rcp) ? Reason::native_cloud : Reason::unavailable_model,
-            member, node);
+        gap(g, Reason::unavailable_model, member, node);
     }
   }
   void expand(Id id, const SavedItems &saved, Id item) {
@@ -262,7 +319,8 @@ struct AnimatorReader {
         family(g, i, m.node, m.rfa_target);
         break;
       case Status::native_cloud:
-        gap(g, Reason::native_cloud, i, m.node);
+        require(m.node == m.cloud.node, "animation cloud occurrence mismatch");
+        cloud(g, i, m.cloud);
         break;
       case Status::project_root:
         all(g, i, saved, item);
@@ -300,6 +358,23 @@ struct AnimatorReader {
               "animation family occurrence");
       auto [it, fresh] = by_node.try_emplace(node);
       require(fresh, "duplicate animation family");
+      it->second.input = i;
+    }
+    reader.work(clouds.size());
+    require(clouds.size() < none, "animation cloud count");
+    for (Id i = 0; i < clouds.size(); ++i) {
+      auto &input = clouds[i];
+      require(input.conversion && input.merged && reader.context.project &&
+                  input.conversion->fragments.size() < none,
+              "animation cloud input");
+      auto node = input.conversion->node;
+      require(node < reader.context.project->nodes.size() &&
+                  reader.context.project->nodes[node].parent == out.owner &&
+                  (reader.context.source(node).rcs ||
+                   reader.context.source(node).rcp),
+              "animation cloud occurrence");
+      auto [it, fresh] = cloud_nodes.try_emplace(node);
+      require(fresh, "duplicate animation cloud");
       it->second.input = i;
     }
     auto count = saved->items.size();
@@ -341,18 +416,20 @@ struct AnimatorReader {
 };
 AnimatorMap targets(detail::SavedPathContext context, Id block,
                     const SelectionSearchOptions &options,
-                    std::span<const AnimatorFamily> families) {
+                    std::span<const AnimatorFamily> families,
+                    std::span<const AnimatorCloud> clouds) {
   MembershipReader reader(context, options.limits);
   reader.search = &options;
-  return AnimatorReader{reader, families}.run(block);
+  return AnimatorReader{reader, families, clouds}.run(block);
 }
 } // namespace
 AnimatorMap animator_targets(const Scene &scene, Id block,
                              const SelectionSearchOptions &o) {
-  return targets({&scene}, block, o, {});
+  return targets({&scene}, block, o, {}, {});
 }
 AnimatorMap animator_targets(const Project &project, Id owner, Id block,
                              const SelectionSearchOptions &o,
-                             std::span<const AnimatorFamily> families) {
-  return targets({nullptr, &project, owner}, block, o, families);
+                             std::span<const AnimatorFamily> families,
+                             std::span<const AnimatorCloud> clouds) {
+  return targets({nullptr, &project, owner}, block, o, families, clouds);
 }
