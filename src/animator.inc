@@ -1,0 +1,358 @@
+// Included after MembershipReader. Reuse the search budget, scope rules
+// and any model indices already built while evaluating legacy zones.
+namespace {
+struct AnimatorReader {
+  MembershipReader &reader;
+  std::span<const AnimatorFamily> families;
+  AnimatorMap out;
+  AnimatorReader(MembershipReader &reader,
+                 std::span<const AnimatorFamily> families)
+      : reader(reader), families(families) {}
+  struct Range {
+    Id first = 0, count = 0;
+  };
+  // Targets refer to their positions, never to vector elements. Process
+  // each shared source in first-use order to keep instance offsets stable.
+  struct Request {
+    Id path, group, target;
+  };
+  struct Pending {
+    const Model *source;
+    std::vector<Request> requests;
+  };
+  std::map<const Model *, size_t> by_model;
+  std::vector<Pending> pending;
+  Id current_group = none;
+  struct FamilyIndex {
+    Id input = none;
+    bool built = false;
+    std::map<Id, Id> paths;
+    std::map<Id, std::vector<Id>> groups;
+    std::map<Id, Range> intervals;
+  };
+  std::map<Id, FamilyIndex> by_node;
+  using Reason = AnimatorGap::Reason;
+  void gap(AnimatorGroup &g, Reason why, Id member, Id node, Id group = none) {
+    reader.record(g.gaps.size());
+    g.gaps.push_back({why, member, node, group});
+  }
+  void target(AnimatorGroup &g, Id member, Id node, Id model, Id path, Range r,
+              Id family = none, Id group = none) {
+    reader.record(g.targets.size());
+    g.targets.push_back(
+        {member, node, model, path, r.first, r.count, family, group});
+  }
+  void append(std::span<const Id> ids) {
+    auto n = ids.size();
+    reader.work(n);
+    require(n <= reader.limits.max_records && n < none - out.instances.size(),
+            "animation fragment limit");
+    reader.limits.max_records -= n;
+    out.instances.insert(out.instances.end(), ids.begin(), ids.end());
+  }
+  void model(AnimatorGroup &g, Id member, Id node, Id model, Id path) {
+    auto *s = reader.context.target(node);
+    if (!s || model >= s->models.size())
+      return gap(g, Reason::unavailable_model, member, node);
+    auto &m = s->models[model];
+    if (path >= m.paths.size() || m.missing_partition() || m.inline_projection)
+      return gap(g, Reason::unavailable_model, member, node);
+    auto [it, first] = by_model.try_emplace(&m, pending.size());
+    if (first)
+      pending.push_back({&m, {}});
+    target(g, member, node, model, path, {});
+    pending[it->second].requests.push_back(
+        {path, current_group, static_cast<Id>(g.targets.size() - 1)});
+  }
+  void expand_model(Pending &batch) {
+    auto &m = *batch.source;
+    reader.work(m.paths.size());
+    reader.work(m.instances.size());
+    reader.work(batch.requests.size());
+    auto &requests = batch.requests;
+    if (std::any_of(m.instances.begin(), m.instances.end(),
+                    [](auto &x) { return x.path == none; })) {
+      for (auto &req : requests) {
+        auto &g = out.groups[req.group];
+        auto &t = g.targets[req.target];
+        gap(g, Reason::unavailable_model, t.member, t.node);
+        t.path = none;
+      }
+      return;
+    }
+    auto &index = reader.fragments.try_emplace(&m, m).first->second;
+    // Parents precede children. Each requested path has one slot, even
+    // when several tracks or project occurrences select it. Only store
+    // instance IDs below the outermost requested paths.
+    std::sort(requests.begin(), requests.end(),
+              [](auto &a, auto &b) { return a.path < b.path; });
+    std::vector<Id> slots(m.paths.size(), none);
+    std::vector<Range> intervals;
+    for (auto &req : requests) {
+      auto &slot = slots[req.path];
+      if (slot == none) {
+        slot = static_cast<Id>(intervals.size());
+        intervals.push_back({none, 0});
+      }
+    }
+    struct Visit {
+      Id path, next;
+    };
+    std::vector<Visit> stack;
+    auto enter = [&](Id id) {
+      if (slots[id] != none)
+        intervals[slots[id]].first = static_cast<Id>(out.instances.size());
+      append(index.instances(id));
+      stack.push_back({id, 0});
+    };
+    for (auto &req : requests) {
+      auto &r = intervals[slots[req.path]];
+      if (r.first == none) {
+        enter(req.path);
+        while (!stack.empty()) {
+          auto &v = stack.back();
+          auto children = index.children(v.path);
+          if (v.next < children.size()) {
+            auto child = children[v.next++];
+            enter(child);
+          } else {
+            if (slots[v.path] != none) {
+              auto &range = intervals[slots[v.path]];
+              range.count = static_cast<Id>(out.instances.size()) - range.first;
+            }
+            stack.pop_back();
+          }
+        }
+      }
+      auto &t = out.groups[req.group].targets[req.target];
+      t.first = r.first;
+      t.count = r.count;
+    }
+  }
+  void build(FamilyIndex &index, const RfaConversion &c, const Model &m) {
+    require(c.file_path < m.paths.size(), "animation family file path");
+    index.groups.try_emplace(c.file_path);
+    reader.work(c.links.size());
+    for (auto &link : c.links) {
+      require(link.target < reader.context.project->rfa_targets.size(),
+              "animation family link");
+      auto &native = reader.context.project->rfa_targets[link.target];
+      require(native.node == c.node &&
+                  (link.path == none || link.path < m.paths.size()) &&
+                  index.paths.emplace(link.target, link.path).second,
+              "animation family path identity");
+      if (link.path != none)
+        index.groups.try_emplace(link.path);
+    }
+    require(c.groups.size() < none, "animation family group count");
+    reader.work(c.groups.size());
+    Id previous = none;
+    for (Id id = 0; id < c.groups.size(); ++id) {
+      auto &group = c.groups[id];
+      require(group.path < m.paths.size() &&
+                  (previous == none || previous < group.path),
+              "animation family group order");
+      previous = group.path;
+      for (Id path = group.path;;) {
+        reader.work();
+        if (auto at = index.groups.find(path); at != index.groups.end())
+          at->second.push_back(id);
+        if (path == c.file_path)
+          break;
+        auto parent = m.paths[path].parent;
+        require(parent < path, "animation group outside family");
+        path = parent;
+      }
+      if (group.status != RfaConversionGroup::Status::corroborated)
+        continue;
+      reader.work(group.instances.size());
+      Id prev = none;
+      for (Id i : group.instances) {
+        require(i < m.instances.size() && m.instances[i].path == group.path &&
+                    (prev == none || prev < i),
+                "animation family fragment identity");
+        prev = i;
+      }
+    }
+    index.built = true;
+  }
+  void family(AnimatorGroup &g, Id member, Id node, Id native) {
+    auto it = by_node.find(node);
+    if (it == by_node.end())
+      return gap(g, Reason::missing_conversion, member, node);
+    auto &index = it->second;
+    auto &input = families[index.input];
+    auto &c = *input.conversion;
+    if (c.status != RfaConversion::Status::indexed)
+      return gap(g, Reason::missing_conversion, member, node);
+    require(c.model < input.merged->models.size(), "animation family model");
+    auto &m = input.merged->models[c.model];
+    if (!index.built)
+      build(index, c, m);
+    auto path = c.file_path;
+    if (native != none) {
+      auto found = index.paths.find(native);
+      if (found == index.paths.end() || found->second == none)
+        return gap(g, Reason::unverified_path, member, node);
+      path = found->second;
+    }
+    auto groups = index.groups.find(path);
+    if (groups == index.groups.end() || groups->second.empty())
+      return gap(g, Reason::unverified_path, member, node);
+    reader.work(groups->second.size());
+    for (Id id : groups->second) {
+      auto &group = c.groups[id];
+      if (group.status != RfaConversionGroup::Status::corroborated) {
+        gap(g, Reason::unverified_group, member, node, id);
+        continue;
+      }
+      auto [slot, first] = index.intervals.try_emplace(id);
+      if (first) {
+        slot->second.first = static_cast<Id>(out.instances.size());
+        append(group.instances);
+        slot->second.count = static_cast<Id>(group.instances.size());
+      }
+      target(g, member, node, c.model, group.path, slot->second, index.input,
+             id);
+    }
+  }
+  void all(AnimatorGroup &g, Id member, const SavedItems &saved, Id item) {
+    SavedItemLocation source{out.block, item};
+    if (!reader.active_namespace(source, saved))
+      return gap(g, Reason::scope, member, out.owner);
+    MembershipReader::Roots roots;
+    SelectionMembership scope;
+    std::vector<Id> external;
+    reader.collect_roots(scope, saved, source, true, roots, &external);
+    if (!scope.complete())
+      gap(g, Reason::scope, member, out.owner);
+    for (auto &[key, unused] : roots)
+      model(g, member, key.first, key.second, 0);
+    for (Id node : external) {
+      auto &n = reader.context.project->nodes[node];
+      if (n.source == none) {
+        gap(g, Reason::scope, member, node);
+        continue;
+      }
+      auto &s = reader.context.source(node);
+      if (s.rfa)
+        family(g, member, node, none);
+      else
+        gap(g,
+            (s.rcs || s.rcp) ? Reason::native_cloud : Reason::unavailable_model,
+            member, node);
+    }
+  }
+  void expand(Id id, const SavedItems &saved, Id item) {
+    current_group = id;
+    auto &sel = out.selections.groups.at(id);
+    auto &g = out.groups.at(id);
+    if (sel.select_all)
+      return all(g, none, saved, item);
+    reader.work(sel.members.size());
+    for (Id i = 0; i < sel.members.size(); ++i) {
+      auto &m = sel.members[i];
+      if (m.covered_by != none)
+        continue;
+      switch (m.status) {
+      case Status::resolved:
+        model(g, i, m.node, m.model, m.path);
+        break;
+      case Status::native_rfa:
+        family(g, i, m.node, m.rfa_target);
+        break;
+      case Status::native_cloud:
+        gap(g, Reason::native_cloud, i, m.node);
+        break;
+      case Status::project_root:
+        all(g, i, saved, item);
+        break;
+      case Status::unresolved:
+        gap(g, Reason::unbound, i, m.node);
+        break;
+      case Status::empty:
+        break;
+      }
+    }
+  }
+  AnimatorMap run(Id block) {
+    out.block = block;
+    out.owner = reader.context.owner;
+    auto &data = reader.data;
+    require(block < data.blocks.size(), "animation block ID");
+    std::string_view name = data.chunks[block].name;
+    require(name.substr(name.rfind('\\') + 1) == "LcAnSavedAnimationsElement",
+            "expected Animator block");
+    auto &b = data.blocks[block];
+    auto *saved = std::get_if<SavedItems>(&b.value);
+    require(saved && b.status == ProductStatus::decoded,
+            "expected decoded Animator");
+    reader.work(families.size());
+    require(families.size() < none, "animation family count");
+    for (Id i = 0; i < families.size(); ++i) {
+      auto &input = families[i];
+      require(input.merged && input.conversion && reader.context.project,
+              "animation family input");
+      auto node = input.conversion->node;
+      require(node < reader.context.project->nodes.size() &&
+                  reader.context.source(node).rfa &&
+                  reader.context.project->nodes[node].parent == out.owner,
+              "animation family occurrence");
+      auto [it, fresh] = by_node.try_emplace(node);
+      require(fresh, "duplicate animation family");
+      it->second.input = i;
+    }
+    auto count = saved->items.size();
+    require(count <= reader.limits.max_records, "animation item record limit");
+    reader.limits.max_records -= count;
+    out.items = analyze_animation(*saved, data.version, reader.limits.max_work);
+    reader.work(out.items.size());
+    out.selections = reader.block_members(block);
+    out.groups.resize(out.selections.groups.size());
+    std::vector<bool> expanded(out.groups.size());
+    std::vector<Id> tracks(out.items.size(), none);
+    for (Id i = 0; i < out.selections.uses.size(); ++i) {
+      auto &use = out.selections.uses[i];
+      if (use.kind != SelectionUseKind::animation_track)
+        continue;
+      reader.record(out.tracks.size());
+      tracks.at(use.item) = static_cast<Id>(out.tracks.size());
+      out.tracks.push_back({use.item, i, {}});
+      if (!expanded.at(use.group)) {
+        expand(use.group, *saved, use.item);
+        expanded[use.group] = true;
+      }
+    }
+    for (Id i = 0; i < out.items.size(); ++i) {
+      auto &item = saved->items[i];
+      if (item.type == 40 && item.parent != none &&
+          tracks[item.parent] != none) {
+        auto &track = out.tracks[tracks[item.parent]];
+        reader.record(track.frames.size());
+        track.frames.push_back(i);
+      }
+    }
+    for (auto &batch : pending)
+      expand_model(batch);
+    for (auto &g : out.groups)
+      std::erase_if(g.targets, [](auto &t) { return t.path == none; });
+    return std::move(out);
+  }
+};
+AnimatorMap targets(detail::SavedPathContext context, Id block,
+                    const SelectionSearchOptions &options,
+                    std::span<const AnimatorFamily> families) {
+  MembershipReader reader(context, options.limits);
+  reader.search = &options;
+  return AnimatorReader{reader, families}.run(block);
+}
+} // namespace
+AnimatorMap animator_targets(const Scene &scene, Id block,
+                             const SelectionSearchOptions &o) {
+  return targets({&scene}, block, o, {});
+}
+AnimatorMap animator_targets(const Project &project, Id owner, Id block,
+                             const SelectionSearchOptions &o,
+                             std::span<const AnimatorFamily> families) {
+  return targets({nullptr, &project, owner}, block, o, families);
+}

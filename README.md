@@ -14,7 +14,7 @@
 - **纹理**：保留内嵌文件的原始字节，支持外部纹理查找、路径重映射和可用状态查询。
 - **引用加载**：递归加载 NWF 引用，复用同一源文件，同时保留各次引用的独立节点、分层材质覆盖、对象变换和纹理映射记录；被引用场景包含多个模型分区时，分别按各模型的基准变换应用引用放置。嵌套 NWF 也支持引用节点上的受支持 affine/单位放置，并与子树变换组合；方向覆盖按引用节点独立查询，旧式根覆盖可按读取版本查询。产品选择器可关联到模型路径或显式标记为 NWF 项目根，避免把项目级范围误认成某个引用模型的根路径；旧式引用覆盖按引用出现保留，SceneSet 缓存按版本分流读取。NWF 内多个图纸命名空间分别解析，`NwfData::additional_contexts` 保留各自的选择器、外观和变换数据；`ProjectOptions::nwf_context_namespace` 可显式选择根 NWF 的图纸上下文。
 - **视点与选择集**：读取视点目录、相机与裁剪设置、批注、外观覆盖、静态选择和有类型的搜索条件。
-- **动画**：读取场景、轨道、关键帧、时间和插值开关，以及平移、旋转、缩放、颜色、不透明度和相机参数。
+- **动画**：读取场景、轨道、关键帧、时间和插值开关，以及平移、旋转、缩放、颜色、透明度和相机参数。
 - **脚本**：读取脚本启用状态、条件的取反/括号/AND/OR、动作顺序，以及键盘、定时器、变量、碰撞、动画、脚本和热点事件；保留消息、模型加载、变量设置、属性提取、视点和动画动作的数据与共享引用。
 - **TimeLiner**：读取任务层级、计划与实际日期、进度、费用、数据源字段映射、仿真外观和列设置，以及旧式任务类型、外观和默认状态定义。
 - **碰撞**：读取测试、结果、结果组、规则、审批与模拟事件，以及验证选择中保存的路径编号；保留 FieldRoot/StatusRoot 下的通用目录层级，未知自定义字段或状态 payload 会将对应块标记为部分解析。
@@ -1585,6 +1585,49 @@ for (const auto& use : result.uses) {
 - Check `complete()`, `issues` and `select_all` on each group. The expression `/` stays symbolic. A legacy clash locator with paths takes precedence over explicit lists. With `options.property_tree` enabled, direct property locators produce `property_hit` members for the owning paths. The `target` field preserves the expression slot.
 - NWF 的 `member.binding` 可指向 `project.saved_path_bindings`，即使缺少转换后的模型路径。对同一工程和所属节点建立一次 `auto table = nwd::nwf_native_paths(project, owner);`，再调用 `table.find_saved(member.binding)` 查询原生引用候选。候选保留重复放置。族分组记录无法证明该组的全部成员。
 - An NWF member may have a `binding` into `project.saved_path_bindings` even when a converted path is unavailable. Build `auto table = nwd::nwf_native_paths(project, owner);` once for that project and owner. Use `table.find_saved(member.binding)` to inspect native candidates including repeated placements. A family group record alone cannot establish its full membership.
+
+**Animator 选择轨道与片段 / Animator selection tracks and fragments**
+
+启用产品数据后，将已解码的 `LcAnSavedAnimationsElement` 块编号传给 `animator_targets`。NWF 用所属工程节点，NWD/NWC 用模型所在节点或直接调用 `animator_targets(scene, block)`。若 NWF 直接引用 RFA，启用 `bind_native_rfa_paths`。可传入同一工程和合并场景的 `RfaConversion`，包括材质或三角形查询中已有的 `conversion`。
+
+With products enabled, pass a decoded `LcAnSavedAnimationsElement` block to `animator_targets`. Use the owning NWF node, the model node for NWD/NWC, or call `animator_targets(scene, block)` directly. For direct RFA references enable `bind_native_rfa_paths`. Supply a conversion from the same unchanged project and merged scene. Material and triangle maps already contain a reusable `conversion`.
+
+```cpp
+#include <nwd/animator.hpp>
+
+void inspect_tracks(const nwd::Project& project, nwd::Id owner, nwd::Id block,
+                    std::span<const nwd::AnimatorFamily> families = {}) {
+    auto map = nwd::animator_targets(project, owner, block, {}, families);
+    const auto& src = project.sources.at(project.nodes.at(owner).source);
+    const auto& items = std::get<nwd::SavedItems>(
+        src.products->blocks.at(block).value).items;
+    for (const auto& track : map.tracks) {
+        const auto& use = map.selections.uses.at(track.use);
+        if (!use.loaded || !map.complete(use.group))
+            continue;
+        for (const auto& target : map.groups.at(use.group).targets) {
+            auto ids = std::span(map.instances).subspan(target.first, target.count);
+            // Use target.node for this occurrence, target.family for merged IDs.
+            (void)ids;
+        }
+        for (auto id : track.frames) {
+            if (!map.items.at(id).loaded)
+                continue;
+            const auto& key = items.at(id).keyframe.value();
+            auto frame = nwd::animator_frame(key, src.products->version);
+            (void)frame.matrix;
+        }
+    }
+}
+```
+
+`track.frames` 保留类型 40 的保存顺序。检查 `loaded` 和 `animator_flags()`，两者分别表示列表生效情况和播放设置。按 `use.group` 查看 `selections.groups` 的成员与问题和 `groups` 的片段与缺口。父选择覆盖的子项保留来源。实例编号可跨轨道共享，出现节点各自独立。`target.family` 有值时，编号属于该输入的合并模型，`conversion_group` 指向转换组。点云、未绑定路径、缺少转换证据和旧式内联几何可能留下缺口。
+
+`track.frames` keeps type 40 items in file order. Check both `loaded` for list replacement and `animator_flags()` for playback settings. Use `use.group` to inspect members and issues in `selections.groups` and targets and gaps in `groups`. Covered children retain their provenance. Tracks can share instance ranges while preserving distinct occurrence nodes. When `target.family` is set, instance IDs belong to that input’s merged model and `conversion_group` indexes its conversion. Point clouds, unbound paths, missing conversion evidence and legacy inline geometry can leave gaps.
+
+`animator_frame` 返回单帧列主序矩阵。默认使用保存单位，第三个参数可传所属场景每单位米数。第四个参数可传 `center_source` 对应的原始中心，显式中心优先。工具朝向单独保存。通道 16 从原字段 `opacity` 原值传入核心帧的 `transparency`，不作反转。矩阵为空时请检查原始通道与标志。查询不合并轨道、不插值，也不叠加外层工程放置。
+
+`animator_frame` returns a column-major matrix for one key in saved units. For metres, pass the owning scene’s metres per unit as the third argument. The optional fourth argument takes a raw pivot from `center_source`. Explicit centers take precedence. Tool orientation remains separate. Channel 16 passes from the raw `opacity` field to core frame `transparency` without inversion. Inspect the raw flags and channels when the matrix is absent. Track composition, interpolation and enclosing placement are outside this query.
 
 **旧版区域求值 / Evaluating legacy zones**
 

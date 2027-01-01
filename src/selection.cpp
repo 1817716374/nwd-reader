@@ -2,6 +2,7 @@
 #include "zone_match.hpp"
 #include <set>
 #include <nwd/search.hpp>
+#include <nwd/animator.hpp>
 #include <map>
 #include <tuple>
 namespace nwd {
@@ -302,7 +303,8 @@ struct MembershipReader {
                               owner.nwf->path_map_namespace);
   }
   void collect_roots(SelectionMembership &out, const SavedItems &saved,
-                     SavedItemLocation source, bool all, Roots &roots) {
+                     SavedItemLocation source, bool all, Roots &roots,
+                     std::vector<Id> *external = nullptr) {
     if (context.project && context.source(context.owner).nwf) {
       const auto &nodes = context.project->nodes;
       require(nodes.size() < none, "search project node limit");
@@ -325,8 +327,12 @@ struct MembershipReader {
         }
       }
       for (Id i = context.owner; i < nodes.size(); ++i)
-        if (inside[i] && !has_child[i] && nodes[i].model == none)
-          issue(out, Issue::search_scope, source);
+        if (inside[i] && !has_child[i] && nodes[i].model == none) {
+          if (external && i != context.owner)
+            external->push_back(i);
+          else
+            issue(out, Issue::search_scope, source);
+        }
     } else {
       // Collections without path links intentionally have no bound model.
       // Resolve a symbolic "/" only within a unique chunk namespace.
@@ -1304,4 +1310,6 @@ BlockSearchResult search_block_members(const Project &p, Id owner, Id block,
   reader.search = &o;
   return reader.block_members(block);
 }
+
+#include "animator.inc"
 } // namespace nwd

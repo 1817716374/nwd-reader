@@ -1,4 +1,8 @@
 #include "internal.hpp"
+#include "nwd/animator.hpp"
+#include "rotation.hpp"
+#include "matrix4.hpp"
+#include <algorithm>
 
 namespace nwd {
 uint32_t AnimationKeyFrame::elements_used(uint32_t version) const noexcept {
@@ -135,4 +139,6 @@ std::vector<AnimationItemInfo> analyze_animation(const SavedItems &saved,
   }
   return out;
 }
+
+#include "animator_frame.inc"
 } // namespace nwd
