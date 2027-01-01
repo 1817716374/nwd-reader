@@ -3816,6 +3816,7 @@ struct TimeLinerTask {
   std::optional<std::pair<std::string, double>> legacy_cost;
   bool task_type_is_null = false, data_source_is_null = false;
   std::array<bool, 2> animation_path_nulls{}, script_path_nulls{};
+  bool synchronization_id_is_null = false, display_id_is_null = false;
   bool is_data_source_root() const noexcept;
   TimeLinerCosts saved_costs() const noexcept { return {costs, cost_flags}; }
   std::optional<double> progress() const noexcept {
@@ -4215,7 +4216,9 @@ struct LegacyTimeLinerTask {
   int32_t task_type_index = -1, data_source_index = -1;
   std::optional<std::string> selection_set; // before version 81
   bool selection_set_is_null = false, flag = false, has_comments = false;
-  int32_t parameter = 0;
+  int32_t parameter = 0; // -1 in the modern-to-legacy task conversion
+  // Saved signed word. Conversion writes an actual date delta, but older
+  // files can retain -1 even for dated tasks. See legacy_timeliner_timing.
   int64_t time = 0;
   std::optional<int32_t> outline_level; // hierarchy depth before version 84
   std::optional<bool> planned_flag, trailing_flag;
@@ -4223,6 +4226,8 @@ struct LegacyTimeLinerTask {
   bool synchronization_id_is_null = false, display_id_is_null = false;
 };
 struct LegacyTimeLinerSource {
+  // Module 8. Conversion duplicates sync_time here. Older writers can
+  // differ, and the first value remains authoritative on import.
   std::optional<int64_t> additional_time;
   // Type, sync ID, planned start/end, actual start/end. Empty field strings
   // are distinct from pairs not present in this version.

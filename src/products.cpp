@@ -211,9 +211,9 @@ uint32_t timeliner(Cursor &r, SavedItem &s, uint32_t version,
   case 61: {
     auto &v = s.timeliner.emplace<TimeLinerTask>();
     v.enabled = boolean(r);
-    v.synchronization_id = r.string();
+    v.synchronization_id = r.string(&v.synchronization_id_is_null);
     if (version >= 231)
-      v.display_id = r.string();
+      v.display_id = r.string(&v.display_id_is_null);
     for (auto &x : v.actual_dates)
       x = r.read<int64_t>();
     for (auto &x : v.actual_flags)
@@ -1096,6 +1096,7 @@ void legacy_tl_task(Cursor &r, SavedItem &item, LegacyTimeLinerTask &legacy,
   auto &v = item.timeliner.emplace<TimeLinerTask>();
   item.name = r.string(&item.name_is_null);
   v.synchronization_id = r.string(&legacy.synchronization_id_is_null);
+  v.synchronization_id_is_null = legacy.synchronization_id_is_null;
   auto dates = [&](auto &values) {
     for (auto &x : values)
       x = version < 85 ? r.read<int32_t>() : r.read<int64_t>();
@@ -1126,6 +1127,7 @@ void legacy_tl_task(Cursor &r, SavedItem &item, LegacyTimeLinerTask &legacy,
   if (module < 2)
     return;
   v.display_id = r.string(&legacy.display_id_is_null);
+  v.display_id_is_null = legacy.display_id_is_null;
   if (module < 5)
     return;
   if (boolean(r))

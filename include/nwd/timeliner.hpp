@@ -31,6 +31,68 @@ struct LegacyTaskOutlineRow {
 std::vector<LegacyTaskOutlineRow>
 legacy_timeliner_outline(const SavedItems &, uint64_t max_tasks = 20000000);
 
+// Compare the saved legacy word with the two unadjusted actual endpoints.
+// A value of -1 also occurs in uninitialized rows. It can be a real delta.
+struct LegacyTaskTiming {
+  int64_t saved_seconds = 0;
+  std::optional<int64_t> endpoint_difference; // empty on signed overflow
+  bool both_present = false, matches_word = false;
+  bool narrow = false; // signed 32-bit seconds before wire version 90
+  // Require a full-width match. A matching low word alone is insufficient.
+  std::optional<int64_t> duration_seconds() const noexcept {
+    if (both_present && matches_word && endpoint_difference &&
+        *endpoint_difference == saved_seconds && saved_seconds >= 0)
+      return endpoint_difference;
+    return {};
+  }
+};
+LegacyTaskTiming legacy_timeliner_timing(const SavedItems &, Id item,
+                                        uint32_t wire_version);
+
+// Names are compared within one direct-child list. Preserve the first slot
+// on duplicates, as well as the fact that the label was not unique.
+struct TimeLinerDefinitionSlot {
+  Id slot = none, item = none;
+  bool duplicate = false;
+};
+struct LegacyTaskProjection {
+  Id item = none; // modern SavedItems.items index
+  int32_t id = -1, parent_id = -1, level = 0; // generated before serialization
+  TimeLinerDefinitionSlot task_type, data_source;
+  // Zero for disabled, missing or non-positive endpoints. Values below
+  // include signed narrowing for the specified destination wire version.
+  std::array<int64_t, 2> actual{};
+  std::optional<std::array<int64_t, 2>> planned;
+  int64_t seconds = 0; // end minus start, computed before date narrowing
+  bool dates_narrowed = false, seconds_narrowed = false;
+  // A source root writes LcTlLinkRoot for name and sync ID. Its display
+  // field, like every other row's, comes from the original sync ID.
+  bool source_root = false, flag = false;
+  // True for an ordinary row that would be read back as a root marker.
+  bool marker_collision = false;
+  bool implicit_selection = false, find_selection = false;
+  // Before 81, only a single selection-set name survives a find locator.
+  std::optional<std::string> selection_set;
+};
+struct LegacyTimeLinerProjection {
+  Id type_folder = none, source_folder = none, task_folder = none;
+  std::vector<LegacyTaskProjection> tasks; // preorder, ID starts at one
+  // Indexed by direct-child slot of source_folder. The conversion writes
+  // the same time into both legacy fields for each source.
+  struct Source {
+    Id item = none;
+    int64_t sync_time = 0;
+    bool narrowed = false;
+  };
+  std::vector<Source> sources;
+};
+// Project the modern task and source folders to legacy module 8 fields.
+// The wire version selects widths and presence, not the input version.
+// Requires complete, ordered folders. Does not modify or serialize a file.
+LegacyTimeLinerProjection timeliner_legacy_projection(
+    const ProductData &, Id block, uint32_t target_wire_version,
+    uint64_t max_items = 20000000, uint64_t max_locator_parts = 20000000);
+
 // Explicit conversion target. An archive version does not select a provider
 // registry. Only the legacy external links table uses these aliases.
 enum class TimeLinerProviderProfile : uint8_t { freedom_2013, manage_2026 };
@@ -279,4 +341,16 @@ struct TimeLinerEventReport {
 };
 TimeLinerEventReport timeliner_events(const ProductData &, Id task_block,
                                       TimeLinerEventOptions = {});
+
+// Explicit layout is required for every query on an ambiguous block.
+// All item indices refer only to the selected table. No model binding.
+TimeLinerSourceReport legacy_timeliner_candidate_report(
+    const ProductData &, Id task_block, LegacyTaskLayout,
+    uint64_t max_items = 20000000);
+TimeLinerPlayback legacy_timeliner_candidate_playback(
+    const ProductData &, Id task_block, LegacyTaskLayout,
+    TimeLinerPlaybackOptions = {});
+TimeLinerEventReport legacy_timeliner_candidate_events(
+    const ProductData &, Id task_block, LegacyTaskLayout,
+    TimeLinerEventOptions = {});
 } // namespace nwd

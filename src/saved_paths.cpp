@@ -1105,14 +1105,185 @@ TimeLinerSourceInfo timeliner_source_info(const ProductData &data, Id block,
   return out;
 }
 
-TimeLinerSourceTree timeliner_source_tree(const ProductData &data, Id block,
-                                          uint64_t max_items) {
+LegacyTaskTiming legacy_timeliner_timing(const SavedItems &saved, Id item,
+                                        uint32_t wire_version) {
+  const auto &table = saved.legacy_timeliner;
+  detail::require(table && table->tasks.size() == saved.items.size() &&
+                      item < saved.items.size() && saved.items[item].complete &&
+                      saved.items[item].type == 61,
+                  "expected complete legacy TimeLiner task");
+  const auto *t = std::get_if<TimeLinerTask>(&saved.items[item].timeliner);
+  detail::require(t, "missing legacy TimeLiner task");
+  LegacyTaskTiming result;
+  result.saved_seconds = table->tasks[item].time;
+  result.narrow = wire_version < 90;
+  const auto [start, end] = t->actual_dates;
+  result.both_present = start && end;
+  // Compare the actual wire word, even if signed subtraction would overflow.
+  const auto bits = static_cast<uint64_t>(end) - static_cast<uint64_t>(start);
+  if (!((start < 0 && end > INT64_MAX + start) ||
+        (start > 0 && end < INT64_MIN + start)))
+    result.endpoint_difference = end - start;
+  result.matches_word = result.narrow
+      ? result.saved_seconds == static_cast<int32_t>(bits)
+      : result.endpoint_difference == result.saved_seconds;
+  return result;
+}
+
+namespace {
+struct TlFolderSlots {
+  using Key = std::pair<bool, std::string_view>;
+  std::map<Key, TimeLinerDefinitionSlot> entries;
+  Id count = 0;
+  static Key key(bool null, std::string_view name) {
+    // Wide-string equality distinguishes null from empty and stops at NUL.
+    return {null, null ? std::string_view{} : name.substr(0, name.find('\0'))};
+  }
+  void add(const SavedItem &v, Id item) {
+    auto [it, fresh] = entries.try_emplace(key(v.name_is_null, v.name),
+                                          TimeLinerDefinitionSlot{count++, item});
+    if (!fresh)
+      it->second.duplicate = true;
+  }
+  TimeLinerDefinitionSlot find(bool null, std::string_view name) const {
+    const auto it = entries.find(key(null, name));
+    return it == entries.end() ? TimeLinerDefinitionSlot{} : it->second;
+  }
+};
+int64_t tl_legacy_word(int64_t value, bool narrow, bool &changed) {
+  if (!narrow)
+    return value;
+  const auto word = static_cast<int32_t>(value);
+  changed |= word != value;
+  return word;
+}
+} // namespace
+
+LegacyTimeLinerProjection timeliner_legacy_projection(
+    const ProductData &data, Id block, uint32_t version, uint64_t max_items,
+    uint64_t max_locator_parts) {
+  using detail::require;
+  const auto &s = task_items(data, block);
+  require(!s.legacy_timeliner && s.items.size() <= max_items &&
+              s.items.size() < INT32_MAX,
+          "expected modern TimeLiner data within limit");
+  LegacyTimeLinerProjection out;
+  TlFolderSlots types, sources;
+  std::vector<Id> ancestors;
+  Id roots = 0;
+  const bool narrow = version < 85;
+  for (Id i = 0; i < s.items.size(); ++i) {
+    const auto &v = s.items[i];
+    require(v.complete && (v.parent == none || v.parent < i),
+            "invalid TimeLiner item order");
+    if (v.parent == none) {
+      require(v.type != 61, "TimeLiner task outside task folder");
+      if (roots >= 1 && roots <= 3) {
+        require(v.type == 4, "expected TimeLiner definition or task folder");
+        if (roots == 1)
+          out.type_folder = i;
+        else if (roots == 2)
+          out.source_folder = i;
+        else
+          out.task_folder = i;
+      }
+      ++roots;
+      ancestors.clear();
+      continue;
+    }
+    if (v.parent == out.type_folder) {
+      require(roots == 2 && v.type == 62, "invalid TimeLiner task type slot");
+      types.add(v, i);
+      continue;
+    }
+    if (v.parent == out.source_folder) {
+      const auto *source = std::get_if<TimeLinerDataSource>(&v.timeliner);
+      require(roots == 3 && v.type == 60 && source && data.version >= 224,
+              "invalid or unavailable TimeLiner source slot");
+      sources.add(v, i);
+      auto &link = out.sources.emplace_back();
+      link.item = i;
+      link.sync_time = tl_legacy_word(source->sync_time, narrow, link.narrowed);
+      continue;
+    }
+    if (v.type != 61 && v.parent != out.task_folder &&
+        s.items[v.parent].type != 61) {
+      require(roots != 4 && v.type != 60 && v.type != 62,
+              "misplaced TimeLiner definition or task");
+      continue;
+    }
+    const auto *t = std::get_if<TimeLinerTask>(&v.timeliner);
+    require(v.type == 61 && t && roots == 4, "unexpected TimeLiner task slot");
+    while (!ancestors.empty() && out.tasks[ancestors.back()].item != v.parent)
+      ancestors.pop_back();
+    require(!ancestors.empty() || v.parent == out.task_folder,
+            "expected TimeLiner task preorder");
+    auto &row = out.tasks.emplace_back();
+    row.item = i;
+    row.id = static_cast<int32_t>(out.tasks.size());
+    if (!ancestors.empty())
+      row.parent_id = out.tasks[ancestors.back()].id;
+    row.level = static_cast<int32_t>(ancestors.size());
+    ancestors.push_back(static_cast<Id>(out.tasks.size() - 1));
+    row.task_type = types.find(t->task_type_is_null, t->task_type);
+    row.data_source = sources.find(t->data_source_is_null, t->data_source);
+    row.source_root = !t->synchronization_id_is_null &&
+        TlFolderSlots::key(false, t->synchronization_id).second == tl_root_id &&
+        !t->data_source_is_null && !t->data_source.empty() &&
+        t->data_source.front() != '\0';
+    row.flag = !row.source_root;
+    row.marker_collision = !v.name_is_null && !t->synchronization_id_is_null &&
+        TlFolderSlots::key(false, v.name).second == "LcTlLinkRoot" &&
+        TlFolderSlots::key(false, t->synchronization_id).second == "LcTlLinkRoot";
+    auto endpoints = [](const auto &times, const auto &flags) {
+      std::array<int64_t, 2> result{};
+      for (size_t k = 0; k < 2; ++k)
+        if (flags[0] && flags[k + 1] && times[k] > 0)
+          result[k] = times[k];
+      return result;
+    };
+    row.actual = endpoints(t->actual_dates, t->actual_flags);
+    // Both inputs are nonnegative. Narrow only after computing the delta.
+    row.seconds = tl_legacy_word(row.actual[1] - row.actual[0], version < 90,
+                                 row.seconds_narrowed);
+    auto write_dates = [&](auto &dates) {
+      for (auto &d : dates)
+        d = tl_legacy_word(d, narrow, row.dates_narrowed);
+    };
+    write_dates(row.actual);
+    if (version >= 58) {
+      row.planned = endpoints(t->planned_dates, t->planned_flags);
+      write_dates(*row.planned);
+    }
+    row.implicit_selection = t->implicit_selection.has_value();
+    if (!row.implicit_selection && t->find_selection) {
+      if (version >= 81) {
+        row.find_selection = true;
+      } else {
+        const auto locator =
+            parse_selection_locator(t->find_selection->locator, max_locator_parts);
+        for (const auto &path : locator.paths)
+          max_locator_parts -= 1 + path.parts.size();
+        if (locator.paths.size() == 1) {
+          const auto &path = locator.paths.front();
+          if (path.root == "lcop_selection_set_tree" && path.parts.size() == 1)
+            row.selection_set = path.parts.front();
+        }
+      }
+    }
+  }
+  require(out.task_folder != none, "missing TimeLiner task folder");
+  return out;
+}
+
+static TimeLinerSourceTree tl_source_tree(const ProductData &data, Id block,
+                                         uint64_t max_items,
+                                         const SavedItems &saved, bool candidate) {
   using detail::require;
   using Status = LegacyTimeLinerLinkStatus;
-  const auto &saved = task_items(data, block);
   const auto &items = saved.items;
   const bool legacy = bool(saved.legacy_timeliner);
-  auto [links, row, count] = task_rows(data, block, saved, max_items);
+  auto [links, row, count] = task_rows(data, block, saved, max_items, candidate);
   TimeLinerSourceTree tree;
   auto &nodes = tree.nodes;
   nodes.resize(count);
@@ -1243,6 +1414,11 @@ TimeLinerSourceTree timeliner_source_tree(const ProductData &data, Id block,
   return tree;
 }
 
+TimeLinerSourceTree timeliner_source_tree(const ProductData &data, Id block,
+                                          uint64_t max_items) {
+  return tl_source_tree(data, block, max_items, task_items(data, block), false);
+}
+
 namespace {
 std::optional<Id> csv_position(std::string_view id) {
   auto space = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
@@ -1351,12 +1527,12 @@ TimeLinerUserColumns tl_user_columns(const ProductData &data, Id block,
 }
 } // namespace
 
-TimeLinerSourceReport timeliner_source_report(const ProductData &data, Id block,
-                                              uint64_t max_items) {
+static TimeLinerSourceReport tl_report(const ProductData &data, Id block,
+                                      uint64_t max_items,
+                                      const SavedItems &saved, bool candidate) {
   TimeLinerSourceReport report;
-  report.tree = timeliner_source_tree(data, block, max_items);
+  report.tree = tl_source_tree(data, block, max_items, saved, candidate);
   report.user_columns = tl_user_columns(data, block, max_items);
-  const auto &saved = std::get<SavedItems>(data.blocks[block].value);
   const auto &legacy = saved.legacy_timeliner;
   const bool has_animation = !legacy ||
       (data.version >= 95 && legacy->module_version.value_or(8) >= 5);
@@ -1393,6 +1569,17 @@ TimeLinerSourceReport timeliner_source_report(const ProductData &data, Id block,
     }
   }
   return report;
+}
+
+TimeLinerSourceReport timeliner_source_report(const ProductData &data, Id block,
+                                              uint64_t max_items) {
+  return tl_report(data, block, max_items, task_items(data, block), false);
+}
+
+TimeLinerSourceReport legacy_timeliner_candidate_report(
+    const ProductData &data, Id block, LegacyTaskLayout layout,
+    uint64_t max_items) {
+  return tl_report(data, block, max_items, tl_candidate(data, block, layout), true);
 }
 
 namespace {
@@ -1517,7 +1704,8 @@ bool task_milestones(const TimeLinerSchedule &s, TimeLinerView view,
 namespace {
 TimeLinerPlayback tl_playback(const ProductData &data, Id block,
                              TimeLinerPlaybackOptions options,
-                             bool keep_undated_windows) {
+                             bool keep_undated_windows,
+                             const SavedItems &saved, bool candidate) {
   using detail::require;
   using L = LegacyTimeLinerLinkStatus;
   using State = TimeLinerPlaybackStatus;
@@ -1526,8 +1714,7 @@ TimeLinerPlayback tl_playback(const ProductData &data, Id block,
   require(options.mode == Mode::detailed || options.mode == Mode::simple_comparison ||
               options.mode == Mode::clash, "invalid TimeLiner playback mode");
   TimeLinerPlayback out;
-  out.source = timeliner_source_report(data, block, options.max_items);
-  const auto &saved = std::get<SavedItems>(data.blocks[block].value);
+  out.source = tl_report(data, block, options.max_items, saved, candidate);
   out.clock = tl_block<TimeLinerClock>(data, block, "LcTlSimulateTimeElement");
   if (out.clock.status == L::resolved)
     out.saved_time = std::get<TimeLinerClock>(data.blocks[out.clock.block].value).time;
@@ -1648,7 +1835,16 @@ void tl_finish(const ProductData &data, TimeLinerPlayback &out) {
 
 TimeLinerPlayback timeliner_playback(const ProductData &data, Id block,
                                      TimeLinerPlaybackOptions options) {
-  auto out = tl_playback(data, block, options, false);
+  auto out = tl_playback(data, block, options, false, task_items(data, block), false);
+  tl_finish(data, out);
+  return out;
+}
+
+TimeLinerPlayback legacy_timeliner_candidate_playback(
+    const ProductData &data, Id block, LegacyTaskLayout layout,
+    TimeLinerPlaybackOptions options) {
+  auto out = tl_playback(data, block, options, false,
+                         tl_candidate(data, block, layout), true);
   tl_finish(data, out);
   return out;
 }
@@ -2121,16 +2317,16 @@ bool tl_starts(EventKind kind) {
 }
 } // namespace
 
-TimeLinerEventReport timeliner_events(const ProductData &data, Id block,
-                                      TimeLinerEventOptions options) {
+static TimeLinerEventReport tl_events(const ProductData &data, Id block,
+                                     TimeLinerEventOptions options,
+                                     const SavedItems &saved, bool candidate) {
   using P = SavedItemPathSemantics;
   detail::require(options.paths == P::require_context || options.paths == P::modern ||
                       options.paths == P::legacy_stop_at_empty,
                   "invalid TimeLiner path semantics");
   TimeLinerEventReport out;
   auto &run = out.playback;
-  run = tl_playback(data, block, options.playback, true);
-  const auto &saved = std::get<SavedItems>(data.blocks[block].value);
+  run = tl_playback(data, block, options.playback, true, saved, candidate);
   const auto &tree = run.source.tree;
   const auto &nodes = tree.nodes;
   TlEvents build{data, options, out, options.max_records, {}, {}, {}};
@@ -2203,6 +2399,17 @@ TimeLinerEventReport timeliner_events(const ProductData &data, Id block,
   };
   std::stable_sort(first + defaults, out.events.end(), by_time);
   return out;
+}
+
+TimeLinerEventReport timeliner_events(const ProductData &data, Id block,
+                                      TimeLinerEventOptions options) {
+  return tl_events(data, block, options, task_items(data, block), false);
+}
+
+TimeLinerEventReport legacy_timeliner_candidate_events(
+    const ProductData &data, Id block, LegacyTaskLayout layout,
+    TimeLinerEventOptions options) {
+  return tl_events(data, block, options, tl_candidate(data, block, layout), true);
 }
 
 struct SavedReferenceIndex::Impl {

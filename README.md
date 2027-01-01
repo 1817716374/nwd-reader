@@ -1511,6 +1511,59 @@ if (auto saved = std::get_if<nwd::SavedItems>(&value);
 
 Legacy task and external link tables use normalized item types 61 and 60. `SavedItems.items` retains file order. The parallel `legacy_timeliner` rows carry original indices, legacy fields and source mapping presence. Defaults for modern-only fields do not imply they were serialized. `legacy_timeliner_links` resolves parent rows from outline depth before wire version 84 and IDs thereafter. It also checks task types, data sources and pre-81 selection set names within the same source. Use links with status `resolved` only. For legacy status mode 3, bounds-check `parameters[2]` against the appearance table before use.
 
+**TimeLiner 跨版本字段 / TimeLiner fields across versions**
+
+对已解码的 `LcTlTasksElement`，`legacy_timeliner_timing` 分开返回保存的 `time`、原始实际日期之差和按保存位宽比较的结果。旧文件即使有完整日期也可能保存 −1。仅当两端均非零、差值非负且与保存值完全一致时，`duration_seconds()` 才返回该差值。倒序、截断或缺失的情况可直接检查原值。
+
+For decoded `LcTlTasksElement` rows, `legacy_timeliner_timing` separates the saved `time` word, the difference between raw actual endpoints and the comparison at the stored width. A dated row can still contain −1. `duration_seconds()` requires two nonzero endpoints and an exact, nonnegative difference equal to the saved value. Inspect the raw fields for reversed, truncated or incomplete intervals.
+
+对标准的现代 `LcTlTimelinerElement`，`timeliner_legacy_projection` 按目标文件版本推算旧模块 8 的字段。它仅在内存中查询。生成 ID 从 1 起，根父项为 −1。任务类型和数据源在各自文件夹内取第一个同名直接子项，`slot` 为从 0 起的序号，`item` 为原始条目下标，未命中为 `none`。遇到重名应检查 `duplicate`。同步和显示 ID 的空指针标志仅对该版本实际保存的字段有效。
+
+For a standard modern `LcTlTimelinerElement`, `timeliner_legacy_projection` computes legacy module 8 fields in memory for the target wire version. Generated IDs start at 1, with −1 for a root parent. Task types and sources use the first matching direct child in their respective folders. `slot` is zero-based, `item` points into the original list and `none` indicates a miss. Check `duplicate` for repeated labels. Null flags on synchronization and display IDs apply only when the field exists in that version.
+
+- 转换仅使用区间已启用、端点存在且大于零的日期，其他端点写零。先计算实际秒差，随后日期在版本 85 以前、秒差在版本 90 以前取有符号 32 位。写出布局从 58 起含计划日期和层级，84 起含显式 ID。目标版本 56、57 采用短写出布局。读取时仍允许两种解释。
+- Conversion keeps a positive endpoint only if its range is enabled and the endpoint is present. Other endpoints become zero. The delta is calculated before dates narrow to signed 32 bits below version 85 and seconds narrow below 90. The write layout includes planned dates and levels from 58, explicit IDs from 84 and uses the shorter form at 56 and 57. Reading still allows both interpretations.
+- 数据源根在名称和同步 ID 处写入 `LcTlLinkRoot`。普通任务与此双标记重合时，`marker_collision` 为真。旧显示字段取原同步 ID，两个旧同步时间取同一个现代值。隐式选择优先，81 以前的查找选择只能保留单一选择集名称。
+- A source root writes `LcTlLinkRoot` into both the name and synchronization ID. `marker_collision` flags ordinary tasks with the same pair. The old display field uses the original synchronization ID. Both legacy source times use the same modern value. Implicit selections take precedence. Below 81, a find selection can preserve only a single selection-set name.
+
+对双解块，分别调用 `legacy_timeliner_candidate_report`、`legacy_timeliner_candidate_playback` 或 `legacy_timeliner_candidate_events` 查询选定布局的数据源树、播放时间及事件。每次都要指定布局。调用示例只接收上述两种任务块。
+
+For ambiguous tables, use `legacy_timeliner_candidate_report`, `legacy_timeliner_candidate_playback` or `legacy_timeliner_candidate_events` to query source grouping, playback times and events. Specify the layout on each call. Pass only the two task block kinds described above to this example.
+
+```cpp
+#include <nwd/timeliner.hpp>
+#include <iostream>
+
+void inspect_legacy_fields(const nwd::ProductData &data, nwd::Id block) {
+  const auto &b = data.blocks.at(block);
+  if (b.legacy_task_alternatives) {
+    for (auto layout : {nwd::LegacyTaskLayout::with_planned,
+                        nwd::LegacyTaskLayout::without_planned}) {
+      auto report = nwd::legacy_timeliner_candidate_events(data, block, layout);
+      std::cout << report.tasks.size() << ' ' << report.events.size() << '\n';
+    }
+    return;
+  }
+  if (b.status != nwd::ProductStatus::decoded)
+    return;
+  const auto &s = std::get<nwd::SavedItems>(b.value);
+  if (s.legacy_timeliner) {
+    for (nwd::Id i = 0; i < s.items.size(); ++i) {
+      auto time = nwd::legacy_timeliner_timing(s, i, data.version);
+      std::cout << i << ' ' << time.saved_seconds << ' ' << time.matches_word;
+      if (auto seconds = time.duration_seconds())
+        std::cout << ' ' << *seconds;
+      std::cout << '\n';
+    }
+  } else {
+    auto legacy = nwd::timeliner_legacy_projection(data, block, 84);
+    for (const auto &t : legacy.tasks)
+      std::cout << t.item << ' ' << t.id << ' ' << t.parent_id << ' '
+                << t.task_type.slot << ' ' << t.data_source.slot << '\n';
+  }
+}
+```
+
 **任务日期和外观 / Task dates and appearances**
 
 对已完整读取的类型 61 任务，调用 `saved.timeliner_schedule(item_id)` 获取单行的 `actual` 和 `planned`。现代记录由各端点的存在标志决定日期是否有效，零时间也可以有效。旧表的零表示缺失，起点晚于终点时，返回的起点取终点并标记 `start_adjusted`。原始时间保持不变。`status()` 按两组日期的有效端点比较工期，独立保留 `enabled`。它不汇总子任务，也不执行模拟。
