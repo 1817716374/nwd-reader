@@ -3,6 +3,9 @@
 #include <set>
 #include <nwd/search.hpp>
 #include <nwd/animator.hpp>
+#include <nwd/saved_materials.hpp>
+#include <cmath>
+#include <limits>
 #include <map>
 #include <tuple>
 namespace nwd {
@@ -1312,4 +1315,5 @@ BlockSearchResult search_block_members(const Project &p, Id owner, Id block,
 }
 
 #include "animator.inc"
+#include "saved_materials.inc"
 } // namespace nwd

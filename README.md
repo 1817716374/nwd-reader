@@ -2353,6 +2353,48 @@ void inspect_geometry(const nwd::Geometry &geometry) {
 
 Representation generation caps nonnegative levels at 6. A negative radius, unsupported signed level or unsafe numeric range returns an empty optional. Zero radius, a zero section cross product or coincident ends preserve the slots and set `degenerate()`. For view-dependent levels pass `CircularViewCriteria` with a local eye, direction and projection scale. Zero scale selects the stored levels. Positive scale selects each end by radius times scale divided by depth along the view direction. Nonpositive depth selects the finest level.
 
+### 保存视点的材质与片段 / Saved viewpoint materials and fragments
+
+启用 `Options::products`，将已解码的 `SavedItems` 块号传给 `saved_materials`。同一块内，多个视点可以共享材质记录和外观。`uses` 保留每次引用的视点及元素序号。按记录的 `first` 和 `count` 遍历有序组。即使没有组，也要检查默认外观和重置操作。
+
+Enable `Options::products` and pass the block index of a decoded `SavedItems` collection. Each entry in `uses` retains the view and element ordinal. Views in one block can share records and appearances. Traverse groups in saved order using each record's `first` and `count`. Check the default appearance and reset operation even for a record with no groups.
+
+```cpp
+#include <nwd/saved_materials.hpp>
+#include <iostream>
+
+void list_materials(const nwd::Scene &scene, nwd::Id block) {
+  auto map = nwd::saved_materials(scene, block);
+  for (const auto &use : map.uses) {
+    const auto &r = map.records.at(use.record);
+    std::cout << "view " << use.item << " element " << use.ordinal
+              << " groups " << r.count << '\n';
+    for (nwd::Id i = 0; i < r.count; ++i) {
+      const auto &g = map.groups.at(r.first + i);
+      const auto &a = map.appearances.at(g.appearance);
+      if (!g.complete())
+        std::cout << "partial group " << i << '\n';
+      for (const auto &t : g.fragments.targets) {
+        auto ids = std::span(map.instances).subspan(t.first, t.count);
+        for (auto id : ids)
+          std::cout << "appearance " << a.object << " model " << t.model
+                    << " instance " << id << '\n';
+      }
+    }
+  }
+}
+```
+
+- `selectors.members` 保留重复、空值、父子路径及旧版私有路径表中的原始编号。`target.member` 指向组内选择项。重叠子树共享实例区间，逐项遍历可能多次访问同一实例。检查 `selectors.issues` 和 `fragments.gaps`，尤其是旧版内嵌投影、缺失分区或未提供转换的原生文件。组的完整性只描述显式选择项。
+- NWF 使用 `saved_materials(project, owner, block)`，启用 `ProjectOptions::index_nwf_paths`。保留目标的 `node` 以区分同一文件的多次引用。可按 `animator_targets` 的约定提供族和点云转换。外观内的材质与资产编号属于保存块，不能用来索引模型表。
+- 默认操作的范围由 `project_root` 或 `model` 与 `partition_path` 表示，两者都缺失时范围未知。`record.plan(options)` 使用调用方指定的运行时选项。位 0 为零时替换默认外观或全部重置。置位时叠加或清除临时层，若同时置位 1，再恢复颜色和透明度，然后依次处理各组。`overlay()` 提供临时层的漫反射色、透明度和多边形模式输入。未知尾对象保留原编号。
+- `material_edit_pattern(before, after, after_appearance)` 比较 14 个材质值。可将下一节的两种投影分别与片段对照。颜色修改要求结果的环境色和漫反射色相同。只有禁用顶点色且差异限于颜色或透明度才标记相应通道。数值匹配无法证明某视点曾经启用，也无法恢复运行时的原始外观。
+
+- `selectors.members` retains repeats, nulls, overlapping paths and original IDs from private legacy tables. Each target's `member` indexes that group. Shared ranges can visit the same instance more than once. Inspect `selectors.issues` and `fragments.gaps` for incomplete bindings, inline projections, missing partitions or native files without conversions. Group completeness covers explicit selectors only.
+- For NWF, enable `ProjectOptions::index_nwf_paths` and call `saved_materials(project, owner, block)`. Keep each target's `node` to distinguish repeated references. Optional family and cloud conversions follow the conventions of `animator_targets`. Material and asset IDs inside a saved appearance refer to the saved block's object graph.
+- The default scope is `project_root` or the pair `model` and `partition_path`. If neither is available the scope is unknown. Pass runtime options to `record.plan(options)`. With bit 0 clear, apply the default appearance or reset all channels. With bit 0 set, apply or clear the temporary layer. If bit 1 is also set, restore color and transparency before processing groups in order. `overlay()` exposes the diffuse, transparency and polygon mode inputs. An unknown tail object retains its original ID.
+- `material_edit_pattern(before, after, after_appearance)` compares 14 components. Test both projections in the next section separately. Color edits require equal resulting ambient and diffuse colors. Channel flags require disabled vertex colors and differences confined to color or transparency. Matching values cannot establish which view was active or recover the original runtime appearance.
+
 ### 片段材质来源 / Fragment material sources
 
 `MaterialSourceIndex` 按路径和属性顺序记录普通材质（31）与 Protein 资产引用（200）。每个模型建立一次索引，查询期间保持模型不变。需要完整的结构树和属性页。下面的示例列出两种投影都无法解释的片段，并打印材质属性所在路径与槽号。

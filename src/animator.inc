@@ -333,18 +333,7 @@ struct AnimatorReader {
       }
     }
   }
-  AnimatorMap run(Id block) {
-    out.block = block;
-    out.owner = reader.context.owner;
-    auto &data = reader.data;
-    require(block < data.blocks.size(), "animation block ID");
-    std::string_view name = data.chunks[block].name;
-    require(name.substr(name.rfind('\\') + 1) == "LcAnSavedAnimationsElement",
-            "expected Animator block");
-    auto &b = data.blocks[block];
-    auto *saved = std::get_if<SavedItems>(&b.value);
-    require(saved && b.status == ProductStatus::decoded,
-            "expected decoded Animator");
+  void prepare_conversions() {
     reader.work(families.size());
     require(families.size() < none, "animation family count");
     for (Id i = 0; i < families.size(); ++i) {
@@ -377,6 +366,26 @@ struct AnimatorReader {
       require(fresh, "duplicate animation cloud");
       it->second.input = i;
     }
+  }
+  void finish_targets() {
+    for (auto &batch : pending)
+      expand_model(batch);
+    for (auto &g : out.groups)
+      std::erase_if(g.targets, [](auto &t) { return t.path == none; });
+  }
+  AnimatorMap run(Id block) {
+    out.block = block;
+    out.owner = reader.context.owner;
+    auto &data = reader.data;
+    require(block < data.blocks.size(), "animation block ID");
+    std::string_view name = data.chunks[block].name;
+    require(name.substr(name.rfind('\\') + 1) == "LcAnSavedAnimationsElement",
+            "expected Animator block");
+    auto &b = data.blocks[block];
+    auto *saved = std::get_if<SavedItems>(&b.value);
+    require(saved && b.status == ProductStatus::decoded,
+            "expected decoded Animator");
+    prepare_conversions();
     auto count = saved->items.size();
     require(count <= reader.limits.max_records, "animation item record limit");
     reader.limits.max_records -= count;
@@ -407,10 +416,7 @@ struct AnimatorReader {
         track.frames.push_back(i);
       }
     }
-    for (auto &batch : pending)
-      expand_model(batch);
-    for (auto &g : out.groups)
-      std::erase_if(g.targets, [](auto &t) { return t.path == none; });
+    finish_targets();
     return std::move(out);
   }
 };
