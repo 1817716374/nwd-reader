@@ -5180,6 +5180,11 @@ using ProductValue = std::variant<
     PresenterData, PresenterLights, RenderStyleData, ProductThumbnail,
     PropertyOverrides, PresenterForeground, PresenterEnvironment,
     PresenterRpcData>;
+// Both whole-table interpretations passed validation. Offsets in each
+// SavedItems refer to the same decoded block. No paths are bound here.
+struct LegacyTaskAlternatives {
+  SavedItems with_planned, without_planned;
+};
 struct ProductBlock {
   ProductStatus status = ProductStatus::not_handled;
   uint64_t decoded_bytes = 0, consumed_bytes = 0;
@@ -5188,6 +5193,8 @@ struct ProductBlock {
   // Only attempted incomplete blocks retain their tail. Opaque directory
   // entries can be retrieved explicitly with Document::read_chunk().
   std::vector<uint8_t> unparsed_tail;
+  // Non-null only on ambiguous wire 56/57 legacy task tables.
+  std::shared_ptr<const LegacyTaskAlternatives> legacy_task_alternatives;
 };
 struct ProductData {
   uint32_t version = 0;

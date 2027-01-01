@@ -1197,9 +1197,11 @@ void read_legacy_tl_rows(Cursor &r, SavedItems &saved, bool tasks,
   if (tasks && version >= 84)
     table->task_table_flag = r.read<int32_t>();
 }
-void legacy_tl_table(Cursor &r, SavedItems &saved, bool tasks, uint32_t version,
+void legacy_tl_table(Cursor &r, ProductBlock &block, bool tasks, uint32_t version,
                      const Options &options,
-                     std::span<const SchemaDefinition> schemas) {
+                     std::span<const SchemaDefinition> schemas,
+                     bool implicit_node_map) {
+  auto &saved = block.value.emplace<SavedItems>();
   // Versions 56/57 straddle different read and write thresholds for
   // planned dates and outline level. Require a unique whole-table layout.
   if (!tasks || (version != 56 && version != 57)) {
@@ -1231,6 +1233,13 @@ void legacy_tl_table(Cursor &r, SavedItems &saved, bool tasks, uint32_t version,
     return;
   }
   if (!longer_error) {
+    // Keep both object arenas and row boundaries. Leave the primary
+    // collection empty so a consumer cannot bind an arbitrary layout.
+    auto tables = std::make_shared<LegacyTaskAlternatives>();
+    saved.implicit_node_map = alternate.implicit_node_map = implicit_node_map;
+    tables->with_planned = std::move(saved);
+    tables->without_planned = std::move(alternate);
+    block.legacy_task_alternatives = std::move(tables);
     saved = {};
     r.pos = start;
     throw Unsupported("ambiguous legacy TimeLiner task layout");
@@ -1395,8 +1404,8 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     return;
   }
   if (kind == "LcTlTasksElement" || kind == "LcTlExternalLinksElement") {
-    legacy_tl_table(r, b.value.emplace<SavedItems>(),
-                    kind == "LcTlTasksElement", version, options, schemas);
+    legacy_tl_table(r, b, kind == "LcTlTasksElement", version, options,
+                    schemas, implicit_node_map);
     return;
   }
   const bool early_timeliner = kind == "LcTlSimulateTimeElement" ||

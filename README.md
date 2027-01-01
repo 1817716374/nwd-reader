@@ -1445,6 +1445,43 @@ For the three-chunk `lizlib` 448 cache layout with a zero directory pointer and 
 
 In wire versions 56 and 57, legacy task modules 5 through 8 may omit the planned dates and outline depth. Check `LegacyTimeLinerTask::outline_level` for presence before using these fields. If both layouts fit the entire table, the block is marked `partial` and `unparsed_tail` retains the original table.
 
+当 `ProductBlock::legacy_task_alternatives` 有值时，`with_planned` 和 `without_planned` 各自保留完整任务表、对象图和相对于解压块的行偏移。按同一布局查询父项、类型、数据源、选择集及日期汇总。两张表的行号只在各自表内有效。主任务列表保持为空，未确认的路径不会自动绑定到场景或工程。
+
+When `ProductBlock::legacy_task_alternatives` is present, `with_planned` and `without_planned` each retain a complete table, object graph and row offsets within the decoded block. Use the same layout for parent, type, source, selection set and date queries. Row IDs are local to each interpretation. The primary task list stays empty and the reader leaves candidate paths unbound.
+
+```cpp
+#include <nwd/timeliner.hpp>
+#include <iostream>
+
+void inspect_tasks(const nwd::ProductData &data, nwd::Id block) {
+  const auto &both = data.blocks.at(block).legacy_task_alternatives;
+  if (!both)
+    return;
+  using Layout = nwd::LegacyTaskLayout;
+  for (auto layout : {Layout::with_planned, Layout::without_planned}) {
+    const bool planned = layout == Layout::with_planned;
+    const auto &table = planned ? both->with_planned : both->without_planned;
+    auto links = nwd::legacy_timeliner_candidate_links(data, block, layout);
+    auto totals = nwd::legacy_timeliner_candidate_summaries(data, block, layout);
+    auto outline = nwd::legacy_timeliner_outline(table);
+    std::cout << (planned ? "with planned dates\n" : "without planned dates\n");
+    for (size_t i = 0; i < table.items.size(); ++i) {
+      const auto &row = table.items[i];
+      std::cout << i << ' ' << row.offset << ' ' << row.end_offset
+                << ' ' << totals[i].child_count << ' ' << outline[i].regular();
+      if (links[i].selection_set.status == nwd::LegacyTimeLinerLinkStatus::resolved)
+        std::cout << " set " << links[i].selection_set.block
+                  << ' ' << links[i].selection_set.index;
+      std::cout << '\n';
+    }
+  }
+}
+```
+
+版本 84 之前的完整任务表还可用 `legacy_timeliner_outline` 查看加载时生成的层级。它按行序生成编号，`stored` 区分保存的层级与缺省的零。跳级时生成的 `depth` 可能与 `level` 不同。遇到负层级后，该行及后续行的 `id` 均为 `none`。日期汇总仅使用严格核验的父子关系。
+
+For a complete task table before wire version 84, `legacy_timeliner_outline` projects the hierarchy generated at load time. It assigns IDs in row order. `stored` distinguishes a saved level from a default zero. Skipped levels can make the projected `depth` differ from `level`. The first negative level leaves that row and every subsequent row without an ID (`none`). Date summaries use only verified parent links.
+
 `TimeLinerSimulation::settings()` 提供播放总秒数、步长、视图、动画方式、日期覆盖、区间任务显示和叠加文字。百分比步长使用工程时间跨度，和播放时长是两个不同的量。未保存的字段和未知枚举返回空可选值，原始数组仍然可用。字符串视图借用原记录，读取期间须保持记录有效且不变。
 
 `TimeLinerSimulation::settings()` exposes playback duration, interval, view, animation, date overrides, interval visibility and overlay text. A percentage step uses the schedule span in seconds, independently of playback duration. Missing fields and unknown modes leave their optional values empty. The original arrays remain available. Keep the simulation record alive and unchanged while using the borrowed strings.

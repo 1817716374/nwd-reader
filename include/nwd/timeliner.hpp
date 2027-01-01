@@ -2,6 +2,35 @@
 #include <nwd/reader.hpp>
 
 namespace nwd {
+enum class LegacyTaskLayout { with_planned, without_planned };
+// Only for a partial LcTlTasksElement with two complete interpretations.
+// The indices returned refer to the selected interpretation's row order.
+std::vector<LegacyTimeLinerTaskLinks>
+legacy_timeliner_candidate_links(const ProductData &, Id task_block,
+                                 LegacyTaskLayout, uint64_t max_tasks = 20000000);
+
+// Aggregate dates only across strict parent links within that interpretation.
+std::vector<TimeLinerTaskSummary>
+legacy_timeliner_candidate_summaries(const ProductData &, Id task_block,
+                                     LegacyTaskLayout,
+                                     uint64_t max_tasks = 20000000);
+
+struct LegacyTaskOutlineRow {
+  // Generated for pre-84 tables. Neither ID was stored in the file.
+  Id id = none, parent = none, depth = none;
+  // Zero when no outline was written. A negative level stops assignment
+  // for this and all subsequent rows. Inspect id before using parent.
+  int32_t level = 0;
+  bool stored = false;
+  bool regular() const noexcept {
+    return id != none && level >= 0 && depth == static_cast<Id>(level);
+  }
+};
+// Loader projection of a complete pre-84 table, including skipped levels.
+// Strict saved hierarchy checks in legacy_timeliner_links stay independent.
+std::vector<LegacyTaskOutlineRow>
+legacy_timeliner_outline(const SavedItems &, uint64_t max_tasks = 20000000);
+
 // Explicit conversion target. An archive version does not select a provider
 // registry. Only the legacy external links table uses these aliases.
 enum class TimeLinerProviderProfile : uint8_t { freedom_2013, manage_2026 };

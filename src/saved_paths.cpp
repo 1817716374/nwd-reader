@@ -575,16 +575,16 @@ legacy_timeliner_appearance_links(const ProductData &data, Id definition_block,
 }
 static std::vector<LegacyTimeLinerTaskLinks>
 tl_legacy_links(const ProductData &data, Id task_block, uint64_t max_tasks,
-                bool resolve_selections) {
+                bool resolve_selections, const SavedItems *candidate = nullptr) {
   using Status = LegacyTimeLinerLinkStatus;
   using detail::require;
   require(data.chunks.size() == data.blocks.size() &&
               data.blocks.size() < none && task_block < data.blocks.size(),
           "legacy TimeLiner block ID");
   const auto &block = data.blocks[task_block];
-  auto *saved = std::get_if<SavedItems>(&block.value);
+  auto *saved = candidate ? candidate : std::get_if<SavedItems>(&block.value);
   require(tl_element(data, task_block) == "LcTlTasksElement" &&
-              block.status == ProductStatus::decoded && saved &&
+              (candidate || block.status == ProductStatus::decoded) && saved &&
               saved->legacy_timeliner,
           "expected decoded legacy task table");
   const auto &tasks = saved->legacy_timeliner->tasks;
@@ -699,6 +699,67 @@ legacy_timeliner_links(const ProductData &data, Id task_block,
                        uint64_t max_tasks) {
   return tl_legacy_links(data, task_block, max_tasks, true);
 }
+static const SavedItems &tl_candidate(const ProductData &data, Id block,
+                                      LegacyTaskLayout layout) {
+  using detail::require;
+  require((data.version == 56 || data.version == 57) &&
+              block < data.blocks.size(),
+          "expected wire 56/57 legacy task block");
+  const auto &b = data.blocks[block];
+  const auto &both = b.legacy_task_alternatives;
+  require(b.status == ProductStatus::partial && both &&
+              (layout == LegacyTaskLayout::with_planned ||
+               layout == LegacyTaskLayout::without_planned),
+          "expected ambiguous legacy task table and valid layout");
+  return layout == LegacyTaskLayout::with_planned ? both->with_planned
+                                                 : both->without_planned;
+}
+std::vector<LegacyTimeLinerTaskLinks>
+legacy_timeliner_candidate_links(const ProductData &data, Id block,
+                                 LegacyTaskLayout layout, uint64_t max_tasks) {
+  return tl_legacy_links(data, block, max_tasks, true,
+                         &tl_candidate(data, block, layout));
+}
+
+std::vector<LegacyTaskOutlineRow>
+legacy_timeliner_outline(const SavedItems &saved, uint64_t max_tasks) {
+  using detail::require;
+  const auto &table = saved.legacy_timeliner;
+  require(table && table->sources.empty() && !table->task_table_flag &&
+              table->tasks.size() == saved.items.size() &&
+              saved.items.size() < none && saved.items.size() <= max_tasks &&
+              saved.items.size() <= INT32_MAX,
+          "expected pre-84 legacy task table within limit");
+  std::vector<LegacyTaskOutlineRow> rows(table->tasks.size());
+  for (Id i = 0; i < rows.size(); ++i) {
+    const auto &t = table->tasks[i];
+    const auto &item = saved.items[i];
+    require(item.complete && item.type == 61 && !t.id && !t.parent_id &&
+                std::holds_alternative<TimeLinerTask>(item.timeliner),
+            "expected pre-84 legacy task row");
+    rows[i].stored = t.outline_level.has_value();
+    rows[i].level = t.outline_level.value_or(0);
+  }
+  // A frame consumes rows strictly deeper than its parent's stored level.
+  // Enter the next frame only on a lookahead of parent level + 2. A jump
+  // can therefore yield siblings even when their saved levels differ.
+  std::vector<Id> parents;
+  for (Id i = 0; i < rows.size(); ++i) {
+    auto &row = rows[i];
+    if (row.level < 0)
+      break;
+    while (!parents.empty() && row.level <= rows[parents.back()].level)
+      parents.pop_back();
+    row.id = i;
+    row.depth = static_cast<Id>(parents.size());
+    if (!parents.empty())
+      row.parent = parents.back();
+    const int64_t level = parents.empty() ? -1 : rows[row.parent].level;
+    if (i + 1 < rows.size() && rows[i + 1].level == level + 2)
+      parents.push_back(i);
+  }
+  return rows;
+}
 namespace {
 constexpr std::string_view tl_root_id = "ROOT-375208E7-EBD5-4FDD-A620-982BA3C05030";
 
@@ -721,7 +782,7 @@ struct TaskRows {
   Id count = 0;
 };
 TaskRows task_rows(const ProductData &data, Id task_block, const SavedItems &saved,
-                   uint64_t max_items) {
+                   uint64_t max_items, bool candidate = false) {
   using detail::require;
   TaskRows rows;
   auto &[links, row, count] = rows;
@@ -730,7 +791,8 @@ TaskRows task_rows(const ProductData &data, Id task_block, const SavedItems &sav
   require(items.size() < none && items.size() <= max_items,
           "TimeLiner task item limit");
   if (legacy)
-    links = tl_legacy_links(data, task_block, max_items, false);
+    links = tl_legacy_links(data, task_block, max_items, false,
+                            candidate ? &saved : nullptr);
 
   // Keep compact task rows even when definitions and folders dominate.
   row.resize(items.size(), none);
@@ -809,14 +871,16 @@ bool TimeLinerTask::is_data_source_root() const noexcept {
   return synchronization_id == tl_root_id && !data_source_is_null &&
          !data_source.empty() && data_source.front() != '\0';
 }
-std::vector<TimeLinerTaskSummary>
-timeliner_task_summaries(const ProductData &data, Id task_block,
-                         uint64_t max_items) {
+static std::vector<TimeLinerTaskSummary>
+tl_summaries(const ProductData &data, Id task_block, uint64_t max_items,
+             std::optional<LegacyTaskLayout> layout) {
   using Status = LegacyTimeLinerLinkStatus;
-  const auto *saved = &task_items(data, task_block);
+  const auto *saved = layout ? &tl_candidate(data, task_block, *layout)
+                             : &task_items(data, task_block);
   const auto &items = saved->items;
   const bool legacy = bool(saved->legacy_timeliner);
-  auto [links, row, count] = task_rows(data, task_block, *saved, max_items);
+  auto [links, row, count] =
+      task_rows(data, task_block, *saved, max_items, layout.has_value());
   std::vector<TimeLinerTaskSummary> out(count);
   struct Edges {
     Id parent = none, first = none, next = none;
@@ -906,6 +970,17 @@ timeliner_task_summaries(const ProductData &data, Id task_block,
     }
   }
   return out;
+}
+std::vector<TimeLinerTaskSummary>
+timeliner_task_summaries(const ProductData &data, Id task_block,
+                         uint64_t max_items) {
+  return tl_summaries(data, task_block, max_items, {});
+}
+std::vector<TimeLinerTaskSummary>
+legacy_timeliner_candidate_summaries(const ProductData &data, Id block,
+                                     LegacyTaskLayout layout,
+                                     uint64_t max_tasks) {
+  return tl_summaries(data, block, max_tasks, layout);
 }
 namespace {
 using TlNames = std::map<std::string_view, Id, std::less<>>;
