@@ -19,4 +19,16 @@ inline double rcp_number(const std::optional<std::string_view> &v) {
                   "invalid point cloud numeric field");
   return x;
 }
+inline std::optional<int32_t> rcp_integer(std::string_view v) {
+  if (v.empty())
+    return {};
+  if (v.front() == '+' && v.size() > 1 && v[1] != '-')
+    v.remove_prefix(1);
+  int32_t n{};
+  auto end = v.data() + v.size();
+  auto r = std::from_chars(v.data(), end, n);
+  if (r.ec == std::errc{} && r.ptr == end)
+    return n;
+  return {};
+}
 } // namespace nwd::detail

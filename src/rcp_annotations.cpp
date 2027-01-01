@@ -36,18 +36,6 @@ std::array<double, 9> rotation(const RcpXmlDocument &xml, Id i) {
     r[j] = detail::rcp_number(xml.attribute(i, keys[j]));
   return r;
 }
-std::optional<int32_t> integer_value(Key v) {
-  if (v.empty())
-    return {};
-  if (v.front() == '+' && v.size() > 1 && v[1] != '-')
-    v.remove_prefix(1);
-  int32_t n{};
-  auto end = v.data() + v.size();
-  auto r = std::from_chars(v.data(), end, n);
-  if (r.ec == std::errc{} && r.ptr == end)
-    return n;
-  return {};
-}
 } // namespace
 
 RcpSavedTransform rcp_saved_transform(const RcpProjectDocument &doc, Id node) {
@@ -59,7 +47,7 @@ RcpSavedTransform rcp_saved_transform(const RcpProjectDocument &doc, Id node) {
   RcpSavedTransform out;
   out.xml_node = node;
   if (auto t = xml.attribute(node, "t")) {
-    out.type = integer_value(*t);
+    out.type = detail::rcp_integer(*t);
     require(out.type.has_value(), "invalid RCP tform type");
   }
   for (Id i = all[node].first_child; i != none; i = all[i].next_sibling) {
@@ -145,7 +133,7 @@ struct RcpAnnotationIndex::Impl {
     auto field = attr(i, key);
     if (!field)
       return {};
-    if (auto n = integer_value(*field))
+    if (auto n = detail::rcp_integer(*field))
       return n;
     issue(i, "invalid integer " + std::string(key));
     return {};

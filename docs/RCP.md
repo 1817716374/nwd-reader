@@ -70,6 +70,38 @@ for (const auto &link : project.external_geometry_files) {
 
 `load_project()` shares an RCP reader across references to the same resolved project. Opening an RCP indexes its external scans, subject to its runtime record limit. Search paths, exact path remaps and the per-file voxel limit also apply to these scans. Set `ProjectOptions::max_external_rcp_runtime_records` to zero to disable linked RCP projects, or `load_external_rcs` to false to disable both RCP and RCS loading. For standalone readers, `RcpProjectOptions::max_runtime_records` bounds the number of records before opening external files.
 
+## Scan registration
+
+`RcpRegistrationIndex` 复用已解析的 XML，不打开外部文件。以下示例返回有唯一配准组且该组标记为已配准的扫描包围盒。
+
+`RcpRegistrationIndex` shares the parsed XML and opens no files. This example returns boxes for shots with a unique group marked as registered.
+
+```cpp
+#include <nwd/rcp_registration.hpp>
+
+std::vector<nwd::RcpOrientedBox> registered_boxes(
+    const nwd::RcpProjectDocument& document) {
+    nwd::RcpRegistrationIndex index(document);
+    std::vector<nwd::RcpOrientedBox> boxes;
+    for (const auto& shot : index.shots()) {
+        if (!shot.box || shot.group.status != nwd::RcpIdentityLinkStatus::unique)
+            continue;
+        const auto& group = index.groups()[shot.group.index];
+        if (group.laser && group.laser->registered == true)
+            boxes.push_back(*shot.box);
+    }
+    return boxes;
+}
+```
+
+- `shots()` 与 `document().shots()` 位置一一对应。通过后者的 `voxel_tree_runtime_index` 查找点云记录。`index.groups()` 按 XML 顺序包含所有层级，`parent` 和 `shot.group.index` 都指向这个数组。双向关联按非空 `id` 精确匹配，任一侧重复时保留歧义。
+- `box_transform` 保留原始分量。`box` 提供中心、三轴全长、正交化后的旋转、八个角点、轴对齐范围及点包含测试。已有 `tform` 省略 T、R 或 S 时分别按零平移、单位旋转或单位尺寸计算。请勿把包围盒尺寸作为点云缩放，或将组变换叠加到已配准的点云上。
+- `settings` 提供文本列、范围、强度和坐标系等导入参数。`maps()` 保留原始边界，包括下限大于上限的空范围。`matches()` 区分配对结果与扫描各自的 ID 对。数字 ID 未映射到数组下标。字段错误见 `issues()`。构造参数 `max_records` 限制记录与诊断总数，超限抛出 `nwd::Error`。
+
+- `shots()` follows `document().shots()` one for one. Use the latter's `voxel_tree_runtime_index` to find the point cloud. Both `parent` and `shot.group.index` refer to `index.groups()`, which includes every level in XML order. Links use exact nonempty IDs. Duplicates on either side remain ambiguous.
+- `box_transform` retains the stored components. `box` provides the center, full lengths, orthonormal rotation, eight corners, axis-aligned limits and a point test. Omitted T, R and S in a saved box transform default to zero translation, identity and unit lengths respectively. Keep box dimensions separate from scan scale. Avoid applying group transforms again to registered points.
+- `settings` exposes import columns, range, intensity and coordinate systems. `maps()` retains stored bounds, including inverted empty ranges. `matches()` keeps result and scan ID pairs separate. Numeric IDs are left uninterpreted. Check `issues()` for field errors. Exceeding the constructor's `max_records` budget for records and diagnostics throws `nwd::Error`.
+
 ## Attached projects
 
 对可信工程显式构造 `RcpAttachmentGraph`，沿 `Measurements/AttachedProject/FileReference` 加载 RCP 文件。普通 `RcpProjectReader` 和 `RcpAnnotationIndex` 不会跟随这类引用。可传入已有的批注索引复用根工程。下面的示例按引用顺序返回成功加载的文件路径，共用的子工程可出现多次。

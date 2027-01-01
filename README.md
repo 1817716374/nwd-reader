@@ -217,6 +217,10 @@ Use `RcpSelectionFilter` from `<nwd/rcp_filters.hpp>` for per-scan point and box
 
 Use [`<nwd/rcp_regions.hpp>`](include/nwd/rcp_regions.hpp) to read region assignments, deletion status and their sources in batches by original RCS point index. Check region visibility separately or test points and boxes against a single operation tree. See [point region queries](docs/RCP.md#point-region-queries).
 
+[扫描配准](docs/RCP.md#scan-registration) 提供多级配准组、扫描包围盒、导入参数、地图和自动配准结果。
+
+[Scan registration](docs/RCP.md#scan-registration) exposes nested groups, oriented scan boxes, import settings, maps and automatic registration results.
+
 [附加工程](docs/RCP.md#attached-projects) 可按需加载嵌套 RCP，复用子工程和扫描文件，同时保留每次引用、循环及缺失文件信息。
 
 [Attached projects](docs/RCP.md#attached-projects) load nested RCPs on request. Shared projects and scans retain separate references, cycle markers and missing-file diagnostics.
