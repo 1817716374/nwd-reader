@@ -678,6 +678,42 @@ Pass the native RFA reference node, an entity path in its owning NWF and an expl
 
 `rfa_edge_point` evaluates a saved UV pair by edge object, sample index and side (0 or 1). Samples run from the first endpoint through the interior to the last endpoint. A missing adjacent face yields an empty result. Unsupported surface or curve evaluation throws. `rfa_edge_bounds` reports sampled extrema and their sources for this definition only. Nested definitions, standalone curves and unsampled surface interiors are excluded. Read the transformed stored box separately from `target.tight_bounds`.
 
+#### NWF 中的原生族路径 / Native family paths in NWF
+
+开启 `bind_native_rfa_paths` 后，可从全局路径表的保存链接、选择集、碰撞主路径和按路径指定的节点覆盖记录访问直接引用的 RFA。状态为 `native_rfa` 时，用 `rfa_target` 查询 `Project::rfa_targets`。模型路径字段保持为 `none`。
+
+Enable `bind_native_rfa_paths` to follow direct RFA references from saved links, selections, primary clash paths and path-scoped node overrides using the global NWF map. For status `native_rfa`, use `rfa_target` to index `Project::rfa_targets`. The model path field stays `none`.
+
+```cpp
+#include <nwd/native_paths.hpp>
+#include <nwd/selection.hpp>
+
+nwd::Project load_family_project(const std::filesystem::path& file) {
+    nwd::ProjectOptions options;
+    options.reader.products = true;
+    options.bind_native_rfa_paths = true;
+    options.bind_native_cloud_paths = true; // optional for mixed selections
+    return nwd::load_project(file, options);
+}
+
+std::optional<nwd::NwfRfaAssembly> family_member(
+    const nwd::Project& project, const nwd::SelectionMember& member,
+    nwd::Id partition) {
+    if (member.status != nwd::SelectionMemberStatus::native_rfa) return {};
+    const auto& target = project.rfa_targets.at(member.rfa_target);
+    if (target.kind != nwd::NativeRfaTarget::Kind::entity) return {};
+    return nwd::native_rfa_assembly(project, member.rfa_target, partition);
+}
+```
+
+- `node` 指向工程中的引用，`link` 是所属 NWF 的路径编号，`parent` 指向同一目标表中的上级。文件、分组和实体分别标为 `file`、`branch`、`entity`。分组仅表示保存路径中的层级，可能缺少未被引用的成员。重复路径即使指向同一符号也保留各自位置。
+- 实体关联要求文件 GUID、根实体 GUID、唯一放置链和各物理分区中相关定义的头部、正文、图形记录一致。终点还需通过六个边采样包围盒分量的核对，最大偏差为 0.000001 米。`edge_error` 和 `tight_error` 分别记录边采样和存档紧框的最大偏差，单位为米。两种边界可能包含不同范围的几何。
+- `native_rfa_assembly` 接受同一工程的目标下标和显式分区下标，返回该实体的放置。此功能默认关闭。它不验证转换器生成的片段校验值，不应用对象覆盖或生成 NWC。未确认的路径保留为未解析状态。
+
+- `node` identifies the project occurrence, `link` the path in its owning NWF and `parent` the parent target in the same array. Inspect `kind` for `file`, `branch` or `entity`. Branches describe the saved hierarchy and can omit unreferenced members. Repeated paths retain their positions even when they point to one symbol.
+- Binding requires the file and root entity GUIDs, a unique placement chain and identical header, body and graphics records for all reached definitions across physical partitions. The endpoint must also agree with all six sampled edge bounds within 0.000001 metres. Optional `edge_error` and `tight_error` give the maximum deviations in metres for sampled edges and stored tight bounds. These boxes can cover different geometry.
+- Pass a target index from the same project and an explicit partition index to `native_rfa_assembly` for the entity placement. This opt-in feature does not verify converted fragment checksums, apply object overrides or generate an NWC. Unconfirmed paths remain unresolved.
+
 ### FBX 几何与引用 / FBX geometry and references
 
 包含 [nwd/fbx.hpp](include/nwd/fbx.hpp) 后，可直接构造 `nwd::FbxData(file, options)`，也可从 `load_project()` 返回的 `ProjectSource::fbx` 读取。NWF 的多次引用共享同一文件的 FBX 数据，各自保留引用节点。优先级仍遵循工程的重映射和 NWC 缓存规则。`resolve_external_geometry = false` 会关闭 NWF 中直接引用的 FBX 加载。原生 FBX 源的 `scene` 和 `nwf` 均为空，文件版本见 `fbx->version`。字符串和数组视图要求源对象保持存活。

@@ -127,6 +127,14 @@ struct ClashPathIndex::Impl {
       const auto b = context.bind(block, *saved, link);
       if (b.status == ProductBindingStatus::empty)
         return {ClashPathStatus::empty};
+      if (b.status == ProductBindingStatus::native_rfa) {
+        if (fallback || project->rfa_targets.at(b.rfa_target).kind !=
+                            NativeRfaTarget::Kind::entity)
+          return {};
+        ClashPathTarget target{ClashPathStatus::native_rfa, b.node};
+        target.rfa_target = b.rfa_target;
+        return target;
+      }
       if (b.status == ProductBindingStatus::native_cloud) {
         // The fallback is a converted composite group. It cannot select
         // the first native voxel of a scan.

@@ -232,6 +232,11 @@ struct MembershipReader {
       return;
     }
     m.node = b.node;
+    if (b.status == ProductBindingStatus::native_rfa) {
+      m.status = Status::native_rfa;
+      m.rfa_target = b.rfa_target;
+      return;
+    }
     if (b.status == ProductBindingStatus::native_cloud) {
       m.status = Status::native_cloud;
       m.cloud = b.cloud;
@@ -687,7 +692,7 @@ struct MembershipReader {
     Roots roots;
     bool all = scope.select_all;
     for (auto &m : scope.members) {
-      if (m.status == Status::native_cloud)
+      if (m.status == Status::native_cloud || m.status == Status::native_rfa)
         return issue(out, Issue::search_scope, source);
       if (m.status == Status::project_root)
         all = true;
@@ -987,6 +992,7 @@ struct MembershipReader {
     std::map<Key, Id> selected;
     using CloudKey = std::tuple<Id, NativeCloudTarget::Kind, Id, Id>;
     std::map<CloudKey, Id> cloud_members;
+    std::map<Id, Id> family_members;
     Id root = none;
     for (Id i = 0; i < rows.size(); ++i) {
       auto &m = rows[i];
@@ -994,6 +1000,8 @@ struct MembershipReader {
         root = i;
       if (m.status == Status::resolved)
         selected.try_emplace(Key{m.node, m.model, m.path}, i);
+      if (m.status == Status::native_rfa)
+        family_members.try_emplace(m.rfa_target, i);
       if (m.status == Status::native_cloud)
         cloud_members.try_emplace(
             CloudKey{m.node, m.cloud.kind, m.cloud.runtime, m.cloud.voxel}, i);
@@ -1005,8 +1013,23 @@ struct MembershipReader {
       if (root != none) {
         if (i != root &&
             (m.status == Status::resolved || m.status == Status::project_root ||
-             m.status == Status::native_cloud))
+             m.status == Status::native_cloud || m.status == Status::native_rfa))
           m.covered_by = root;
+        continue;
+      }
+      if (m.status == Status::native_rfa) {
+        Id top = none;
+        for (Id id = m.rfa_target; id != none;) {
+          work();
+          if (auto it = family_members.find(id); it != family_members.end())
+            top = it->second;
+          const auto &t = context.project->rfa_targets.at(id);
+          require(t.node == m.node && (t.parent == none || t.parent < id),
+                  "invalid selection family path");
+          id = t.parent;
+        }
+        if (top != i)
+          m.covered_by = top;
         continue;
       }
       if (m.status == Status::native_cloud) {

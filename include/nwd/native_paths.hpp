@@ -86,4 +86,8 @@ struct NwfRfaAssembly {
 // Project placement, transform overrides and revision choice remain separate.
 NwfRfaAssembly nwf_rfa_assembly(const Project &, Id node, Id path, Id partition,
                                 const Options & = {});
+// Reopen an entity in any explicit matching partition of the same project.
+// File and branch targets have no assembly. The caller owns the result.
+NwfRfaAssembly native_rfa_assembly(const Project &, Id rfa_target, Id partition,
+                                    const Options & = {});
 } // namespace nwd

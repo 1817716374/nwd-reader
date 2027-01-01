@@ -5587,6 +5587,9 @@ struct ProjectOptions {
   // Bind native point-cloud occurrences in global NWF maps. Voxel identity
   // checks registration and bounds, not converted fragment checksums.
   bool bind_native_cloud_paths = false;
+  // Global NWF maps only. Retain native RFA entity occurrences when all
+  // physical partitions agree. No converted fragment checksums inferred.
+  bool bind_native_rfa_paths = false;
 };
 class RfaData; // See nwd/rfa.hpp
 class FbxData; // See nwd/fbx.hpp
@@ -5665,6 +5668,17 @@ struct NativeCloudTarget {
   Id node = none, runtime = none, voxel = none;
   bool operator==(const NativeCloudTarget &) const = default;
 };
+// Scoped to one direct NWF occurrence and its global PathMap. A branch
+// preserves a saved grouping, not a complete list of native category members.
+struct NativeRfaTarget {
+  enum class Kind : uint8_t { file, branch, entity };
+  Kind kind = Kind::file;
+  Id node = none, link = none, parent = none; // parent in Project::rfa_targets
+  Id entity = none, frame = none; // saved ID and assembly frame for entities
+  // Bounds evidence on the saved endpoint only, in metres. The tight box
+  // may include geometry outside this definition's own edge samples.
+  std::optional<double> edge_error, tight_error;
+};
 struct TextureSpaceAssignment {
   Id owner = none, node = none, path = none, record = none;
   // record indexes the owning NWF's texture_spaces. A node-scope record also
@@ -5681,7 +5695,7 @@ enum class ProductBindingKind {
   texture_space,
   property_override
 };
-enum class ProductBindingStatus { resolved, empty, unresolved, native_cloud };
+enum class ProductBindingStatus { resolved, empty, unresolved, native_cloud, native_rfa };
 struct ProductBinding {
   Id owner = none; // Project.nodes NWF occurrence; its source owns the block
   Id block = none, record = none;
@@ -5693,6 +5707,7 @@ struct ProductBinding {
   // and all of its reference occurrences, rather than one source model path.
   bool project_root = false;
   NativeCloudTarget cloud{}; // only for status native_cloud
+  Id rfa_target = none; // Project::rfa_targets for status native_rfa
 };
 // One original NWF transform record on a particular project occurrence.
 // A resolved target identifies a path, independently of matrix application.
@@ -5728,6 +5743,7 @@ struct SavedPathBinding {
   // rather than an arbitrary referenced model's path0.
   bool project_root = false;
   NativeCloudTarget cloud{}; // only for status native_cloud
+  Id rfa_target = none; // Project::rfa_targets for status native_rfa
 };
 SelectionLocator parse_selection_locator(std::string_view,
                                          uint64_t max_parts = 1000000);
@@ -6061,6 +6077,7 @@ struct Project {
   // Present when texture collection is enabled. Equal aliases share ranges.
   std::vector<AssetTextureUse> texture_uses;
   std::vector<Id> texture_targets; // indices into textures
+  std::vector<NativeRfaTarget> rfa_targets; // saved NWF occurrences, parents first
 };
 // One dictionary lookup in one source layer. A hit with an empty list
 // explicitly clears that value. Different blocks are never merged by name.
@@ -6111,7 +6128,7 @@ std::optional<uint8_t> project_root_overrides(const Project &, Id occurrence,
 // sharing the hierarchy across occurrences. Const queries may run concurrently.
 enum class ClashPathStatus {
   unresolved, empty, project_root, primary, fallback, ineligible_group, no_geometry,
-  native_cloud
+  native_cloud, native_rfa
 };
 struct ClashPathTarget {
   ClashPathStatus status = ClashPathStatus::unresolved;
@@ -6120,6 +6137,7 @@ struct ClashPathTarget {
   Id fallback_group = none; // consulted fallback, including rejected groups
   Id expected_group = none; // v423+ writer candidate from primary, if any
   NativeCloudTarget cloud{}; // only for status native_cloud
+  Id rfa_target = none; // Project::rfa_targets for status native_rfa
 };
 enum class ClashFieldState { missing, common, varies, incomplete };
 template <class T> struct ClashField {

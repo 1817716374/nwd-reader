@@ -9,6 +9,7 @@
 #include "matrix4.hpp"
 #include "nwd/rcs_spatial.hpp"
 #include "cloud_paths.hpp"
+#include "rfa_paths.hpp"
 #include "logical_box.hpp"
 #include "guid_store.hpp"
 #include "nwc_companion.hpp"
@@ -2339,7 +2340,8 @@ class Loader {
   }
   template <class Resolve>
   void bind_saved_paths(Id owner, Resolve resolve,
-                        std::span<const NativeCloudTarget> clouds = {}) {
+                        std::span<const NativeCloudTarget> clouds = {},
+                        std::span<const Id> families = {}) {
     const auto &source = out.sources[out.nodes[owner].source];
     if (!source.products)
       return;
@@ -2389,6 +2391,12 @@ class Loader {
           binding.status = ProductBindingStatus::resolved;
           binding.node = owner;
           binding.project_root = true;
+          continue;
+        }
+        if (context && !local && id < families.size() && families[id] != none) {
+          binding.status = ProductBindingStatus::native_rfa;
+          binding.rfa_target = families[id];
+          binding.node = out.rfa_targets.at(binding.rfa_target).node;
           continue;
         }
         if (context && !local && id < clouds.size() && clouds[id].node != none) {
@@ -3339,9 +3347,11 @@ class Loader {
     }
     // Keep native IDs out of Mapping, whose consumers dereference Model paths.
     std::vector<NativeCloudTarget> clouds;
-    if (options.bind_native_cloud_paths && need_global &&
-        data->path_map_kind == 2 && data->path_map_chunk != none) {
+    std::vector<Id> families;
+    if ((options.bind_native_cloud_paths || options.bind_native_rfa_paths) &&
+        need_global && data->path_map_kind == 2 && data->path_map_chunk != none) {
       std::vector<Id> direct;
+      bool have_cloud = false, have_family = false;
       for (Id i = owner + 1; i < end; ++i) {
         const auto &node = out.nodes[i];
         if (node.parent != owner || node.status != "loaded" ||
@@ -3349,34 +3359,59 @@ class Loader {
           continue;
         const auto &src = out.sources[node.source];
         const auto &ref = data->references[node.reference];
-        if ((!src.rcs && !src.rcp) || ref.plugin != "LcNwcLoaderPlugin:lcldrc" ||
-            !ref.partition.empty())
+        if (!ref.partition.empty())
+          continue;
+        if (options.bind_native_cloud_paths && (src.rcs || src.rcp) &&
+            ref.plugin == "LcNwcLoaderPlugin:lcldrc")
+          have_cloud = true;
+        else if (options.bind_native_rfa_paths && src.rfa &&
+                 ref.plugin == "LcNwcLoaderPlugin:lcldrevit")
+          have_family = true;
+        else
           continue;
         if (direct.empty()) {
           require(data->references.size() <=
                       options.reader.max_decoded_chunk / sizeof(Id),
-                  "native cloud occurrence limit");
+                  "native reference occurrence limit");
           direct.resize(data->references.size(), none);
         }
         direct[node.reference] = i;
       }
       if (!direct.empty()) {
         const auto n = data->paths.size();
-        require(n <= options.reader.max_objects &&
-                    n <= options.reader.max_decoded_chunk / sizeof(NativeCloudTarget),
-                "native cloud path limit");
-        clouds.resize(n);
+        auto limits = options.reader;
+        limits.max_decoded_chunk -= direct.size() * sizeof(Id);
+        const size_t stride = (have_cloud ? sizeof(NativeCloudTarget) : 0) +
+                              (have_family ? sizeof(Id) : 0);
+        require(n < none && n <= limits.max_objects &&
+                    n <= limits.max_decoded_chunk / stride,
+                "native path table limit");
+        if (have_cloud)
+          clouds.resize(n);
+        if (have_family)
+          families.resize(n, none);
         for (Id i = 1; i < n; ++i) {
           const auto &p = data->paths[i];
           if (!nonzero_guid(p.guid) || (p.flags & (8 | 128 | 256)))
             continue;
           auto ref = reference_root(p);
-          if (ref && *ref != none && direct[*ref] != none)
-            clouds[i].node = direct[*ref];
+          if (!ref || *ref == none || direct[*ref] == none)
+            continue;
+          const Id node = direct[*ref];
+          if (out.sources[out.nodes[node].source].rfa)
+            families[i] = node;
+          else
+            clouds[i].node = node;
         }
-        auto limits = options.reader;
-        limits.max_decoded_chunk -= direct.size() * sizeof(Id);
-        detail::bind_cloud_paths(out, owner, clouds, limits);
+        if (have_cloud) {
+          auto cloud_limits = limits;
+          cloud_limits.max_decoded_chunk -= families.size() * sizeof(Id);
+          detail::bind_cloud_paths(out, owner, clouds, cloud_limits);
+        }
+        if (have_family) {
+          limits.max_decoded_chunk -= clouds.size() * sizeof(NativeCloudTarget);
+          detail::bind_rfa_paths(out, owner, families, path_unit_scale, limits);
+        }
       }
     }
     auto resolve_table = [&](std::span<const NwfPath> paths, uint32_t flags,
@@ -3394,7 +3429,8 @@ class Loader {
       }
       for (size_t i = 1; i < paths.size(); ++i) {
         const auto &p = paths[i];
-        if (!local && i < clouds.size() && clouds[i].node != none)
+        if (!local && ((i < clouds.size() && clouds[i].node != none) ||
+                       (i < families.size() && families[i] != none)))
           continue;
         const auto reference = reference_root(p);
         if (!masks.empty())
@@ -3745,6 +3781,28 @@ class Loader {
                 selected = local_mapping[link].front();
             }
           } else if (!mapping.empty()) {
+            // A branch addresses the saved grouping only. It cannot supply
+            // a converted graph node, dictionary key or fragment list.
+            if (!families.empty() && kind == ProductBindingKind::node_override &&
+                !node_scope) {
+              Id target = none;
+              for (Id id : paths) {
+                if (empty_link(id))
+                  continue;
+                if (id >= families.size() || families[id] == none ||
+                    (target != none && families[id] != target)) {
+                  target = none;
+                  break;
+                }
+                target = families[id];
+              }
+              if (target != none) {
+                binding.status = ProductBindingStatus::native_rfa;
+                binding.rfa_target = target;
+                binding.node = out.rfa_targets.at(target).node;
+                return;
+              }
+            }
             if (auto target = select_cloud(paths)) {
               binding.status = ProductBindingStatus::native_cloud;
               binding.cloud = *target;
@@ -3774,7 +3832,7 @@ class Loader {
       if (id < table.size() && table[id].size() == 1)
         return table[id].front();
       return {};
-    }, clouds);
+    }, clouds, families);
     if (have_transforms) {
       PathFrames frames;
       const auto version = out.sources[source_id].version;

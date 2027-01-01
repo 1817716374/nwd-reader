@@ -28,6 +28,7 @@ struct SavedPathContext {
     Id node = none, model = none, path = none;
     bool project_root = false;
     NativeCloudTarget cloud{};
+    Id rfa_target = none;
   };
   Binding bind(Id block, const SavedItems &saved, Id link,
                Id *binding = nullptr) const {
@@ -50,6 +51,8 @@ struct SavedPathContext {
         return {};
       if (b->status == ProductBindingStatus::empty)
         return {ProductBindingStatus::empty};
+      if (b->status == ProductBindingStatus::native_rfa)
+        return {b->status, b->node, none, none, false, {}, b->rfa_target};
       if (b->status == ProductBindingStatus::native_cloud)
         return {b->status, b->node, none, none, false, b->cloud};
       if (b->project_root)

@@ -4,6 +4,7 @@
 #include "nwd/rfa_assembly.hpp"
 #include "nwd/native_paths.hpp"
 #include "matrix4.hpp"
+#include "rfa_paths.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cstring>
@@ -20,16 +21,20 @@ void check(bool ok, const char *message) {
   if (!ok)
     throw Error(message);
 }
+struct LimitError : Error {
+  using Error::Error;
+};
 struct Budget {
   uint64_t objects, remaining;
   void take(size_t n, size_t width = 1) {
-    check(n <= objects && n < none && n <= remaining / width,
-          "RFA object limit");
+    if (n > objects || n >= none || n > remaining / width)
+      throw LimitError("RFA object limit");
     objects -= n;
     remaining -= n * width;
   }
   void bytes(size_t n) {
-    check(n <= remaining, "RFA decoded size limit");
+    if (n > remaining)
+      throw LimitError("RFA decoded size limit");
     remaining -= n;
   }
 };
@@ -854,7 +859,7 @@ namespace {
 struct GraphReader {
   const RfaData &f;
   Cursor c;
-  Budget budget;
+  Budget &budget;
   RfaGraph g;
   std::map<Id, Id> ids;
   const RfaClass &type(Id id) const {
@@ -997,17 +1002,18 @@ struct GraphReader {
     return std::move(g);
   }
 };
+RfaGraph read_record_graph(const RfaData &f, const RfaRecord &record,
+                           Budget &budget) {
+  if (record.data.size() > budget.remaining)
+    throw LimitError("RFA graph size limit");
+  return GraphReader{f, {record.data}, budget, {}, {}}.parse(
+      record.root_wire_id);
+}
 } // namespace
 RfaGraph rfa_graph(const RfaData &f, const RfaRecord &record,
                    const Options &options) {
-  check(record.data.size() <= options.max_decoded_chunk,
-        "RFA graph size limit");
-  return GraphReader{f,
-                     {record.data},
-                     {options.max_objects, options.max_decoded_chunk},
-                     {},
-                     {}}
-      .parse(record.root_wire_id);
+  Budget budget{options.max_objects, options.max_decoded_chunk};
+  return read_record_graph(f, record, budget);
 }
 std::span<const uint8_t> RfaGraph::bytes(const RfaRecord &record,
                                          Id index) const {
@@ -1064,11 +1070,7 @@ template <class Result> struct Projection {
       ids.push_back(target(child(a, i)));
     return ids;
   }
-  void read_graph(const Options &options) {
-    result.graph = rfa_graph(f, record, options);
-    b.take(result.graph.objects.size(), sizeof(RfaObject));
-    b.take(result.graph.values.size(), sizeof(RfaValue));
-  }
+  void read_graph() { result.graph = read_record_graph(f, record, b); }
   using K = RfaValue::Kind;
   const RfaClass &cls(const RfaObject &o) const {
     return f.classes.at(o.class_id);
@@ -1592,7 +1594,7 @@ storage_record(const RfaData &f, const Options &options, std::string_view path,
                             f.globals[index].record,
                             {},
                             {options.max_objects, options.max_decoded_chunk}};
-  reader.read_graph(options);
+  reader.read_graph();
   reader.result.global = index;
   const auto &root = reader.object(0);
   const auto &schema = reader.cls(root);
@@ -1959,7 +1961,7 @@ RfaProperties rfa_properties(const RfaData &f, const RfaElement &e,
                              const Options &options) {
   PropertyReader reader{
       {f, e.records[1], {}, {options.max_objects, options.max_decoded_chunk}}};
-  reader.read_graph(options);
+  reader.read_graph();
   check(reader.result.graph.objects.front().class_id == e.class_id,
         "RFA body class mismatch");
   reader.project(e.id);
@@ -2345,17 +2347,18 @@ struct TopologyReader : Projection<RfaTopology> {
 };
 RfaTopology topology(const RfaData &f, const RfaElement &e, Budget &budget) {
   TopologyReader reader{{f, e.records[2], {}, budget}};
-  Options options;
-  options.max_objects = budget.objects;
-  options.max_decoded_chunk = budget.remaining;
-  reader.read_graph(options);
+  // Charge partial work on a failed projection before trying another root.
+  struct Charge {
+    Budget &total, &remaining;
+    ~Charge() { total = remaining; }
+  } charge{budget, reader.b};
+  reader.read_graph();
   auto &out = reader.result;
   reader.b.take(out.graph.objects.size(), sizeof(RfaTopology::Index));
   out.by_object.resize(out.graph.objects.size());
   for (Id i = 0; i < out.graph.objects.size(); i++)
     reader.project(i);
   reader.order();
-  budget = reader.b;
   return std::move(out);
 }
 } // namespace
@@ -2667,8 +2670,16 @@ RfaAssembly rfa_assembly(const RfaData &f, Id partition, Id document,
   Budget budget{opts.max_objects, opts.max_decoded_chunk};
   return read_assembly(f, partition, document, element, budget);
 }
-NwfRfaAssembly nwf_rfa_assembly(const Project &p, Id node, Id path,
-                                Id partition, const Options &opts) {
+namespace {
+struct FamilyRoot {
+  RfaAssembly assembly;
+  bool verified = false;
+};
+using FamilyRoots = std::map<std::pair<Id, Id>, FamilyRoot>;
+bool equal_definitions(const RfaData &, const RfaAssembly &, Budget &);
+NwfRfaAssembly read_nwf_assembly(const Project &p, Id node, Id path,
+                                 Id partition, Budget &budget,
+                                 FamilyRoots *roots = nullptr) {
   using S = NwfRfaAssembly::Status;
   const auto &child = p.nodes.at(node);
   auto entity_path = [](const NwfPath &s) {
@@ -2688,7 +2699,6 @@ NwfRfaAssembly nwf_rfa_assembly(const Project &p, Id node, Id path,
   out.owner = child.parent;
   out.partition = partition;
   out.path = path;
-  Budget budget{opts.max_objects, opts.max_decoded_chunk};
   auto current = path;
   while (nwf.paths[current].type != 32) {
     const auto &saved = nwf.paths[current];
@@ -2742,9 +2752,30 @@ NwfRfaAssembly nwf_rfa_assembly(const Project &p, Id node, Id path,
     out.status = S::missing_entity;
     return out;
   }
-  out.assembly =
-      read_assembly(*data, partition, 0, out.entities.front().element, budget);
-  const auto &assembly = out.assembly;
+  const auto root = out.entities.front().element;
+  const RfaAssembly *shared = nullptr;
+  if (roots) {
+    // Use partition 0 as a comparison baseline. Reuse its topology across
+    // occurrences only if every reached definition agrees in all partitions.
+    if (out.entities.front().guid_match != true)
+      return out;
+    auto [it, fresh] = roots->try_emplace({child.source, root});
+    auto &cached = it->second;
+    if (fresh) {
+      budget.take(1, sizeof(FamilyRoot) + 64);
+      cached.assembly = read_assembly(*data, partition, 0, root, budget);
+      for (const auto &o : cached.assembly.occurrences)
+        if (o.status != RfaOccurrence::Status::projected)
+          return out;
+      cached.verified = equal_definitions(*data, cached.assembly, budget);
+    }
+    if (!cached.verified)
+      return out;
+    shared = &cached.assembly;
+  } else {
+    out.assembly = read_assembly(*data, partition, 0, root, budget);
+  }
+  const auto &assembly = shared ? *shared : out.assembly;
   std::optional<RfaMatrix> base;
   if ((ref.load_flags & 2) && !(ref.load_flags & ~3u) &&
       !ref.orientation_flag) {
@@ -2809,6 +2840,219 @@ NwfRfaAssembly nwf_rfa_assembly(const Project &p, Id node, Id path,
   if (!out.targets.empty())
     out.status = S::matched;
   return out;
+}
+// A source ID alone cannot resolve an incremental save. Compare all three
+// records for every definition reached by this assembly, including symbols
+// that occur off the selected branch. Equal bytes and unique local IDs let
+// us reuse the topology from one partition without selecting a revision.
+bool equal_definitions(const RfaData &f, const RfaAssembly &a, Budget &budget) {
+  auto &primary = f.partitions.front().documents.front();
+  for (auto &part : f.partitions) {
+    budget.take(1);
+    if (part.documents.empty() || part.documents.front().content_key)
+      return false;
+    auto &other = part.documents.front();
+    if (&primary == &other)
+      continue;
+    for (auto &def : a.definitions) {
+      budget.take(1);
+      auto &e = primary.elements.at(def.element);
+      auto index = lookup(other, e.id).index;
+      if (index == none)
+        return false;
+      auto &candidate = other.elements.at(index);
+      for (size_t i = 0; i < e.records.size(); ++i) {
+        const auto &left = e.records[i].data,
+                   &right = candidate.records[i].data;
+        if (left.size() != right.size())
+          return false;
+        budget.bytes(left.size());
+        if (left != right)
+          return false;
+      }
+    }
+  }
+  return true;
+}
+struct FamilySlot {
+  Id node = none, frame = none;
+  bool marked = false, conflict = false;
+  std::optional<double> edge, tight;
+};
+void family_endpoint(const Project &p, const NwfData &nwf, Id link,
+                     std::vector<FamilySlot> &slots, double scale,
+                     Budget &budget, FamilyRoots &roots) {
+  const auto &path = nwf.paths[link];
+  const auto node = slots[link].node;
+  const auto &f = *p.sources.at(p.nodes.at(node).source).rfa;
+  if (!f.diagnostics.empty() || f.partitions.empty() ||
+      f.partitions[0].documents.empty())
+    return;
+  // Do not splice a chain through an unverified entity or a second file.
+  for (Id i = link; i != 0; i = nwf.paths[i].parent) {
+    budget.take(1);
+    const auto &s = nwf.paths[i];
+    if (s.type == 32)
+      break;
+    if (i != link &&
+        (s.terminal || s.bounds_bit16 || s.bounds_bit32 || (s.flags & 256)))
+      return;
+    if (!(s.flags & 8) && (s.flags & 512))
+      return;
+  }
+  auto a = read_nwf_assembly(p, node, link, 0, budget, &roots);
+  if (!a.file_guid || a.status != NwfRfaAssembly::Status::matched ||
+      a.targets.size() != 1 || !a.targets[0].to_owner ||
+      a.entities.front().guid_match != true)
+    return;
+  for (auto &e : a.entities) {
+    const auto &saved = nwf.paths[e.path];
+    if ((saved.flags & 512) && e.guid_match != true)
+      return;
+  }
+  const auto &assembly =
+      roots.at({p.nodes[node].source, a.entities.front().element}).assembly;
+  const auto &t = a.targets[0];
+  const auto &frames = assembly.frames;
+  const auto &def = assembly.definitions.at(frames.at(t.frame).definition);
+  const auto &box = *path.bounds_bit16;
+  for (int k = 0; k < 3; k++)
+    if (!std::isfinite(box[k]) || !std::isfinite(box[k + 3]) ||
+        box[k] > box[k + 3])
+      return;
+  for (auto &e : def.topology.edges)
+    budget.take(e.interior.size() + 2);
+  auto edges = rfa_edge_bounds(def.topology, *t.to_owner);
+  if (!edges.sides || edges.unlocated)
+    return;
+  double delta = 0;
+  for (int k = 0; k < 6; k++) {
+    double d = std::abs(edges.bounds[k] - box[k]) * scale;
+    if (!std::isfinite(d) || d > 1e-6)
+      return;
+    delta = std::max(delta, d);
+  }
+  // Reconstruct the prefix from this exact frame, keeping repetitions of
+  // the same saved symbol distinct in the path table.
+  auto frame = t.frame;
+  auto prev = none;
+  for (auto it = a.entities.rbegin(); it != a.entities.rend(); ++it) {
+    if (prev != none && prev != it->element) {
+      auto parent = frames.at(frame).placement;
+      frame = assembly.occurrences.at(parent).frame;
+    }
+    prev = it->element;
+    auto &slot = slots[it->path];
+    if (slot.frame != none && slot.frame != frame)
+      slot.conflict = true;
+    slot.frame = frame;
+  }
+  slots[link].edge = delta;
+  if (t.max_bounds_error)
+    slots[link].tight = *t.max_bounds_error * scale;
+  for (Id i = link; i != 0 && !slots[i].marked; i = nwf.paths[i].parent)
+    slots[i].marked = true;
+}
+} // namespace
+
+NwfRfaAssembly nwf_rfa_assembly(const Project &p, Id node, Id path,
+                                Id partition, const Options &opts) {
+  Budget budget{opts.max_objects, opts.max_decoded_chunk};
+  return read_nwf_assembly(p, node, path, partition, budget);
+}
+NwfRfaAssembly native_rfa_assembly(const Project &p, Id target, Id partition,
+                                   const Options &opts) {
+  check(target < p.rfa_targets.size(), "invalid native RFA target");
+  const auto &t = p.rfa_targets[target];
+  check(t.kind == NativeRfaTarget::Kind::entity && t.node < p.nodes.size(),
+        "expected native RFA entity");
+  const auto &node = p.nodes[t.node];
+  const auto &data = p.sources.at(node.source).rfa;
+  check(data && partition < data->partitions.size(),
+        "invalid native RFA partition");
+  auto a = nwf_rfa_assembly(p, t.node, t.link, partition, opts);
+  check(a.status == NwfRfaAssembly::Status::matched &&
+            data->partitions[partition]
+                    .documents.at(0)
+                    .elements.at(a.entities.back().element)
+                    .id == t.entity,
+        "native RFA identity mismatch");
+  std::erase_if(a.targets, [&](auto &item) { return item.frame != t.frame; });
+  check(a.targets.size() == 1, "native RFA placement mismatch");
+  return a;
+}
+void detail::bind_rfa_paths(Project &p, Id owner, std::span<Id> ids,
+                            double scale, const Options &opts) {
+  const auto &nwf = *p.sources.at(p.nodes.at(owner).source).nwf;
+  check(ids.size() == nwf.paths.size(), "RFA path table size");
+  Budget budget{opts.max_objects, opts.max_decoded_chunk};
+  budget.take(ids.size(), sizeof(Id) + sizeof(FamilySlot));
+  std::vector<FamilySlot> slots(ids.size());
+  FamilyRoots roots;
+  for (Id i = 0; i < ids.size(); ++i) {
+    const auto &s = nwf.paths[i];
+    auto &slot = slots[i];
+    Id file = ids[i];
+    ids[i] = none;
+    if (!i || s.parent >= i || !(s.flags & 1) || (s.flags & 128) ||
+        s.bounds_bit32)
+      continue;
+    if (s.type == 32) {
+      if (file != none && s.parent == 0 && (s.flags & 512) &&
+          s.guid != RfaGuid{} && !s.bounds_bit16 && !(s.flags & (8 | 256))) {
+        slot.node = file;
+        slot.marked = true;
+      }
+      continue;
+    }
+    if (!s.parent || slots[s.parent].node == none ||
+        (s.type != 53 && s.type != 22) ||
+        (s.flags & 8 && (!s.entity || s.entity >= none)) ||
+        ((s.flags & 256) && (s.type != 22 || s.fragment_checksums.empty())) ||
+        (s.type == 22 && !s.terminal))
+      continue;
+    slot.node = slots[s.parent].node;
+    if (!s.terminal || !(s.flags & 8) || !s.bounds_bit16 || !(scale > 0) ||
+        !std::isfinite(scale))
+      continue;
+    try {
+      family_endpoint(p, nwf, i, slots, scale, budget, roots);
+    } catch (const LimitError &) {
+      throw;
+    } catch (const Error &error) {
+      // The failed root stays unverified. Other roots can still resolve.
+      budget.take(1, sizeof(std::string) + 64 + std::strlen(error.what()));
+      p.warnings.push_back("RFA path " + std::to_string(i) + ": " +
+                           error.what());
+    }
+  }
+  using Kind = NativeRfaTarget::Kind;
+  for (Id i = 1; i < ids.size(); ++i) {
+    const auto &slot = slots[i];
+    if (!slot.marked || slot.conflict)
+      continue;
+    auto &s = nwf.paths[i];
+    auto parent = ids[s.parent];
+    if (s.parent && parent == none)
+      continue;
+    budget.take(1, sizeof(NativeRfaTarget));
+    check(p.rfa_targets.size() < none &&
+              p.rfa_targets.size() < opts.max_objects,
+          "RFA target limit");
+    ids[i] = static_cast<Id>(p.rfa_targets.size());
+    auto &t = p.rfa_targets.emplace_back();
+    t.node = slot.node;
+    t.link = i;
+    t.parent = parent;
+    if (s.flags & 8) {
+      t.kind = Kind::entity;
+      t.entity = static_cast<Id>(s.entity);
+      t.frame = slot.frame;
+      t.edge_error = slot.edge;
+      t.tight_error = slot.tight;
+    } else if (s.parent)
+      t.kind = Kind::branch;
+  }
 }
 std::optional<RfaGuid> rfa_element_guid(const RfaData &data, Id entity) {
   auto it = std::lower_bound(data.elements.begin(), data.elements.end(), entity,
