@@ -1,6 +1,7 @@
 #include "internal.hpp"
 #include "json.hpp"
 #include "nwd/asset_values.hpp"
+#include "nwd/material_sources.hpp"
 #include <cmath>
 #include <map>
 
@@ -248,7 +249,7 @@ template <class Name> void match_files(AssetGraph &g, Name name) {
       m.status = Status::missing;
   }
 }
-void link_files(AssetGraph &g, const Asset &asset, uint64_t &remaining) {
+void asset_slots(AssetGraph &g, const Asset &asset, uint64_t &remaining) {
   debit(remaining, asset.files.size());
   debit(remaining, asset.embedded_files.size());
   g.files.resize(asset.files.size() + asset.embedded_files.size());
@@ -260,13 +261,16 @@ void link_files(AssetGraph &g, const Asset &asset, uint64_t &remaining) {
     g.files[ordinal].embedded = i;
   }
   Id file = 0;
+  for (auto &slot : g.files)
+    if (slot.embedded == none)
+      slot.file = file++;
+}
+void link_files(AssetGraph &g, const Asset &asset, uint64_t &remaining) {
+  asset_slots(g, asset, remaining);
   match_files(g, [&](Id i) -> std::string_view {
     auto &slot = g.files[i];
-    if (slot.embedded == none) {
-      slot.file = file++;
-      return asset.files[slot.file].first;
-    }
-    return asset.embedded_files[slot.embedded].name;
+    return slot.embedded == none ? asset.files[slot.file].first
+                                 : asset.embedded_files[slot.embedded].name;
   });
 }
 AssetGraph build_graph(const Asset &asset, uint64_t max_records,
@@ -292,9 +296,9 @@ AssetValues asset_values(const Asset &asset, uint64_t max_records) {
   out.graph = build_graph(asset, max_records, &out);
   return out;
 }
-MetadataAssetValues metadata_asset_values(const ObjectGraph &graph, Id owner,
-                                          uint32_t version,
-                                          uint64_t max_records) {
+namespace {
+MetadataAssetValues metadata_slots(const ObjectGraph &graph, Id owner,
+                                   uint32_t version, uint64_t &remaining) {
   using detail::require;
   require(version >= 443 && owner < graph.objects.size() &&
               graph.objects[owner].type == 185,
@@ -302,7 +306,6 @@ MetadataAssetValues metadata_asset_values(const ObjectGraph &graph, Id owner,
   const auto &a = graph.objects[owner];
   require(!a.integers.empty() && a.integers.front() == a.integers.size() - 1,
           "invalid metadata asset file count");
-  uint64_t remaining = std::min<uint64_t>(max_records, none - 1);
   MetadataAssetValues out;
   out.owner = owner;
   size_t pos = 0;
@@ -351,6 +354,15 @@ MetadataAssetValues metadata_asset_values(const ObjectGraph &graph, Id owner,
     g.files[file.ordinal].embedded = embedded++;
   }
   require(external + embedded == n, "missing metadata embedded file");
+  return out;
+}
+} // namespace
+MetadataAssetValues metadata_asset_values(const ObjectGraph &graph, Id owner,
+                                          uint32_t version,
+                                          uint64_t max_records) {
+  uint64_t remaining = std::min<uint64_t>(max_records, none - 1);
+  auto out = metadata_slots(graph, owner, version, remaining);
+  auto &g = out.values.graph;
   g.description =
       describe_json(resolve_string(graph, out.json), remaining, &out.values);
   link_materials(g);
@@ -359,3 +371,4 @@ MetadataAssetValues metadata_asset_values(const ObjectGraph &graph, Id owner,
   return out;
 }
 } // namespace nwd
+#include "material_sources.inc"

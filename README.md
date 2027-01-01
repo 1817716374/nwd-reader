@@ -2353,6 +2353,42 @@ void inspect_geometry(const nwd::Geometry &geometry) {
 
 Representation generation caps nonnegative levels at 6. A negative radius, unsupported signed level or unsafe numeric range returns an empty optional. Zero radius, a zero section cross product or coincident ends preserve the slots and set `degenerate()`. For view-dependent levels pass `CircularViewCriteria` with a local eye, direction and projection scale. Zero scale selects the stored levels. Positive scale selects each end by radius times scale divided by depth along the view direction. Nonpositive depth selects the finest level.
 
+### 片段材质来源 / Fragment material sources
+
+`MaterialSourceIndex` 按路径和属性顺序记录普通材质（31）与 Protein 资产引用（200）。每个模型建立一次索引，查询期间保持模型不变。需要完整的结构树和属性页。下面的示例列出两种投影都无法解释的片段，并打印材质属性所在路径与槽号。
+
+`MaterialSourceIndex` records explicit materials (31) and Protein asset references (200) in path and attribute order. Build it once per model with the hierarchy and all property pages loaded. Keep the model alive and unchanged. This example reports fragments that differ from both projections and locates the supplying attribute.
+
+```cpp
+#include <nwd/material_sources.hpp>
+#include <iostream>
+
+void inspect_materials(const nwd::Scene &scene, nwd::Id model) {
+  const auto &m = scene.models.at(model);
+  nwd::MaterialSourceIndex index(m, scene.version);
+  for (nwd::Id i = 0; i < m.instances.size(); ++i) {
+    auto c = index.compare(i);
+    if (c.raw_differences && c.converted_differences &&
+        *c.raw_differences && *c.converted_differences) {
+      const auto &layer = index.layers()[c.layers.material];
+      std::cout << i << " path " << layer.path << " attribute "
+                << layer.ordinal << " mask " << *c.converted_differences << '\n';
+    }
+  }
+}
+```
+
+- `path(p)` 返回从根到当前路径最后出现的两类属性。沿 `layers()[id].previous` 可回溯同类记录，直到 `nwd::none`。重复引用和显式空资产均保留。片段自身的 `appearance`、`material`、`asset` 仍是原模型槽号。项目和视点覆盖需要另外查询。\
+  `path(p)` returns the last layer of each kind from root to path. Follow `layers()[id].previous` to `nwd::none` for earlier layers, including repeated references and explicit null assets. The fragment's appearance, material and asset IDs remain local to the source model. Project and viewpoint overrides are separate.
+- `project_material_attribute` 提供直接转成单精度的原值和转换值。转换将光泽度限制在 [0.00001, 1]，将双精度原值不高于 0.1 的透明度置零。两个差异掩码按 `Material::values` 的 14 项逐位比较，零表示相同，缺值表示无法比较。\
+  `project_material_attribute` returns the direct float projection and a converted material. Conversion clamps shininess to [0.00001, 1] and sets transparency to zero when the original double is at most 0.1. Each difference mask uses one bit per entry of `Material::values`. Zero means equal. An absent mask means one side is missing.
+- `json_candidates` 统计具有相同非空 JSON 的资产槽。对类型 185，`same_payload` 还要求附加字符串、文件顺序、外部路径、内嵌记录及内容相同。外部文件仅比较保存的引用。旧式 182 只按同一图中的对象身份确认。\
+  `json_candidates` counts slots with the same nonempty JSON. For type 185, `same_payload` also requires matching extra text and ordered file records, including embedded bytes. External files are compared by stored references only. For legacy type 182, only identity within the same object graph is confirmed.
+
+跨文件时，按资产对调用一次 `compare_asset_revisions(before, after)`。`paired_revision` 仅表示节点的非零 `InstanceIdentifier` 和 `uuids.VersionGUID` 成对变化，其余 JSON 字节相同。可从 `changes` 读取节点键和前后 GUID，并分别检查 `same_files` 和 `same_extra`。这些结果不能证明两个资产属于同一对象。
+
+Across files, call `compare_asset_revisions(before, after)` once per asset pair. A `paired_revision` identifies paired changes to nonzero `InstanceIdentifier` and `uuids.VersionGUID` values with all other JSON bytes unchanged. Inspect `changes` for node keys and both GUIDs, then check `same_files` and `same_extra` separately. A match does not establish object identity.
+
 ### JSON 材质图 / JSON material graphs
 
 对每个共享的版本 2 JSON 资产调用一次 `auto graph = nwd::asset_graph(asset);`。`graph.description` 包含 `describe_asset()` 的节点、参数和 URI。节点保留 `InstanceIdentifier`、关键词、分类和非对象属性。参数的 `units` 区分未提供和显式空串，`values_json` 保留 JSON 值类型。原始文本仍可从 `asset.json` 取得。旧式 `asset.protein` 使用 `ProteinGraphIndex`。
