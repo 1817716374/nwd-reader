@@ -4769,6 +4769,12 @@ Matrix nwf_transform_matrix(const NwfTransformOverride &t) {
   return matrix;
 }
 double detail::grid_unit_meters(uint32_t units) { return unit(units); }
+std::optional<Matrix> detail::rfa_file_frame(const Model &m, Id path) {
+  const auto *file = base_attribute(m, path);
+  if (!file || file->type != 39)
+    return {};
+  return multiply(attribute_matrix(base_attribute(m)), attribute_matrix(file));
+}
 Matrix model_base_matrix(const Model &m) {
   detail::require(!m.missing_partition(), "missing model base partition");
   return attribute_matrix(base_attribute(m));

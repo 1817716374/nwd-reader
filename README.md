@@ -714,6 +714,39 @@ std::optional<nwd::NwfRfaAssembly> family_member(
 - Binding requires the file and root entity GUIDs, a unique placement chain and identical header, body and graphics records for all reached definitions across physical partitions. The endpoint must also agree with all six sampled edge bounds within 0.000001 metres. Optional `edge_error` and `tight_error` give the maximum deviations in metres for sampled edges and stored tight bounds. These boxes can cover different geometry.
 - Pass a target index from the same project and an explicit partition index to `native_rfa_assembly` for the entity placement. This opt-in feature does not verify converted fragment checksums, apply object overrides or generate an NWC. Unconfirmed paths remain unresolved.
 
+#### 关联合并 NWD 与原生族 / Matching merged NWD fragments to a family
+
+如果另有对应的合并 NWD，可用 `rfa_conversion` 比较直接引用的 RFA 和合并场景中的一个模型。加载 NWD 时开启 `reader.products`，传入 NWF 项目中的族节点编号。即使没有保存选择路径，也可检查该文件下的片段组。加载 NWF 时开启 `bind_native_rfa_paths` 还可通过 `links` 把 `Project::rfa_targets` 的下标对应到合并模型路径，未匹配时路径为 `none`。
+
+With a corresponding merged NWD, call `rfa_conversion` for a direct RFA node in the NWF project and one model in the merged scene. Enable `reader.products` when loading the NWD. Group discovery works without saved selections. Enabling `bind_native_rfa_paths` when loading the NWF also populates the targets used by `links`. Each link maps a `Project::rfa_targets` index to a merged path or `none`.
+
+```cpp
+#include <nwd/rfa_conversion.hpp>
+
+void inspect_conversion(const nwd::Project& project, nwd::Id rfa_node,
+                        const nwd::Scene& merged, nwd::Id model) {
+    auto result = nwd::rfa_conversion(project, rfa_node, merged, model);
+    if (result.status != nwd::RfaConversion::Status::indexed)
+        return;
+    for (const auto& group : result.groups) {
+        if (group.status != nwd::RfaConversionGroup::Status::corroborated)
+            continue;
+        for (auto id : group.instances) {
+            const auto& part = merged.models.at(model).instances.at(id);
+            auto matrix = nwd::rfa_converted_matrix(result, merged, id);
+            // Use part.geometry_reference and part.appearance in this model.
+            // matrix maps local fragment coordinates to owning NWF metres.
+            (void)part;
+            (void)matrix;
+        }
+    }
+}
+```
+
+仅处理有明确引用变换、唯一文件 GUID 匹配及合并文件仿射变换的情况。`indexed` 表示建立了索引，各组还需检查状态。`corroborated` 需要根实体 GUID、族放置链、各分区主文档中相关记录、材质和包围盒相互印证。面编号属于第一个分区主文档中该实体的拓扑图，片段编号属于合并模型。两组编号无逐项对应关系。边界比较采用边采样，并对矩形裁剪的部分旋转曲面补入极值，最大分量误差阈值为 0.000001 米。请复用同一份索引和未修改的场景。返回的矩阵不包括外层项目放置、覆盖或动画。
+
+Indexing requires an explicit reference transform, a unique file GUID match and an affine file placement in the merged model. Check each group even when the result is `indexed`. A `corroborated` group agrees on root entity GUID, family placement chain, relevant primary records across partitions, material and bounds. Face IDs belong to the element’s topology in the first partition’s primary document. Instance IDs belong to the merged model. The lists have no pairwise correspondence. Bounds use edge samples and selected extrema on rectangular trims of surfaces of revolution, with a maximum component tolerance of 0.000001 metres. Reuse the result with the same unchanged scene. The returned matrices exclude enclosing project placements, overrides and animation.
+
 ### FBX 几何与引用 / FBX geometry and references
 
 包含 [nwd/fbx.hpp](include/nwd/fbx.hpp) 后，可直接构造 `nwd::FbxData(file, options)`，也可从 `load_project()` 返回的 `ProjectSource::fbx` 读取。NWF 的多次引用共享同一文件的 FBX 数据，各自保留引用节点。优先级仍遵循工程的重映射和 NWC 缓存规则。`resolve_external_geometry = false` 会关闭 NWF 中直接引用的 FBX 加载。原生 FBX 源的 `scene` 和 `nwf` 均为空，文件版本见 `fbx->version`。字符串和数组视图要求源对象保持存活。

@@ -5,6 +5,10 @@
 #include "nwd/native_paths.hpp"
 #include "matrix4.hpp"
 #include "rfa_paths.hpp"
+#include "nwd/rfa_conversion.hpp"
+#include "grid_project.hpp"
+#include "logical_box.hpp"
+#include <numbers>
 #include <algorithm>
 #include <charconv>
 #include <cstring>
@@ -3072,4 +3076,5 @@ std::optional<RfaGuid> rfa_element_guid(const RfaData &data, Id entity) {
     guid[15 - j] ^= static_cast<uint8_t>(it->original >> (8 * j));
   return guid;
 }
+#include "rfa_conversion.inc"
 } // namespace nwd
