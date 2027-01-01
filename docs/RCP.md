@@ -70,6 +70,41 @@ for (const auto &link : project.external_geometry_files) {
 
 `load_project()` shares an RCP reader across references to the same resolved project. Opening an RCP indexes its external scans, subject to its runtime record limit. Search paths, exact path remaps and the per-file voxel limit also apply to these scans. Set `ProjectOptions::max_external_rcp_runtime_records` to zero to disable linked RCP projects, or `load_external_rcs` to false to disable both RCP and RCS loading. For standalone readers, `RcpProjectOptions::max_runtime_records` bounds the number of records before opening external files.
 
+## Point classifications
+
+`RcpClassificationIndex(project)` 读取工程分类定义，保留原顺序、XML 节点、名称、RGB 数值、可见及锁定标志。缺少的标志保持未知。重复编号可在 `definitions()` 和 `issues()` 中检查，`definition(id)` 返回首个有效编号匹配项。索引持有工程，请在使用返回的指针和字符串视图期间保留索引。
+
+`RcpClassificationIndex(project)` preserves definition order, XML nodes, names, RGB values without rescaling, visibility and lock flags. Missing flags stay unknown. Inspect duplicates via `definitions()` and `issues()`. `definition(id)` returns the first matching valid ID. Keep the index alive while using its pointers and string views.
+
+`RcpClassificationScan(index, runtime, &view)` 按工程中的扫描记录查询，可省略同一工程的保存视图。只有 GUID 唯一匹配时才读取外部扫描。检查 `reader()` 是否为空。缺少匹配时仍可查询工程列表。非空的 RCS 302 分类表优先，缺失或全零时取工程列表，再扣除删除分类。查看 `table().source`、`active` 和 `issues()`。原始列表保留在 `listed.value` 和 `removed.value` 中。每个编号以空格结束，缺少末尾空格时保留诊断并忽略末项。列表不完整时，依赖它的结果可能未知。
+
+`RcpClassificationScan(index, runtime, &view)` takes a runtime index and an optional saved view from the same project. Check `reader()` for a unique external GUID match. Project lists are available even without one. A nonempty RCS field 302 bitmap takes precedence. An absent or all-zero bitmap falls back to the project list. Deletions apply after this choice. Check `table().source`, `active` and `issues()`. The original lists remain in `listed.value` and `removed.value`. Each ID ends in a space. An unterminated final token is diagnosed and skipped. Results that need an incomplete list can be unknown.
+
+```cpp
+#include <nwd/rcp_classifications.hpp>
+
+std::array<uint64_t, 256> class_counts(const nwd::RcsReader& reader) {
+    std::array<uint64_t, 256> totals{};
+    for (nwd::Id i = 0; i < reader.index().voxels.size(); ++i) {
+        auto counts = nwd::rcs_classification_counts(reader, i);
+        for (size_t j = 0; j < totals.size(); ++j)
+            totals[j] += counts.total[j];
+    }
+    return totals;
+}
+
+nwd::RcpPointClassification classify_point(
+    const nwd::RcpClassificationScan& classes,
+    const nwd::RcpRegionVoxel& voxel, nwd::Id point) {
+    auto sample = voxel.point(point);
+    return classes.classify(sample.raw, sample.region);
+}
+```
+
+空表也可能包含有分类的点。统计函数按原始体素编号读取点记录，`total` 包含带删除位的点，`raw_deleted` 单独统计这些点。可将不同体素交给不同线程并汇总。使用同一扫描、相同区间的 `voxel.regions(first, regions)` 和 `classes.points(voxel.index(), first, output, regions)` 做批量查询。若省略区域数组，区域删除状态未知。`deleted()` 综合原始删除位、删除分类和区域码 61，任一为真即返回真，三者均为假才返回假。视图的 `hidden` 仅记录明确列出的分类，结合 `saved_view` 和 `hidden_complete` 判断。隐藏或锁定不表示删除。
+
+Points can carry class IDs even when the tables are empty. The census uses original voxel indices. `total` includes points with the saved deletion bit, also counted in `raw_deleted`. Process separate voxels concurrently and sum the results. For batches, pair `voxel.regions(first, regions)` with `classes.points(voxel.index(), first, output, regions)` on the same occurrence and range. Omitting regions leaves region deletion unknown. `deleted()` combines the raw bit, removed classes and region code 61. Any true cause suffices, and all three must be false to rule out deletion. The view's `hidden` mask contains explicit entries only. Check `saved_view` and `hidden_complete`. Visibility and locks are independent of deletion.
+
 ## Saved views
 
 从 `navigator_view_states()` 取导航条目，沿 `parent_group` 向上访问 `navigator_view_groups()`，直到 `nwd::none`。两个数组分别按 XML 深度优先顺序存放。要还原组与条目的混合顺序，可在同一父组中按 `xml_node` 排序。用 `saved_view_index` 访问完整视图，重名或不同排列不影响唯一 ID 的关联。
