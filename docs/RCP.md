@@ -105,6 +105,54 @@ Cache reading is optional. Keep the project alive for strings in `rcp_layer_cach
 
 `layer(point)` returns a seven-bit index only for a valid cached point. Inspect `index.layers[value]` before following a unique link into `project.project().region_layers()`, including its removal flag. Raw bytes remain available in `layers` and `validity`. Point layers alone do not establish a scan or voxel region flag.
 
+## Point region queries
+
+使用 `<nwd/rcp_regions.hpp>` 查询保存的区域与删除操作。对已加载工程构造 `RcpSelectionIndex index(project)`，再为每个扫描构造一次 `RcpRegionScan scan(index, runtime)`。`runtime` 是 `voxel_tree_runtime()` 的下标。构造时核对唯一的扫描 GUID、RCS 文件和共同坐标系。用 `scan.query().issues()` 检查未解析的树、节点和选择。多个线程可共享同一个扫描对象，各自使用独立的输出区。
+
+Use `<nwd/rcp_regions.hpp>` to query saved regions and deletion operations. Construct `RcpSelectionIndex index(project)` from a loaded project, then `RcpRegionScan scan(index, runtime)` once per scan. The runtime is an index into `voxel_tree_runtime()`. Construction requires a unique matched GUID, a loaded RCS and a verified common coordinate system. Check `scan.query().issues()` for unresolved trees, nodes and selections. Threads can share a scan and use separate output buffers.
+
+```cpp
+#include <nwd/rcp_regions.hpp>
+#include <algorithm>
+
+std::array<uint64_t, 3> count_regions(const nwd::RcpRegionScan& scan,
+                                       nwd::Id descriptor) {
+    auto voxel = scan.voxel(descriptor);
+    std::vector<nwd::RcpPointRegion> batch(4096);
+    std::array<uint64_t, 3> counts{}; // retained, region-deleted, unknown
+    for (nwd::Id first = 0; first < voxel.size();) {
+        auto n = std::min<size_t>(voxel.size() - first, batch.size());
+        auto out = std::span(batch).first(n);
+        voxel.regions(first, out);
+        for (const auto& hit : out) {
+            auto d = hit.deleted();
+            ++counts[d.has_value() ? unsigned(*d) : 2];
+        }
+        first += static_cast<nwd::Id>(n);
+    }
+    return counts;
+}
+```
+
+`scan.voxel(i)` 使用 RCS 原始体素描述符下标。`voxel.point(j)` 按体素内原始点序号返回源记录、配准后的位置和区域结果。`voxel.regions(first, out)` 只输出区域，按输出区长度读取连续点。`code` 缺失表示无法判断，0 表示未分配，61 表示区域删除。检查 `source`、`tree` 和 `layer.status`，仅在关联唯一时使用 `layer.region_layer` 访问 `region_layers()`。区域删除、`raw.deleted` 和区域隐藏状态分别保留。
+
+`scan.voxel(i)` takes the original RCS descriptor index. `voxel.point(j)` returns the source record, registered position and region at the original point offset. `voxel.regions(first, out)` fills the supplied buffer with consecutive region results. A missing `code` means unresolved, 0 means unassigned and 61 indicates deletion by region. Inspect `source`, `tree` and `layer.status`. Follow `layer.region_layer` into `region_layers()` only for a unique link. Region deletion, `raw.deleted` and hidden status are separate.
+
+### Precedence and coordinates
+
+- 仅当已知同一引用的有效继承值时，才传入 `scan.voxel(i, scan_code, voxel_code)`。扫描优先于体素，随后是有效的逐点缓存。要使用缓存，传入 `RcpRegionScan(index, runtime, item.xml_node, path)`。空路径会在 RCS 旁查找。身份、布局或校验值不符时抛出 `nwd::Error`。复用体素对象可避免反复解压。
+- 没有继承值或有效缓存时，先查删除树，再按 `RegionArray` 顺序取第一个命中的未移除图层。优先级较高的判断无法确定时保留未知。调用 `scan.query().hidden(p)` 单独检查区域隐藏状态。默认区域可见时，命中任一活动隐藏区域即隐藏。默认区域隐藏时，命中任一活动可见区域即可见。此判断不套用视点覆盖或其他显示设置。
+- 查询使用 `rcp_registered_matrix()` 对应的工程坐标，位于外部 NWF 定位之前。选区必须与该坐标空间一致。历史位姿变化、异坐标系重投影和编辑期间的缓存失效不会自动重放。
+- Supply `scan.voxel(i, scan_code, voxel_code)` only for known valid inherited flags from the same occurrence. Scan takes priority over voxel, then valid cached points. Opt in with `RcpRegionScan(index, runtime, item.xml_node, path)`. An empty path searches beside the RCS. Identity, layout and checksum mismatches throw `nwd::Error`. Reuse the voxel object to avoid repeated decompression.
+- Without inherited or cached values, the deletion tree takes priority. The first matching active user layer in `RegionArray` order wins. An unresolved earlier match leaves the result unknown. Query region visibility separately with `scan.query().hidden(p)`. If the default region is visible, any matching active hidden region hides the point. Otherwise a matching active visible region reveals it. This excludes view overrides and other display settings.
+- Registered coordinates use `rcp_registered_matrix()` before external NWF placement. Saved selections must share this frame. Historical pose changes, reprojection and cache invalidation during edits are outside this query.
+
+### Individual trees
+
+已有选区坐标时可直接使用 `RcpRegionQuery(index, runtime)`。用 `RcpOperationFilter(index, tree, runtime)` 单独查询一棵树的 `point(p)` 或 `box(lo, hi)`。`tree` 是 `index.trees` 的下标。省略扫描下标可跳过扫描匹配。组合选择的点查询默认检查父级扫描列表。设置 `RcpRegionOptions::check_composite_scan` 为假可跳过这一项，叶节点仍检查各自的扫描。盒查询只在叶节点检查扫描。空树返回 `outside`。无法解析的分支保留诊断，其他分支仍可确定结果。构造时限制嵌套深度、指令数和八叉树总量。
+
+For points already in selection coordinates use `RcpRegionQuery(index, runtime)`. Query a single entry of `index.trees` with `RcpOperationFilter(index, tree, runtime)` and its `point(p)` or `box(lo, hi)` methods. Omit the runtime to skip scan tests. Composite point queries check parent scan membership by default. Set `RcpRegionOptions::check_composite_scan` to false to check leaves alone. Box queries check scans at the leaves. Empty trees return `outside`. Unresolved branches retain diagnostics even when another branch determines the result. Construction bounds nesting, instruction count and aggregate octree data.
+
 ## Selection geometry
 
 `RcpSelectionGeometry` 接收 `index.selections` 的下标，支持矩形、套索、圆柱、平面、多平面、八叉树和球组。构造一次后可在多个线程中只读调用 `point(p)` 和 `box(lo, hi)`。对象持有解码后的数据，返回的指针和视图依赖该数据的生命周期。组合选择需通过 `parent` 逐项访问子选择。

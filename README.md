@@ -213,6 +213,10 @@ Use [`<nwd/rcp_geometry.hpp>`](include/nwd/rcp_geometry.hpp) for point and box t
 
 Use `RcpSelectionFilter` from `<nwd/rcp_filters.hpp>` for per-scan point and box queries or inspect clip stages with `RcpClipSetFilter`. Saved scan poses and global transforms are available separately. See [RCP scan constraints and clip sets](docs/RCP.md#scan-constraints-and-clip-sets--扫描约束与裁剪组) for coordinates and examples.
 
+用 [`<nwd/rcp_regions.hpp>`](include/nwd/rcp_regions.hpp) 按 RCS 原始点序号批量查询区域归属、删除状态和来源。可单独查询区域可见性，或对指定操作树执行点和包围盒判断。见[逐点区域查询](docs/RCP.md#point-region-queries)。
+
+Use [`<nwd/rcp_regions.hpp>`](include/nwd/rcp_regions.hpp) to read region assignments, deletion status and their sources in batches by original RCS point index. Check region visibility separately or test points and boxes against a single operation tree. See [point region queries](docs/RCP.md#point-region-queries).
+
 `RcsReader::index().header` 提供文件头的平移、旋转、缩放、包围盒、点属性标记和坐标系原始字节。声明点数 `declared_points` 可能与体素点数之和 `indexed_points` 不同。读取点时以各体素的 `point_count` 为界。`RcpProjectDocument::coordinates()` 保留工程坐标系、原点、单位字段和全局变换的源值，库不会自动将这些变换叠加到点坐标。
 
 `RcsReader::index().header` exposes stored transforms, bounds, channel flags and coordinate system bytes. The header's `declared_points` can differ from the voxel sum `indexed_points`. Use each voxel's `point_count` for iteration. `RcpProjectDocument::coordinates()` retains project coordinate system, origins, units and global transformation fields. Point reads do not compose these transforms.

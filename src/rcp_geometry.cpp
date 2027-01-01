@@ -484,7 +484,11 @@ void check_list(const RcpSelectionIndex &idx, Id parent, std::string_view name,
     }
   require(actual == count, "inconsistent RCP filter list");
 }
-Hit scan_match(const RcpSelectionIndex &idx, Id props, Id runtime) {
+} // namespace
+Hit rcp_selection_scan_status(const RcpSelectionIndex &idx, Id props,
+                              Id runtime) {
+  require(props < idx.properties.size(), "invalid RCP selection properties");
+  unique_element(idx, idx.properties[props].xml_node, "TreeLists", false);
   if (runtime == none)
     return Hit::inside;
   auto runs = idx.project.project().voxel_tree_runtime();
@@ -520,7 +524,6 @@ Hit scan_match(const RcpSelectionIndex &idx, Id props, Id runtime) {
   }
   return result;
 }
-} // namespace
 struct RcpClipSetFilter::Impl {
   struct Item {
     RcpSelectionGeometry geometry;
@@ -640,8 +643,7 @@ struct RcpSelectionConstraints::Impl {
   Impl(const RcpSelectionIndex &idx, Id id, Id runtime) {
     require(id < idx.properties.size(), "invalid RCP selection properties");
     const auto &p = idx.properties[id];
-    unique_element(idx, p.xml_node, "TreeLists", false);
-    scan = scan_match(idx, id, runtime);
+    scan = rcp_selection_scan_status(idx, id, runtime);
     unique_element(idx, p.xml_node, "LimitBoxEnabled", false);
     auto enabled = layer_number(p.limit_enabled);
     require(!p.limit_enabled || enabled.has_value(), "invalid RCP limit flag");

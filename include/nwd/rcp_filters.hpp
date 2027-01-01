@@ -8,6 +8,10 @@ std::array<double, 16> rcp_selection_scan_matrix(const RcpSelectionScan &);
 std::array<double, 16>
 rcp_selection_global_matrix(const RcpSelectionProperties &);
 
+// Test just TreeLists against a runtime. No geometry or plane decoding.
+RcpFilterResult rcp_selection_scan_status(const RcpSelectionIndex &,
+                                          Id properties, Id runtime);
+
 struct RcpClipStage {
   Id clip, geometry_filter, selection, limit, plane_group;
   RcpOperationNode::Operation operation;
