@@ -232,6 +232,11 @@ struct MembershipReader {
       return;
     }
     m.node = b.node;
+    if (b.status == ProductBindingStatus::native_cloud) {
+      m.status = Status::native_cloud;
+      m.cloud = b.cloud;
+      return;
+    }
     if (b.project_root) {
       m.status = Status::project_root;
       return;
@@ -682,6 +687,8 @@ struct MembershipReader {
     Roots roots;
     bool all = scope.select_all;
     for (auto &m : scope.members) {
+      if (m.status == Status::native_cloud)
+        return issue(out, Issue::search_scope, source);
       if (m.status == Status::project_root)
         all = true;
       if (m.status == Status::resolved)
@@ -978,6 +985,8 @@ struct MembershipReader {
       return;
     using Key = std::tuple<Id, Id, Id>;
     std::map<Key, Id> selected;
+    using CloudKey = std::tuple<Id, NativeCloudTarget::Kind, Id, Id>;
+    std::map<CloudKey, Id> cloud_members;
     Id root = none;
     for (Id i = 0; i < rows.size(); ++i) {
       auto &m = rows[i];
@@ -985,6 +994,9 @@ struct MembershipReader {
         root = i;
       if (m.status == Status::resolved)
         selected.try_emplace(Key{m.node, m.model, m.path}, i);
+      if (m.status == Status::native_cloud)
+        cloud_members.try_emplace(
+            CloudKey{m.node, m.cloud.kind, m.cloud.runtime, m.cloud.voxel}, i);
     }
     std::map<Key, Id> cache;
     std::vector<Id> chain;
@@ -992,8 +1004,24 @@ struct MembershipReader {
       auto &m = rows[i];
       if (root != none) {
         if (i != root &&
-            (m.status == Status::resolved || m.status == Status::project_root))
+            (m.status == Status::resolved || m.status == Status::project_root ||
+             m.status == Status::native_cloud))
           m.covered_by = root;
+        continue;
+      }
+      if (m.status == Status::native_cloud) {
+        using C = NativeCloudTarget::Kind;
+        for (auto key : {CloudKey{m.node, C::file, none, none},
+                         CloudKey{m.node, C::scan, m.cloud.runtime, none},
+                         CloudKey{m.node, C::voxel, m.cloud.runtime, m.cloud.voxel}}) {
+          work();
+          auto it = cloud_members.find(key);
+          if (it != cloud_members.end()) {
+            if (it->second != i)
+              m.covered_by = it->second;
+            break;
+          }
+        }
         continue;
       }
       if (m.status != Status::resolved)

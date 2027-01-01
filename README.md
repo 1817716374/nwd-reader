@@ -558,6 +558,46 @@ void inspect_native(const nwd::Project& project, nwd::Id owner) {
 
 For grouped point clouds, `saved_sibling` is the saved child ordinal and `voxel` is the candidate RCS descriptor index. Conversion can skip empty voxels or excluded regions. Pass final region assignments to `nwf_native_paths()` as `NwfScanRegions` per occurrence and scan. The default query does not replay region edits. See [voxel order and point segments](docs/RCP.md#voxel-order-and-point-segments).
 
+#### 原生点云绑定 / Native cloud bindings
+
+启用 `bind_native_cloud_paths` 后，NWF 全局路径表可以直接指向 RCS 或 RCP 引用。以下示例只收集明确列出的体素，保留重复项。需要完整选择集时，请同时检查 `selection.complete()`、文件和扫描成员以及其他类型的目标。
+
+With `bind_native_cloud_paths` enabled, an NWF global path map can target an RCS or RCP occurrence directly. This example collects explicitly listed voxels, including duplicates. For a full selection, also inspect `selection.complete()`, file and scan members, and other target types.
+
+```cpp
+#include <nwd/native_paths.hpp>
+#include <nwd/selection.hpp>
+
+nwd::Project load_cloud_project(const std::filesystem::path& file) {
+    nwd::ProjectOptions options;
+    options.reader.products = true;
+    options.bind_native_cloud_paths = true;
+    return nwd::load_project(file, options);
+}
+
+std::vector<nwd::NativeCloudTarget> selected_voxels(
+    const nwd::Project& project, nwd::Id owner, nwd::Id block, nwd::Id item) {
+    auto selection = nwd::selection_members(project, owner, block, item);
+    std::vector<nwd::NativeCloudTarget> voxels;
+    for (const auto& member : selection.members) {
+        if (member.status == nwd::SelectionMemberStatus::native_cloud &&
+            member.cloud.kind == nwd::NativeCloudTarget::Kind::voxel)
+            voxels.push_back(member.cloud);
+    }
+    return voxels;
+}
+```
+
+- 保存路径、产品绑定、选择集成员和碰撞主路径的状态为 `native_cloud` 时，读取 `cloud`。其中 `node` 是工程引用节点，`runtime` 是 RCP 扫描序号，直接引用 RCS 时为 `none`。`voxel` 是原始描述符下标。用 `native_cloud_scan(project, cloud)` 借用扫描或体素所属的读取器，使用 `project_scan_world_matrix(project, cloud.node, cloud.runtime)` 获取放置。文件目标可能包含多个扫描。
+- `covered_by` 识别同次引用下的文件、扫描和重复体素。碰撞备用组仍要求转换后的模型。以点云为搜索范围时，模型属性搜索报告范围未支持。
+- `PathDictionaryIndex::find_cloud(kind, cloud, node_scope)` 查询属性、超链接或纹理空间。路径和节点作用域分开查询。纹理空间分配的 `cloud.node != nwd::none` 表示原生目标。不同目标混合的选择器保持未解析。
+- 文件要求非空 GUID。重复 GUID 需由保存的同级序号确定引用。扫描要求匹配的扫描 GUID。分组体素还需验证顺序和变换后的六个边界值，容差为一微米。此选项不重放区域编辑，不验证转换片段校验值，不建立模型路径，也不应用片段级材质和变换。默认关闭。需要指定区域顺序时请使用 `nwf_native_paths()` 的区域参数。
+
+- For saved paths, product bindings, selection members and primary clash paths with status `native_cloud`, read `cloud`. Its `node` identifies the project occurrence. `runtime` is the RCP scan index or `none` for direct RCS. `voxel` indexes the original descriptors. Borrow a scan or voxel reader with `native_cloud_scan(project, cloud)` and obtain placement with `project_scan_world_matrix(project, cloud.node, cloud.runtime)`. File targets can span multiple scans.
+- `covered_by` accounts for files, scans and repeated voxels within an occurrence. Clash fallback groups still require a converted model. Model property searches report unsupported cloud scopes.
+- Use `PathDictionaryIndex::find_cloud(kind, cloud, node_scope)` for properties, hyperlinks or texture spaces. Query path and node scopes separately. A texture assignment with `cloud.node != nwd::none` identifies a native target. Mixed-target selectors stay unresolved.
+- Files require a nonzero GUID. Repeated GUIDs require a matching saved sibling. Scans require matching scan GUIDs. Grouped voxels also require matching order and six transformed bounds within one micrometre. This option defaults to off. It does not replay region edits, verify converted fragment checksums, create model paths or apply fragment materials and transforms. Use the region overload of `nwf_native_paths()` for explicit region ordering.
+
 #### 族实例和路径坐标 / Family instances and path coordinates
 
 `rfa_assembly(family, partition, document, element)` 接受三个下标。每次调用只为同一元素读取一份拓扑。`occurrences` 按前序保留节点、父级、子槽和过滤组。每个实例通过 `frame` 找到共享定义和列主序变换 `to_root`，从定义局部英尺映射到根元素英尺。检查每个节点的 `status`。缺失、重复、错误类型、循环引用和不支持的放置分别报告。过滤条件保留在原分组上，调用方决定可见性。

@@ -5584,6 +5584,9 @@ struct ProjectOptions {
   bool use_saved_default_sheet = false;
   // Nested RCP scans also require load_external_rcs. Zero disables RCP.
   uint32_t max_external_rcp_runtime_records = 4096;
+  // Bind native point-cloud occurrences in global NWF maps. Voxel identity
+  // checks registration and bounds, not converted fragment checksums.
+  bool bind_native_cloud_paths = false;
 };
 class RfaData; // See nwd/rfa.hpp
 class FbxData; // See nwd/fbx.hpp
@@ -5654,11 +5657,21 @@ struct AppliedTransform {
   Id owner = none, node = none, instance = none;
   std::array<double, 16> matrix{}; // meters; applied in the owner NWF frame
 };
+// A native target never denotes a Model path. A scan or voxel in a direct
+// RCS uses runtime == none. Only a voxel has a descriptor index.
+struct NativeCloudTarget {
+  enum class Kind : uint8_t { file, scan, voxel };
+  Kind kind = Kind::file;
+  Id node = none, runtime = none, voxel = none;
+  bool operator==(const NativeCloudTarget &) const = default;
+};
 struct TextureSpaceAssignment {
   Id owner = none, node = none, path = none, record = none;
   // record indexes the owning NWF's texture_spaces. A node-scope record also
   // addresses other occurrences of the same source graph/object identity.
   // The implicit project root uses node == owner and path == none.
+  // Native assignments use node == cloud.node and path == none.
+  NativeCloudTarget cloud{};
 };
 enum class ProductBindingKind {
   presenter_material,
@@ -5668,7 +5681,7 @@ enum class ProductBindingKind {
   texture_space,
   property_override
 };
-enum class ProductBindingStatus { resolved, empty, unresolved };
+enum class ProductBindingStatus { resolved, empty, unresolved, native_cloud };
 struct ProductBinding {
   Id owner = none; // Project.nodes NWF occurrence; its source owns the block
   Id block = none, record = none;
@@ -5679,6 +5692,7 @@ struct ProductBinding {
   // A selector for NWF PathMap root ID 0 addresses the owning project node
   // and all of its reference occurrences, rather than one source model path.
   bool project_root = false;
+  NativeCloudTarget cloud{}; // only for status native_cloud
 };
 // One original NWF transform record on a particular project occurrence.
 // A resolved target identifies a path, independently of matrix application.
@@ -5713,6 +5727,7 @@ struct SavedPathBinding {
   // A resolved NWF implicit root addresses the owner's project subtree,
   // rather than an arbitrary referenced model's path0.
   bool project_root = false;
+  NativeCloudTarget cloud{}; // only for status native_cloud
 };
 SelectionLocator parse_selection_locator(std::string_view,
                                          uint64_t max_parts = 1000000);
@@ -6077,6 +6092,9 @@ public:
   // Explicit scope also exposes the other dictionary for inspection.
   DictionaryMatch find(ProductBindingKind kind, Id target, Id path,
                        Id owner = none, std::optional<bool> node_scope = {}) const;
+  // Query the exact native occurrence in its direct NWF owner.
+  DictionaryMatch find_cloud(ProductBindingKind kind, NativeCloudTarget,
+                             std::optional<bool> node_scope = {}) const;
   size_t size() const noexcept; // unique keys, without expanding instances
 };
 const NwfPathTable *nwf_path_table(const Project &, Id owner);
@@ -6092,7 +6110,8 @@ std::optional<uint8_t> project_root_overrides(const Project &, Id occurrence,
 // Keep the source alive and unchanged. Indexes each queried model once,
 // sharing the hierarchy across occurrences. Const queries may run concurrently.
 enum class ClashPathStatus {
-  unresolved, empty, project_root, primary, fallback, ineligible_group, no_geometry
+  unresolved, empty, project_root, primary, fallback, ineligible_group, no_geometry,
+  native_cloud
 };
 struct ClashPathTarget {
   ClashPathStatus status = ClashPathStatus::unresolved;
@@ -6100,6 +6119,7 @@ struct ClashPathTarget {
   Id path = none, composite_path = none; // outermost composite or path itself
   Id fallback_group = none; // consulted fallback, including rejected groups
   Id expected_group = none; // v423+ writer candidate from primary, if any
+  NativeCloudTarget cloud{}; // only for status native_cloud
 };
 enum class ClashFieldState { missing, common, varies, incomplete };
 template <class T> struct ClashField {

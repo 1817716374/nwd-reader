@@ -27,6 +27,7 @@ struct SavedPathContext {
     ProductBindingStatus status = ProductBindingStatus::unresolved;
     Id node = none, model = none, path = none;
     bool project_root = false;
+    NativeCloudTarget cloud{};
   };
   Binding bind(Id block, const SavedItems &saved, Id link,
                Id *binding = nullptr) const {
@@ -49,6 +50,8 @@ struct SavedPathContext {
         return {};
       if (b->status == ProductBindingStatus::empty)
         return {ProductBindingStatus::empty};
+      if (b->status == ProductBindingStatus::native_cloud)
+        return {b->status, b->node, none, none, false, b->cloud};
       if (b->project_root)
         return {ProductBindingStatus::resolved, owner, none, none, true};
       require(b->node < project->nodes.size(), "invalid saved path target");

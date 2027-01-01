@@ -5,7 +5,7 @@ namespace nwd {
 // Serialized contributions are retained even when a parent covers a child.
 // Node IDs belong to Project.nodes, or are none for a standalone Scene.
 enum class SelectionMemberStatus : uint8_t {
-  unresolved, empty, project_root, resolved
+  unresolved, empty, project_root, resolved, native_cloud
 };
 enum class SelectionMemberKind : uint8_t { path, nw3_path, nw3_node, search_hit, zone_hit, property_hit };
 struct SelectionMember {
@@ -18,6 +18,7 @@ struct SelectionMember {
   Reference object; // path_reference in the target model, including path zero
   Id covered_by = none; // earlier duplicate or outermost ancestor in members
   Id binding = none; // Project.saved_path_bindings, including unresolved NWF slots
+  NativeCloudTarget cloud{}; // only for status native_cloud
 };
 enum class SelectionIssueKind : uint8_t {
   locator, unavailable, search, zones, cache, unsupported_item, unbound_path,

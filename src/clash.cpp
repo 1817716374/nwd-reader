@@ -127,6 +127,15 @@ struct ClashPathIndex::Impl {
       const auto b = context.bind(block, *saved, link);
       if (b.status == ProductBindingStatus::empty)
         return {ClashPathStatus::empty};
+      if (b.status == ProductBindingStatus::native_cloud) {
+        // The fallback is a converted composite group. It cannot select
+        // the first native voxel of a scan.
+        if (fallback)
+          return {};
+        ClashPathTarget target{ClashPathStatus::native_cloud, b.node};
+        target.cloud = b.cloud;
+        return target;
+      }
       if (b.status != ProductBindingStatus::resolved)
         return {};
       if (b.project_root)

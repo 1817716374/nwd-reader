@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "nwd/native_paths.hpp"
 #include <tuple>
 
 namespace nwd {
@@ -66,8 +67,10 @@ struct PathDictionaryIndex::Impl {
     Id source, target; // source/model or owner/occurrence
     bool node;
     Id graph, id;
+    // Distinguish a direct scan (no runtime) from its file root.
+    uint8_t cloud = 0;
     auto tuple() const {
-      return std::tie(nwf, kind, source, target, node, graph, id);
+      return std::tie(nwf, kind, source, target, node, cloud, graph, id);
     }
   };
   struct Entry {
@@ -208,6 +211,20 @@ struct PathDictionaryIndex::Impl {
     }
     return key(true, kind, owner, target, node, &model_at(target), path);
   }
+  Key cloud_key(Kind kind, Id owner, NativeCloudTarget c, bool node) const {
+    const auto &occ = project->nodes.at(c.node);
+    require(owner < project->nodes.size() && occ.parent == owner &&
+                occ.status == "loaded" && occ.source < project->sources.size(),
+            "invalid cloud owner");
+    if (c.kind == NativeCloudTarget::Kind::file) {
+      const auto &s = project->sources.at(occ.source);
+      require((s.rcp || s.rcs) && c.runtime == none && c.voxel == none,
+              "invalid cloud file");
+    } else
+      (void)native_cloud_scan(*project, c);
+    return {true, kind, owner, c.node, node, c.runtime, c.voxel,
+            static_cast<uint8_t>(1 + static_cast<unsigned>(c.kind))};
+  }
   void add_project(const Project &p) {
     project = &p;
     require(p.sources.size() < none && p.nodes.size() < none,
@@ -231,6 +248,13 @@ struct PathDictionaryIndex::Impl {
       if (!dictionary_kind(binding.kind) ||
           binding.status == ProductBindingStatus::empty)
         continue;
+      if (binding.status == ProductBindingStatus::native_cloud) {
+        charge();
+        entries.push_back({cloud_key(binding.kind, binding.owner, binding.cloud,
+                                     binding.node_scope),
+                           binding.block, binding.record});
+        continue;
+      }
       if (binding.status != ProductBindingStatus::resolved) {
         missing(true, binding.kind, binding.owner, none);
         continue;
@@ -325,6 +349,19 @@ PathDictionaryIndex::PathDictionaryIndex(const Project &p, uint64_t limit) {
 }
 size_t PathDictionaryIndex::size() const noexcept {
   return impl_->entries.size();
+}
+DictionaryMatch PathDictionaryIndex::find_cloud(
+    Kind kind, NativeCloudTarget target, std::optional<bool> scope) const {
+  const auto &index = *impl_;
+  require(dictionary_kind(kind) && index.project, "invalid cloud dictionary");
+  const auto &p = *index.project;
+  require(target.node < p.nodes.size(), "invalid cloud target");
+  Id owner = p.nodes[target.node].parent;
+  const auto key = index.cloud_key(
+      kind, owner, target, scope.value_or(kind == Kind::texture_space));
+  const auto &source = p.sources.at(p.nodes.at(owner).source);
+  require(bool(source.nwf), "dictionary owner is not an NWF");
+  return index.lookup(key, source.products.get());
 }
 DictionaryMatch PathDictionaryIndex::find(Kind kind, Id target, Id path,
                                          Id owner, std::optional<bool> scope) const {

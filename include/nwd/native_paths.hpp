@@ -3,6 +3,11 @@
 #include "nwd/rcs_spatial.hpp"
 
 namespace nwd {
+// Borrow the verified scan for a scan or voxel binding in the same
+// unchanged project. File targets may contain multiple scans.
+const RcsReader &native_cloud_scan(const Project &, NativeCloudTarget);
+const RcsReader &native_cloud_scan(Project &&, NativeCloudTarget) = delete;
+
 // Evidence for one native reference occurrence in a SceneSet PathMap.
 // No entry here assigns a converted Model path or changes Project::complete.
 struct NwfNativePath {
@@ -14,7 +19,7 @@ struct NwfNativePath {
   Id voxel = none; // original descriptor candidate in grouped conversion
   std::optional<bool> scan_guid_match, bounds_match;
   std::optional<double> max_bounds_error; // metres
-  std::optional<RcpScanMatch> rcp_scan; // RCP scan and voxel paths only
+  std::optional<RcpScanMatch> rcp_scan;   // RCP scan and voxel paths only
   bool placement_unavailable = false;
   Id saved_sibling = none; // child ordinal before mapping to the descriptor
   bool regions_supplied = false, scan_excluded = false;

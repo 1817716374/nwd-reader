@@ -1,6 +1,7 @@
 #include "nwd/native_paths.hpp"
 #include "nwd/rcs_spatial.hpp"
 #include "grid_project.hpp"
+#include "cloud_paths.hpp"
 #include "matrix4.hpp"
 #include <algorithm>
 #include <cmath>
@@ -304,6 +305,72 @@ void collect_uses(NwfNativePaths &out, const Project &p,
   });
 }
 } // namespace
+void detail::bind_cloud_paths(const Project &p, Id owner,
+                              std::span<NativeCloudTarget> paths,
+                              const Options &opts) {
+  using Kind = NativeCloudTarget::Kind;
+  const auto &nwf = context(p.sources.at(p.nodes.at(owner).source));
+  if (paths.size() != nwf.paths.size())
+    throw Error("invalid cloud path table");
+  Budget budget{opts.max_objects, opts.max_decoded_chunk};
+  budget.take(paths.size(), sizeof(NativeCloudTarget));
+  CloudMatrices matrices{budget, {}, {}, {}};
+  for (Id i = 1; i < paths.size(); ++i) {
+    const auto &path = nwf.paths[i];
+    if (!path.parent || path.parent >= i)
+      continue;
+    const auto &parent = paths[path.parent];
+    if (parent.node == none)
+      continue;
+    const bool scan = path.type == 53 && parent.kind == Kind::file;
+    const bool voxel = path.type == 22 && parent.kind == Kind::scan;
+    if (!scan && !voxel)
+      continue;
+    const auto &node = p.nodes[parent.node];
+    const auto &source = p.sources[node.source];
+    const auto &ref = nwf.references[node.reference];
+    NwfNativePath match;
+    match.path = i;
+    match.node = parent.node;
+    match.file_guid = true;
+    match.file_path = scan ? path.parent : nwf.paths[path.parent].parent;
+    cloud_path(match, nwf, ref, node, source, matrices);
+    if (match.scan_guid_match != true)
+      continue;
+    Id runtime = match.rcp_scan ? match.rcp_scan->runtime : none;
+    if (scan && !(path.flags & (8 | 128 | 256)))
+      paths[i] = {Kind::scan, parent.node, runtime};
+    else if (match.corroborated_voxel() && path.terminal &&
+             !path.bounds_bit32 && !(path.flags & (8 | 128 | 512)) &&
+             (!(path.flags & 256) || path.fragment_checksums.size() == 1))
+      paths[i] = {Kind::voxel, parent.node, runtime, match.voxel};
+  }
+}
+
+const RcsReader &native_cloud_scan(const Project &p, NativeCloudTarget target) {
+  using Kind = NativeCloudTarget::Kind;
+  if (target.node >= p.nodes.size() ||
+      (target.kind != Kind::scan && target.kind != Kind::voxel) ||
+      (target.kind == Kind::scan && target.voxel != none))
+    throw Error("invalid native cloud scan target");
+  const auto &node = p.nodes[target.node];
+  if (node.source >= p.sources.size() || node.status != "loaded")
+    throw Error("unavailable native cloud source");
+  const auto &source = p.sources[node.source];
+  const RcsReader *reader = nullptr;
+  if (target.runtime == none)
+    reader = source.rcs.get();
+  else if (source.rcp) {
+    auto files = source.rcp->external_rcs_files();
+    if (target.runtime < files.size() &&
+        files[target.runtime].scan_guid_matches == true)
+      reader = files[target.runtime].rcs.get();
+  }
+  if (!reader || (target.kind == Kind::voxel &&
+                  target.voxel >= reader->index().voxels.size()))
+    throw Error("invalid native cloud descriptor");
+  return *reader;
+}
 std::span<const NwfNativePath> NwfNativePaths::find(Id path) const noexcept {
   auto first =
       std::lower_bound(paths.begin(), paths.end(), path,
