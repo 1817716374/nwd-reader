@@ -2437,6 +2437,45 @@ void list_materials(const nwd::Scene &scene, nwd::Id block) {
 - The default scope is `project_root` or the pair `model` and `partition_path`. If neither is available the scope is unknown. Pass runtime options to `record.plan(options)`. With bit 0 clear, apply the default appearance or reset all channels. With bit 0 set, apply or clear the temporary layer. If bit 1 is also set, restore color and transparency before processing groups in order. `overlay()` exposes the diffuse, transparency and polygon mode inputs. `tail_object` and `tail_type` retain the saved ID and type. A material (54) or Protein asset (182, 185) leaves the default empty. Unrecognized tails yield `Base::unknown`.
 - `material_edit_pattern(before, after, after_appearance)` compares 14 components. Test both projections in the next section separately. Color edits require equal resulting ambient and diffuse colors. Channel flags require disabled vertex colors and differences confined to color or transparency. Matching values cannot establish which view was active or recover the original runtime appearance.
 
+### 追踪视点材质覆盖 / Tracing viewpoint material overrides
+
+传入同一保存块内的调用顺序和每一步的运行时选项。下例对一个实例查询一次临时覆盖。批量查询时可保留 `map` 和 `index`，只更换实例或调用序列。索引借用原映射，查询期间保持映射和场景不变。
+
+Supply the call order within one saved block and the runtime options for each step. This example queries one temporary overlay on one instance. Reuse the map and index across instances and sequences. The index borrows the map. Keep the map and scene unchanged.
+
+```cpp
+#include <nwd/material_overlay.hpp>
+#include <iostream>
+
+void inspect_view(const nwd::Scene &scene, nwd::Id block, nwd::Id model,
+                  nwd::Id instance, nwd::Id use, const nwd::Material &base) {
+  auto map = nwd::saved_materials(scene, block);
+  nwd::SavedMaterialIndex index(map);
+  std::array steps{nwd::SavedMaterialStep{use, 1}};
+  auto trace = index.trace(scene, model, instance, steps);
+  if (!trace.issues.empty())
+    std::cout << "partial trace\n";
+  for (const auto &op : trace.actions) {
+    const auto &source = map.uses.at(op.use);
+    std::cout << source.item << ' ' << source.ordinal << ' ' << op.count << '\n';
+  }
+  if (trace.active()) {
+    auto layer = trace.filtered();
+    if (layer.polygon_mode)
+      std::cout << "polygon " << *layer.polygon_mode << '\n';
+    std::cout << "transparency " << trace.over(base).transparency() << '\n';
+  }
+}
+```
+
+- `use` 索引 `map.uses`。同一组的祖先和子路径同时命中时，只记录一次操作。`trace.targets` 从 `op.first` 起的 `op.count` 项保留全部命中，分别索引 `map.groups[op.group].fragments.targets`。默认操作没有组。工程查询用 `index.trace(project, node, instance, steps)` 区分引用。族或点云转换用 `trace_converted(group, target, steps)` 查询已匹配的转换行。
+- `base`、`reset_color_transparency`、`material` 和 `polygon` 指向 `actions`，缺省为 `none`。完整替换或重置更新基础层，临时层保留到清除为止。临时材质一起写入漫反射和透明度，多边形模式可独立写入。`raw` 保留最后的写入值。`filtered()` 忽略三个分量均为 −1 的颜色、负透明度和 `UINT32_MAX` 多边形模式，不回退到更早的覆盖。临时层存在时请求禁用顶点颜色。
+- `over(base)` 只把临时颜色写入给定材质的环境色与漫反射，并应用临时透明度。调用方需先确定基础材质。检查 `issues` 中的未知范围、未知尾类型和未完整解析的组。结果只描述给定顺序下的路径操作，无法确定实际活动视点、运行时原始外观备份或跨路径的缓存复用。
+
+- `use` indexes `map.uses`. An ancestor and child matching in one group produce one action. The `op.count` entries starting at `op.first` in `trace.targets` retain every match as an index into `map.groups[op.group].fragments.targets`. Defaults have no group. Use `index.trace(project, node, instance, steps)` for a reference occurrence or `trace_converted(group, target, steps)` for an identified family or cloud conversion row.
+- `base`, `reset_color_transparency`, `material` and `polygon` index `actions` or hold `none`. Full replacement and reset operate on the base. Temporary entries persist until cleared. Diffuse and transparency are written together, polygon mode independently. `raw` keeps the last writes. `filtered()` skips an all −1 color, negative transparency and polygon mode `UINT32_MAX` without reviving older overrides. An active entry requests disabled vertex color.
+- `over(base)` applies only temporary color to ambient and diffuse, and temporary transparency, to a material you have already resolved. Check `issues` for unknown scopes, unknown tail types and incomplete groups. This path-local trace cannot establish the active view, original runtime backups or cache sharing across paths.
+
 ### 片段材质来源 / Fragment material sources
 
 `MaterialSourceIndex` 按路径和属性顺序记录普通材质（31）与 Protein 资产引用（200）。每个模型建立一次索引，查询期间保持模型不变。需要完整的结构树和属性页。下面的示例列出两种投影都无法解释的片段，并打印材质属性所在路径与槽号。
