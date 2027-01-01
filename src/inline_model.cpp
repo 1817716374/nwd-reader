@@ -644,3 +644,4 @@ void project_inline_model(Model &model, uint32_t version,
 } // namespace nwd::detail
 #include "geometry_checksums.inc"
 #include "fragment_sources.inc"
+#include "inline_fragments.inc"

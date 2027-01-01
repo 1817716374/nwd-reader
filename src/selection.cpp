@@ -1,5 +1,6 @@
 #include "saved_binding.hpp"
 #include "zone_match.hpp"
+#include "inline_instances.hpp"
 #include <set>
 #include <nwd/search.hpp>
 #include <nwd/animator.hpp>
@@ -364,6 +365,18 @@ struct MembershipReader {
   }
   std::optional<SavedItemPathIndex> zone_index;
   std::map<const Model *, ModelIndex> fragments;
+  std::map<const Model *, bool> unbound_inline;
+  bool incomplete_inline(const Model &m) {
+    if (!m.inline_projection && !m.inline_partition)
+      return false;
+    auto [it, fresh] = unbound_inline.try_emplace(&m);
+    if (fresh) {
+      if (m.inline_projection)
+        work(m.inline_projection->instances.size());
+      it->second = detail::validate_inline_instances(m) != 0;
+    }
+    return it->second;
+  }
   std::map<const Geometry *, PrimitiveView> primitives;
   std::map<const Geometry *, std::optional<CircularRepresentation>> circular;
   void zones(SelectionMembership &out, const SavedItems &saved,
@@ -441,13 +454,15 @@ struct MembershipReader {
       auto &m = scene->models[model];
       if (!fragments.contains(&m))
         work(m.instances.size());
-      if (m.paths.empty() || m.missing_partition() || m.inline_projection ||
+      if (m.paths.empty() || m.missing_partition() ||
           (!fragments.contains(&m) &&
            std::any_of(m.instances.begin(), m.instances.end(),
                        [](const auto &v) { return v.path == none; }))) {
         incomplete();
         continue;
       }
+      if (incomplete_inline(m))
+        incomplete();
       size_t depth = 0;
       if (project) {
         bool valid = m.meters_per_unit > 0 && std::isfinite(m.meters_per_unit);

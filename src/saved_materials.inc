@@ -112,6 +112,8 @@ SavedMaterialMap material_map(detail::SavedPathContext context, Id block,
       auto &r = out.records.emplace_back();
       r.object = id;
       r.tail_object = snapshot.tail_object;
+      if (r.tail_object != none)
+        r.tail_type = objects.at(r.tail_object).type;
       r.default_appearance = appearance(snapshot.default_appearance);
       r.first = static_cast<Id>(out.groups.size());
       r.count = static_cast<Id>(snapshot.groups.size());
@@ -191,7 +193,10 @@ SavedMaterialPlan SavedMaterialRecord::plan(uint32_t options) const noexcept {
   const bool overlay = options & 1;
   SavedMaterialPlan result;
   result.overlay_groups = overlay;
-  if (tail_object != none && default_appearance == none)
+  // The native reader casts the tail to an appearance. Known material
+  // and asset classes fail that cast and leave the default empty.
+  if (tail_object != none && default_appearance == none && tail_type != 54 &&
+      tail_type != 182 && tail_type != 185)
     return result;
   if (overlay) {
     result.base =

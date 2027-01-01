@@ -23,6 +23,9 @@ struct SavedMaterialRecord {
   // Project root means the owner NWF. Unknown scope has neither root nor path.
   Id model = none, partition_path = none;
   bool project_root = false;
+  // Raw saved object type, zero for an absent tail. Types 54, 182 and 185
+  // do not supply a default appearance. Keep the original object ID.
+  uint32_t tail_type = 0;
   SavedMaterialPlan plan(uint32_t apply_options) const noexcept;
 };
 struct SavedMaterialOverlay {

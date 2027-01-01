@@ -1741,9 +1741,9 @@ void inspect_tracks(const nwd::Project& project, nwd::Id owner, nwd::Id block,
 }
 ```
 
-`track.frames` 保留类型 40 的保存顺序。检查 `loaded` 和 `animator_flags()`，两者分别表示列表生效情况和播放设置。按 `use.group` 查看 `selections.groups` 的成员与问题和 `groups` 的片段与缺口。父选择覆盖的子项保留来源。实例编号可跨轨道共享，出现节点各自独立。`target.family` 有值时，编号属于该输入的合并模型，`conversion_group` 指向转换组。点云、未绑定路径、缺少转换证据和旧式内联几何可能留下缺口。
+`track.frames` 保留类型 40 的保存顺序。检查 `loaded` 和 `animator_flags()`，两者分别表示列表生效情况和播放设置。按 `use.group` 查看 `selections.groups` 的成员与问题和 `groups` 的片段与缺口。父选择覆盖的子项保留来源。实例编号可跨轨道共享，出现节点各自独立。`target.family` 有值时，编号属于该输入的合并模型，`conversion_group` 指向转换组。点云、未绑定路径、缺少转换证据和未绑定的内联形状可能留下缺口。
 
-`track.frames` keeps type 40 items in file order. Check both `loaded` for list replacement and `animator_flags()` for playback settings. Use `use.group` to inspect members and issues in `selections.groups` and targets and gaps in `groups`. Covered children retain their provenance. Tracks can share instance ranges while preserving distinct occurrence nodes. When `target.family` is set, instance IDs belong to that input’s merged model and `conversion_group` indexes its conversion. Point clouds, unbound paths, missing conversion evidence and legacy inline geometry can leave gaps.
+`track.frames` keeps type 40 items in file order. Check both `loaded` for list replacement and `animator_flags()` for playback settings. Use `use.group` to inspect members and issues in `selections.groups` and targets and gaps in `groups`. Covered children retain their provenance. Tracks can share instance ranges while preserving distinct occurrence nodes. When `target.family` is set, instance IDs belong to that input’s merged model and `conversion_group` indexes its conversion. Point clouds, unbound paths, missing conversion evidence and unbound inline shapes can leave gaps.
 
 `animator_frame` 返回单帧列主序矩阵。默认使用保存单位，第三个参数可传所属场景每单位米数。第四个参数可传 `center_source` 对应的原始中心，显式中心优先。工具朝向单独保存。通道 16 从原字段 `opacity` 原值传入核心帧的 `transparency`，不作反转。矩阵为空时请检查原始通道与标志。查询不合并轨道、不插值，也不叠加外层工程放置。
 
@@ -1897,9 +1897,9 @@ void sample_tasks(const nwd::TimeLinerEventReport& report,
 
 **旧版区域求值 / Evaluating legacy zones**
 
-`options.zone_space` 默认关闭。确认区域的坐标系后，选择 `nwd::ZoneSpace::source_model`（NWD/NWC 源模型单位）或 `project_meters`（工程世界坐标，米）。区域仿射按选定坐标系解释。闭合长方体测试支持保存的点、线段和三角形，以及按默认级别生成的圆盘和圆柱侧面三角形。退化圆盘和圆柱的测试结果为未知。相交模式只需一个片段相交。完全包含要求同一路径的所有直接片段都在同一个区域内，再合并各区域的路径。查看 `zone_hit`、`stats.zones` 和组内问题。缺少引用、无效变换、旧式内联投影和无法判定的图元可能使结果不完整。产品拾取容差、运行时可见性和动态几何仍可能影响结果。
+`options.zone_space` 默认关闭。确认区域的坐标系后，选择 `nwd::ZoneSpace::source_model`（NWD/NWC 源模型单位）或 `project_meters`（工程世界坐标，米）。区域仿射按选定坐标系解释。闭合长方体测试支持保存的点、线段和三角形，以及按默认级别生成的圆盘和圆柱侧面三角形。退化圆盘和圆柱的测试结果为未知。相交模式只需一个片段相交。完全包含要求同一路径的所有直接片段都在同一个区域内，再合并各区域的路径。查看 `zone_hit`、`stats.zones` 和组内问题。缺少引用、无效变换、未绑定的内联形状和无法判定的图元可能使结果不完整。产品拾取容差、运行时可见性和动态几何仍可能影响结果。
 
-`options.zone_space` defaults to disabled. Once the cuboid frame is known, choose `nwd::ZoneSpace::source_model` for NWD/NWC source units or `project_meters` for project world coordinates in meters. The cuboid affine is interpreted in that frame. The closed-box test uses stored points, segments and triangles, plus disk and cylinder wall triangles at default detail levels. Degenerate disks and cylinders give an unknown result. Intersection needs one intersecting fragment. Containment requires every direct fragment of a path to lie inside the same zone before combining paths across zones. Inspect `zone_hit`, `stats.zones` and group issues. Missing targets, invalid transforms, legacy inline projections and undecidable primitives can leave partial results. Application pick tolerances, runtime visibility and dynamic geometry may affect the result.
+`options.zone_space` defaults to disabled. Once the cuboid frame is known, choose `nwd::ZoneSpace::source_model` for NWD/NWC source units or `project_meters` for project world coordinates in meters. The cuboid affine is interpreted in that frame. The closed-box test uses stored points, segments and triangles, plus disk and cylinder wall triangles at default detail levels. Degenerate disks and cylinders give an unknown result. Intersection needs one intersecting fragment. Containment requires every direct fragment of a path to lie inside the same zone before combining paths across zones. Inspect `zone_hit`, `stats.zones` and group issues. Missing targets, invalid transforms, unbound inline shapes and undecidable primitives can leave partial results. Application pick tolerances, runtime visibility and dynamic geometry may affect the result.
 
 **任务树汇总 / Task hierarchy summaries**
 
@@ -2353,6 +2353,48 @@ void inspect_geometry(const nwd::Geometry &geometry) {
 
 Representation generation caps nonnegative levels at 6. A negative radius, unsupported signed level or unsafe numeric range returns an empty optional. Zero radius, a zero section cross product or coincident ends preserve the slots and set `degenerate()`. For view-dependent levels pass `CircularViewCriteria` with a local eye, direction and projection scale. Zero scale selects the stored levels. Positive scale selects each end by radius times scale divided by depth along the view direction. Nonpositive depth selects the finest level.
 
+### 旧版形状与片段顺序 / Inline shapes and fragment order
+
+内部流版本 0–27 将形状写入分区对象图。对每个模型建立一次 `InlineFragmentIndex`，保持模型存活且不变。示例按逻辑路径列出直接实例、空间树出现次数和原分区槽号。一个形状可以有多个槽，也可以完全没有槽。
+
+Stream versions 0–27 store shapes in the partition object graph. Build an `InlineFragmentIndex` once per model and keep the model alive and unchanged. This example lists direct instances, spatial occurrence counts and original partition slots on a logical path. A shape can have zero, one or many slots.
+
+```cpp
+#include <nwd/inline_fragments.hpp>
+#include <nwd/spatial.hpp>
+#include <iostream>
+
+void show_inline(const nwd::Scene &scene, nwd::Id model, nwd::Id path) {
+  const auto &m = scene.models.at(model);
+  if (!m.inline_projection)
+    return;
+  nwd::InlineFragmentIndex index(m);
+  nwd::SpatialIndex spatial(scene, model);
+  const auto order = index.order(path);
+  if (order.first != nwd::none)
+    std::cout << "first " << order.first << '\n';
+  if (!order.complete)
+    std::cout << "unknown order\n";
+  nwd::ModelIndex logical(m);
+  for (auto id : logical.instances(path)) {
+    auto shape = index.shape(id);
+    auto object = m.inline_partition->shape_bindings.at(shape).owner;
+    std::cout << "instance " << id << " object " << object
+              << " spatial " << spatial.occurrences(id).size() << '\n';
+    for (auto slot : index.slots(shape))
+      std::cout << "partition " << slot.partition
+                << " source slot " << slot.source_slot << '\n';
+  }
+}
+```
+
+- `shape(instance)` 和 `find_shape(object)` 返回形状表索引，后者按图 0 对象号查找，未命中返回 `nwd::none`。无路径的形状仍可查询原始槽。检查 `shape_bindings` 的 `status` 和 `path_binding`，重复节点序列的候选路径保留在 `path_candidates`。
+- `order(path)` 返回该路径绑定片段的加载顺序。版本 5–27 为定义逆序。更早版本按零键正序、正键逆序排列。可传入 `InlineDisplayOptions` 指定已知显示设置。顺序不确定时 `instances` 为空且 `complete` 为假，首片段仍可能已知。无临时覆盖时，整条路径的外观重置取首片段的备份。没有备份则保持当前外观。
+- `saved_materials` 和 `animator_targets` 按各路径的定义顺序返回已绑定实例。模型含未绑定形状时会附带 `unbound_inline_shapes`，区域查询也会标明结果不完整。重复的分区槽或空间挂接不会增加逻辑实例数。
+- `shape(instance)` and `find_shape(object)` return shape table indices. The latter looks up a graph 0 object and returns `nwd::none` on a miss. Unbound shapes retain their original slots. Inspect `status` and `path_binding` in `shape_bindings`. Candidate paths for repeated node sequences remain in `path_candidates`.
+- `order(path)` reports load order for bound fragments on this path. Versions 5–27 reverse definition order. Earlier streams place zero keys in definition order followed by positive keys in reverse order. Supply `InlineDisplayOptions` if known. An uncertain order returns an empty `instances` vector with `complete` false. The first fragment may still be known. Without a temporary overlay, a full path reset takes the first fragment's backup and leaves current appearances unchanged if that backup is absent.
+- `saved_materials` and `animator_targets` return bound instances in definition order within each path. Models with unbound shapes report `unbound_inline_shapes` and zone queries flag partial results. Repeated compact slots and spatial attachments do not multiply logical instances.
+
 ### 保存视点的材质与片段 / Saved viewpoint materials and fragments
 
 启用 `Options::products`，将已解码的 `SavedItems` 块号传给 `saved_materials`。同一块内，多个视点可以共享材质记录和外观。`uses` 保留每次引用的视点及元素序号。按记录的 `first` 和 `count` 遍历有序组。即使没有组，也要检查默认外观和重置操作。
@@ -2385,14 +2427,14 @@ void list_materials(const nwd::Scene &scene, nwd::Id block) {
 }
 ```
 
-- `selectors.members` 保留重复、空值、父子路径及旧版私有路径表中的原始编号。`target.member` 指向组内选择项。重叠子树共享实例区间，逐项遍历可能多次访问同一实例。检查 `selectors.issues` 和 `fragments.gaps`，尤其是旧版内嵌投影、缺失分区或未提供转换的原生文件。组的完整性只描述显式选择项。
+- `selectors.members` 保留重复、空值、父子路径及旧版私有路径表中的原始编号。`target.member` 指向组内选择项。重叠子树共享实例区间，逐项遍历可能多次访问同一实例。检查 `selectors.issues` 和 `fragments.gaps`，尤其是未绑定的内联形状、缺失分区或未提供转换的原生文件。组的完整性只描述显式选择项。
 - NWF 使用 `saved_materials(project, owner, block)`，启用 `ProjectOptions::index_nwf_paths`。保留目标的 `node` 以区分同一文件的多次引用。可按 `animator_targets` 的约定提供族和点云转换。外观内的材质与资产编号属于保存块，不能用来索引模型表。
-- 默认操作的范围由 `project_root` 或 `model` 与 `partition_path` 表示，两者都缺失时范围未知。`record.plan(options)` 使用调用方指定的运行时选项。位 0 为零时替换默认外观或全部重置。置位时叠加或清除临时层，若同时置位 1，再恢复颜色和透明度，然后依次处理各组。`overlay()` 提供临时层的漫反射色、透明度和多边形模式输入。未知尾对象保留原编号。
+- 默认操作的范围由 `project_root` 或 `model` 与 `partition_path` 表示，两者都缺失时范围未知。`record.plan(options)` 使用调用方指定的运行时选项。位 0 为零时替换默认外观或全部重置。置位时叠加或清除临时层，若同时置位 1，再恢复颜色和透明度，然后依次处理各组。`overlay()` 提供临时层的漫反射色、透明度和多边形模式输入。`tail_object` 和 `tail_type` 保留原编号和类型。普通材质（54）、Protein 资产（182、185）不能充当默认外观，会按无默认值处理。其他无法判断的尾对象返回 `Base::unknown`。
 - `material_edit_pattern(before, after, after_appearance)` 比较 14 个材质值。可将下一节的两种投影分别与片段对照。颜色修改要求结果的环境色和漫反射色相同。只有禁用顶点色且差异限于颜色或透明度才标记相应通道。数值匹配无法证明某视点曾经启用，也无法恢复运行时的原始外观。
 
-- `selectors.members` retains repeats, nulls, overlapping paths and original IDs from private legacy tables. Each target's `member` indexes that group. Shared ranges can visit the same instance more than once. Inspect `selectors.issues` and `fragments.gaps` for incomplete bindings, inline projections, missing partitions or native files without conversions. Group completeness covers explicit selectors only.
+- `selectors.members` retains repeats, nulls, overlapping paths and original IDs from private legacy tables. Each target's `member` indexes that group. Shared ranges can visit the same instance more than once. Inspect `selectors.issues` and `fragments.gaps` for incomplete bindings, unbound inline shapes, missing partitions or native files without conversions. Group completeness covers explicit selectors only.
 - For NWF, enable `ProjectOptions::index_nwf_paths` and call `saved_materials(project, owner, block)`. Keep each target's `node` to distinguish repeated references. Optional family and cloud conversions follow the conventions of `animator_targets`. Material and asset IDs inside a saved appearance refer to the saved block's object graph.
-- The default scope is `project_root` or the pair `model` and `partition_path`. If neither is available the scope is unknown. Pass runtime options to `record.plan(options)`. With bit 0 clear, apply the default appearance or reset all channels. With bit 0 set, apply or clear the temporary layer. If bit 1 is also set, restore color and transparency before processing groups in order. `overlay()` exposes the diffuse, transparency and polygon mode inputs. An unknown tail object retains its original ID.
+- The default scope is `project_root` or the pair `model` and `partition_path`. If neither is available the scope is unknown. Pass runtime options to `record.plan(options)`. With bit 0 clear, apply the default appearance or reset all channels. With bit 0 set, apply or clear the temporary layer. If bit 1 is also set, restore color and transparency before processing groups in order. `overlay()` exposes the diffuse, transparency and polygon mode inputs. `tail_object` and `tail_type` retain the saved ID and type. A material (54) or Protein asset (182, 185) leaves the default empty. Unrecognized tails yield `Base::unknown`.
 - `material_edit_pattern(before, after, after_appearance)` compares 14 components. Test both projections in the next section separately. Color edits require equal resulting ambient and diffuse colors. Channel flags require disabled vertex colors and differences confined to color or transparency. Matching values cannot establish which view was active or recover the original runtime appearance.
 
 ### 片段材质来源 / Fragment material sources

@@ -27,6 +27,8 @@ struct AnimatorTarget {
   // For a symbolic "/" the member is none. Node is none in standalone scenes.
   Id member = none, node = none, model = none, path = none;
   // Model::instances IDs in AnimatorMap::instances, shared across references.
+  // Inline paths list bound shapes in definition order, once per definition.
+  // Use InlineFragmentIndex::order for the runtime order on a direct path.
   Id first = 0, count = 0;
   // When present, model/path/instances belong to this input's merged scene.
   Id family = none, conversion_group = none;
@@ -41,7 +43,8 @@ struct AnimatorGap {
     unverified_path,
     unverified_group,
     unavailable_model,
-    incomplete_cloud
+    incomplete_cloud,
+    unbound_inline_shapes // known instances are still returned
   };
   Reason reason{};
   Id member = none, node = none, conversion_group = none;

@@ -57,8 +57,12 @@ struct AnimatorReader {
     if (!s || model >= s->models.size())
       return gap(g, Reason::unavailable_model, member, node);
     auto &m = s->models[model];
-    if (path >= m.paths.size() || m.missing_partition() || m.inline_projection)
+    if (path >= m.paths.size() || m.missing_partition())
       return gap(g, Reason::unavailable_model, member, node);
+    // Compact slots and spatial aliases are not logical instances. Keep
+    // known shapes even when an unbound definition has no provable subtree.
+    if (reader.incomplete_inline(m))
+      gap(g, Reason::unbound_inline_shapes, member, node);
     auto [it, first] = by_model.try_emplace(&m, pending.size());
     if (first)
       pending.push_back({&m, {}});
