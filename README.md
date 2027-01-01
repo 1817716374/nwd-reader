@@ -1661,11 +1661,83 @@ void inspect_time(const nwd::ProductData& data, nwd::Id block, double seconds) {
 }
 ```
 
-- `tracks()` 包含已加载但未激活的轨道。调用方负责判断激活状态、场景调度、轨道叠加和外层放置。循环和往返使用轨道标志。用 `AnimatorSampleOptions::clock` 指定播放窗口终点及倒放。空轨道或无效轨道没有区间。无法解码的通道可能导致取样为空，无效参数或数值错误可能抛出 `nwd::Error`。
+- `tracks()` 包含已加载但未激活的轨道。可用下方的场景调度查询判断激活状态。选择轨道的临时变换可单独组合。循环和往返使用轨道标志。用 `AnimatorSampleOptions::clock` 指定播放窗口终点及倒放。空轨道或无效轨道没有区间。无法解码的通道可能导致取样为空，无效参数或数值错误可能抛出 `nwd::Error`。
 - 结果沿用文件单位。选择轨道返回矩阵、颜色和透明度，可用 `propagate_center` 为缺失中心的帧沿用首个显式中心。相机在帧间插值位置、朝向和视场高度，其他参数沿用起始帧。剖切面沿法向移动，剖切框插值两个角点。无法一起插值时保留起始剖切集并标记 `clip_held`。
 
-- `tracks()` includes inactive loaded tracks. The caller handles activation, scene scheduling, composition and enclosing placement. Track flags control looping and ping-pong. Set the playback window end and reverse direction with `AnimatorSampleOptions::clock`. Empty or invalid tracks have no interval. Unsupported channels can yield an empty sample. Invalid arguments and numeric errors can throw `nwd::Error`.
+- `tracks()` includes inactive loaded tracks. Use the scene schedule below to select active tracks. Selection transforms can be composed separately. Track flags control looping and ping-pong. Set the playback window end and reverse direction with `AnimatorSampleOptions::clock`. Empty or invalid tracks have no interval. Unsupported channels can yield an empty sample. Invalid arguments and numeric errors can throw `nwd::Error`.
 - Values use saved units. Selection tracks return a matrix, color and transparency. Enable `propagate_center` to supply the first explicit pivot where missing. Cameras interpolate position, orientation and height field while retaining the starting key’s other parameters. Section planes move along their normals and boxes interpolate both corners. Incompatible sections keep the starting set and report `clip_held`.
+
+**场景、脚本和共享目标 / Scenes, scripts and shared targets**
+
+用 `schedule(item)` 查询已加载的场景、文件夹或轨道。场景和文件夹只纳入已激活的轨道。直接指定场景内的一条轨道时，即使该轨道未激活也会被选中。轨道自身的循环和往返与场景的重复设置分别处理。多次取样时可复用时间索引、调度结果、目标映射和重叠报告。
+
+Use `schedule(item)` for a loaded scene, folder or track. Scenes and folders include active tracks. Selecting a track inside a scene directly includes it even when inactive. The scene and each track have independent repeat settings. Reuse the timeline, schedule, target map and overlap report across samples.
+
+```cpp
+#include <nwd/animator.hpp>
+
+struct SceneTracks {
+    nwd::AnimatorMap targets;
+    nwd::AnimatorOverlapReport shared;
+};
+
+SceneTracks inspect_scene(const nwd::Scene& scene, nwd::Id block,
+                          nwd::Id item, double elapsed) {
+    const nwd::AnimatorTimeline timeline(*scene.products, block);
+    auto schedule = timeline.schedule(item);
+    SceneTracks result;
+    result.targets = nwd::animator_targets(scene, block);
+    result.shared = nwd::animator_overlaps(result.targets, schedule);
+    for (const auto& slot : schedule.tracks) {
+        const auto time = slot.at(elapsed);
+        nwd::AnimatorSampleOptions options;
+        options.clock = time.clock;
+        auto sample = timeline.sample(slot.track, time.seconds, options);
+        if (!sample)
+            continue;
+        // slot.track identifies the saved track. time.past_end marks a held endpoint.
+        (void)sample->value;
+    }
+    return result;
+}
+```
+
+- `slot.at(elapsed)` 接受从起点正向经过的非负秒数。空的 `window` 表示没有时长上限，零时长固定在起点。调用方另行处理脚本跳转和 TimeLiner 时间缩放。
+- `animator_play_target` 复用 `SavedItemPathIndex`，根据脚本所在块的命名空间和动作路径查找动画。检查路径状态、重名标志和目标类型后，用返回的块和条目创建调度。`schedule.play(action, current)` 返回起止位置、方向、跳转和结束行为。当前时刻模式需要传入当前位置。未知模式或缺少必需的时间时返回空。
+- `animator_overlaps` 接收同一来源和块的映射及调度结果。每条记录给出两条轨道的 ID、各自目标下标、放置节点和 `targets.instances` 中的公共范围。请检查 `incomplete` 中的轨道。共享目标不代表两条轨道同时改变同一通道，也不能据此确定覆盖顺序。
+
+- `slot.at(elapsed)` takes nonnegative elapsed seconds from a forward start. An absent `window` is unbounded. A zero window stays at the start. Apply script seeks and TimeLiner scaling separately.
+- `animator_play_target` uses a `SavedItemPathIndex` to look up the action path in the script block’s animation namespace. Check the path status, duplicate names and target type before scheduling the returned block and item. `schedule.play(action, current)` reports positions, direction, seek and end behavior. Current-position mode needs a supplied position. Unknown modes and missing required times return no command.
+- Pass the map and schedule from the same source and block to `animator_overlaps`. Each row identifies two tracks, the target index within each group, the placement node and their shared range in `targets.instances`. Check the track IDs in `incomplete`. Shared membership alone cannot establish simultaneous channel changes or override order.
+
+**组合选择轨道变换 / Composing selection transforms**
+
+`AnimatorTransformIndex` 按放置和轨道组合划分片段范围。每个时刻只对每条选择轨道取样一次。结果为保存单位下的临时列主序矩阵，后续轨道从左侧相乘。`spans()` 的 `begin` 和 `size` 指向 `contributors()` 中的来源记录。检查 `incomplete()` 中的目标缺口和 `unsampled` 中的取样失败。`overrides` 分别保留最后写入临时 RGB 和透明度的轨道 ID 及单精度值。轨道 ID 为 `nwd::none` 表示该通道未写入。索引不计算外层放置、永久变换和其他材质层。
+
+`AnimatorTransformIndex` partitions instance ranges by occurrence and contributing tracks. Each selection track is sampled once per time. Temporary matrices are column-major in saved units, with later tracks multiplying on the left. Each span’s `begin` and `size` locate its entries in `contributors()`. Check `incomplete()` for membership gaps and `unsampled` for failed samples. Each row in `overrides` gives the last writer and single-precision value for temporary RGB and transparency independently. A track ID of `nwd::none` means no write. Enclosing placement, permanent transforms and other material layers remain separate.
+
+```cpp
+void inspect_transforms(const nwd::AnimatorTimeline& timeline,
+                        const nwd::AnimatorMap& targets, nwd::Id item,
+                        std::span<const double> times) {
+    const nwd::AnimatorTransformIndex index(targets, timeline.schedule(item));
+    if (!index.incomplete().empty())
+        return; // This example requires complete target membership.
+    for (double seconds : times) {
+        auto values = index.sample(timeline, seconds);
+        for (std::size_t i = 0; i < index.spans().size(); ++i) {
+            const auto& range = index.spans()[i];
+            if (!values.matrices[i])
+                continue;
+            auto ids = std::span(targets.instances).subspan(range.first, range.count);
+            // Use range.node, range.model and range.family to identify the occurrence.
+            (void)ids;
+            (void)*values.matrices[i];
+            (void)values.overrides[i];
+        }
+    }
+}
+```
 
 **旧版区域求值 / Evaluating legacy zones**
 

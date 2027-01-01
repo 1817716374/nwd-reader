@@ -2,7 +2,7 @@
 // retaining insertion order among equal times and the original pivot source.
 AnimatorTimeline::AnimatorTimeline(const ProductData &data, Id block,
                                    uint64_t limit)
-    : saved_(nullptr), version_(data.version) {
+    : block_(block), saved_(nullptr), version_(data.version) {
   using detail::require;
   require(block < data.blocks.size() &&
               data.blocks.size() == data.chunks.size(),
@@ -60,11 +60,13 @@ AnimatorTimeline::AnimatorTimeline(const ProductData &data, Id block,
     if (!std::is_sorted(start, end, earlier))
       std::stable_sort(start, end, earlier);
   }
+  index_groups(rows);
 }
 const AnimatorTimeline::Entry &AnimatorTimeline::entry(Id id) const {
-  detail::require(id < lookup_.size() && lookup_[id] != none,
+  detail::require(id < lookup_.size() && lookup_[id] != none &&
+                      groups_[lookup_[id]].track_index != none,
                   "expected loaded Animator track");
-  return entries_[lookup_[id]];
+  return entries_[groups_[lookup_[id]].track_index];
 }
 std::span<const Id> AnimatorTimeline::frames(Id track) const {
   auto &e = entry(track);

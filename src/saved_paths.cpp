@@ -1,5 +1,6 @@
 #include "internal.hpp"
 #include "nwd/timeliner.hpp"
+#include "nwd/animator.hpp"
 #include <cmath>
 #include <map>
 namespace nwd {
@@ -201,6 +202,17 @@ SavedItemPathIndex::SavedItemPathIndex(const ProductData &products,
   }
   impl_ = std::move(index);
 }
+
+SavedItemPathResult animator_play_target(const SavedItemPathIndex &paths,
+                                          std::string_view owner_chunk,
+                                          const AnimationPlayRecord &action,
+                                          SavedItemPathSemantics semantics) {
+  if (action.animation_path_nulls[1])
+    return {};
+  return paths.resolve(owner_chunk, "LcAnSavedAnimationsElement",
+                       action.animation_path.second, semantics);
+}
+
 SavedItemPathResult SavedItemPathIndex::resolve(
     std::string_view owner_chunk, std::string_view element_name,
     std::string_view path, SavedItemPathSemantics semantics) const {
@@ -1890,17 +1902,19 @@ struct TlEvents {
     return paths->resolve(data.chunks[block].name, path.first, path.second, options.paths);
   }
 
-  // Play and stop use the script engine's animation element directly.
-  // Only play rejects a null second component before the group lookup.
-  SavedItemPathResult animation_path(Id block, const std::string &path,
-                                     bool null_path, bool play) {
-    if (play && null_path)
+  SavedItemPathResult animation_path(Id block, const AnimationPlayRecord &play) {
+    if (play.animation_path_nulls[1])
       return {};
     if (!paths)
       paths.emplace(data, options.playback.max_items);
+    return animator_play_target(*paths, data.chunks[block].name, play, options.paths);
+  }
+  SavedItemPathResult stop_path(Id block, const AnimationPathRecord &stop) {
+    if (!paths)
+      paths.emplace(data, options.playback.max_items);
     return paths->resolve(data.chunks[block].name, "LcAnSavedAnimationsElement",
-                          null_path ? std::string_view{} : std::string_view(path),
-                          options.paths);
+                          stop.item_path_nulls[1] ? std::string_view{} :
+                              std::string_view(stop.item_path.second), options.paths);
   }
 
   void script(Id binding, const SavedItems &saved, const SavedScript &script,
@@ -1944,11 +1958,10 @@ struct TlEvents {
         auto [it, inserted] = action_paths.try_emplace(std::pair{block, id});
         if (inserted) {
           if (auto p = std::get_if<AnimationPlayRecord>(&a->value))
-            it->second = animation_path(block, p->animation_path.second,
-                                        p->animation_path_nulls[1], true);
+            it->second = animation_path(block, *p);
           else if (auto p = std::get_if<AnimationPathRecord>(&a->value))
             it->second = a->kind == K::stop_animation
-                ? animation_path(block, p->item_path.second, p->item_path_nulls[1], false)
+                ? stop_path(block, *p)
                 : resolve(block, p->item_path, p->item_path_nulls);
         }
         row.target = it->second;

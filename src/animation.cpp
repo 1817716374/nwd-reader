@@ -2,7 +2,10 @@
 #include "nwd/animator.hpp"
 #include "rotation.hpp"
 #include "clip_box.hpp"
+#include <limits>
 #include <numbers>
+#include <map>
+#include <tuple>
 #include "matrix4.hpp"
 #include <algorithm>
 
@@ -144,4 +147,5 @@ std::vector<AnimationItemInfo> analyze_animation(const SavedItems &saved,
 
 #include "animator_frame.inc"
 #include "animator_timeline.inc"
+#include "animator_schedule.inc"
 } // namespace nwd

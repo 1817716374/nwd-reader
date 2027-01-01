@@ -104,6 +104,61 @@ struct AnimatorSample {
   // An incompatible pair of section keys holds the earlier set.
   bool clip_held = false;
 };
+// The enclosing scene can repeat independently of a track's own flags.
+struct AnimatorTrackTime {
+  double seconds = 0;
+  AnimatorClock clock;
+  bool past_end = false; // strictly beyond the final leg, value held at end
+};
+struct AnimatorScheduledTrack {
+  Id track = none, scene = none;
+  uint32_t type = 0; // saved track type 36, 37 or 38
+  AnimationGroupFlags scene_flags;
+  // Empty for an unbounded window. A zero window is finite.
+  std::optional<double> window;
+  // Forward elapsed time from rest, before any script seek or time scaling.
+  AnimatorTrackTime at(double elapsed) const;
+};
+struct AnimatorPlay {
+  double start = 0, end = 0;
+  bool seek = false, reverse = false, pause_at_end = false;
+  // Position sent to SetTargetPosition, when the action requests one.
+  std::optional<double> target;
+};
+struct AnimatorSchedule {
+  Id block = none, item = none;
+  AnimationGroupFlags flags;
+  double duration = 0; // finite reference for script positions, in seconds
+  bool infinite = false;
+  std::vector<AnimatorScheduledTrack> tracks;
+  // For a play action already resolved to this item. Supply current position
+  // for start mode 2. Unknown modes and missing positions return no command.
+  std::optional<AnimatorPlay> play(const AnimationPlayRecord &,
+                                   std::optional<double> current = {}) const;
+};
+// Play uses the animation element in the script's namespace even if the
+// stored element label is stale. Retain duplicate and missing path diagnostics.
+SavedItemPathResult animator_play_target(
+    const SavedItemPathIndex &, std::string_view owner_chunk,
+    const AnimationPlayRecord &,
+    SavedItemPathSemantics = SavedItemPathSemantics::require_context);
+
+struct AnimatorOverlap {
+  Id node = none, model = none, family = none;
+  Id first = 0, count = 0;      // intersection in AnimatorMap::instances
+  Id left = none, right = none; // SavedItems track IDs, in scheduled order
+  Id left_target = none, right_target = none; // within respective groups
+};
+struct AnimatorOverlapReport {
+  std::vector<AnimatorOverlap> overlaps;
+  std::vector<Id> incomplete; // selection track IDs with gaps or issues
+};
+// Pass the map for the same source, block and placement. Ranges are compared
+// within one occurrence. Overlap denotes shared targets, not override order.
+AnimatorOverlapReport animator_overlaps(const AnimatorMap &,
+                                        const AnimatorSchedule &,
+                                        SelectionMemberLimits = {});
+
 // Borrow a decoded Animator block. Keep it alive and unchanged. The index
 // stores item IDs, not frame payloads. Concurrent const queries are supported.
 class AnimatorTimeline {
@@ -111,6 +166,16 @@ class AnimatorTimeline {
     Id begin = 0, end = 0, center = none;
     bool valid = true;
   };
+  struct Group {
+    Id id = none, scene = none, track_index = none;
+    Id begin = 0, end = 0;
+    bool valid = false;
+    std::optional<double> duration;
+    double folder_window = 0;
+  };
+  std::vector<Group> groups_;
+  void index_groups(const std::vector<AnimationItemInfo> &);
+  Id block_;
   const SavedItems *saved_;
   uint32_t version_;
   std::vector<Id> lookup_, order_, tracks_;
@@ -121,6 +186,9 @@ public:
   explicit AnimatorTimeline(const ProductData &, Id block,
                             uint64_t max_items = 20000000);
   AnimatorTimeline(const ProductData &&, Id, uint64_t = 20000000) = delete;
+  Id block() const noexcept { return block_; }
+  // Resolve an explicit scene, folder or track by its loaded item ID.
+  AnimatorSchedule schedule(Id item) const;
   // Loaded tracks, including inactive ones. Apply activation separately.
   std::span<const Id> tracks() const noexcept { return tracks_; }
   // Empty and invalid tracks yield no interval. Invalid key times or
@@ -131,5 +199,52 @@ public:
                                            AnimatorClock = {}) const;
   std::optional<AnimatorSample> sample(Id track, double seconds,
                                        AnimatorSampleOptions = {}) const;
+};
+// Disjoint ranges in AnimatorMap::instances. Contributors are in application
+// order and refer to slots in the schedule and targets within each group.
+struct AnimatorContributor {
+  Id slot = none, group = none, target = none;
+};
+struct AnimatorSpan {
+  Id node = none, model = none, family = none;
+  Id first = 0, count = 0;
+  Id begin = 0, size = 0; // subspan of contributors
+};
+struct AnimatorOverride {
+  // Last scheduled writer per channel. Raw temporary values converted
+  // to the state model's float precision. IDs refer to SavedItems.
+  Id color_track = none, transparency_track = none;
+  std::array<float, 3> color{};
+  float transparency = 0;
+};
+struct AnimatorTransforms {
+  // Parallel to spans. An absent value means a contributing sample failed.
+  std::vector<std::optional<std::array<double, 16>>> matrices;
+  // Parallel to matrices. Ignore this row if its matrix is absent.
+  std::vector<AnimatorOverride> overrides;
+  std::vector<Id> unsampled; // saved track IDs
+};
+// Build once per schedule. Retains IDs and timing, no fragment payloads.
+// Supply the same timeline to sample(). The map owns the instance IDs.
+class AnimatorTransformIndex {
+  AnimatorSchedule schedule_;
+  std::vector<AnimatorContributor> contributors_;
+  std::vector<AnimatorSpan> spans_;
+  std::vector<Id> incomplete_;
+
+public:
+  AnimatorTransformIndex(const AnimatorMap &, const AnimatorSchedule &,
+                         SelectionMemberLimits = {});
+  const AnimatorSchedule &schedule() const noexcept { return schedule_; }
+  std::span<const AnimatorSpan> spans() const noexcept { return spans_; }
+  std::span<const AnimatorContributor> contributors() const noexcept {
+    return contributors_;
+  }
+  // If nonempty, only known target contributions are included.
+  std::span<const Id> incomplete() const noexcept { return incomplete_; }
+  // Temporary state-model changes only. No permanent placement, external
+  // appearance layers, simulated rendering or changes to the source.
+  AnimatorTransforms sample(const AnimatorTimeline &, double elapsed,
+                            bool propagate_center = false) const;
 };
 } // namespace nwd
