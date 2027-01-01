@@ -70,6 +70,33 @@ for (const auto &link : project.external_geometry_files) {
 
 `load_project()` shares an RCP reader across references to the same resolved project. Opening an RCP indexes its external scans, subject to its runtime record limit. Search paths, exact path remaps and the per-file voxel limit also apply to these scans. Set `ProjectOptions::max_external_rcp_runtime_records` to zero to disable linked RCP projects, or `load_external_rcs` to false to disable both RCP and RCS loading. For standalone readers, `RcpProjectOptions::max_runtime_records` bounds the number of records before opening external files.
 
+## Navigator regions and point codes
+
+`RcpRegionNavigator` 按 XML 顺序保存区域组和区域，`parent_group` 指向直接父组。用 `occurrences(layer)` 查找引用同一图层的所有区域。图层下标指向 `document().region_layers()`。导航项同时提供非空 ID 和序号时，只有两者一致且默认层身份相符才关联。可分别查看 `by_id`、`by_index` 和 `issues()`。
+
+`RcpRegionNavigator` keeps groups and regions in XML order. Follow `parent_group` to the immediate parent or call `occurrences(layer)` to find every region referencing an entry of `document().region_layers()`. If both a nonempty ID and an index are present, they must agree and match the default or user role. Inspect `by_id`, `by_index` and `issues()` for conflicts.
+
+```cpp
+#include <nwd/rcp_navigation.hpp>
+
+nwd::RcpRegionNavigator::CodeTable region_visibility(
+    const nwd::RcpSelectionIndex& index, nwd::Id saved_view) {
+    nwd::RcpRegionNavigator nav(index.project.project());
+    nwd::RcpSavedViewQuery view(index, saved_view);
+    return nav.codes(view, nwd::RcpViewFallback::project);
+}
+```
+
+| 查询 / Lookup | 默认层 / Default | 用户层 / User layer |
+| --- | --- | --- |
+| `layer_at(index)` | −1 | `RegionArray` 从 0 编号 / zero-based position |
+| `code(n)` | 0 | 第 n 项，含已移除项 / one-based position including removed slots |
+| `RcpSelectionIndex::layers` | 按保存值 / stored value | 按 `Layer/@Index` 查找 / keyed by stored index |
+
+用 `codes()` 取得工程的 128 项表，或传入同一工程的保存视图和回退策略。复用此表查询已解出的七位区域码。61 表示删除，始终不可见。已移除项保留原层 `layer`，可见性取自默认层 `visibility_layer`。超过数组长度的有效用户码按可见处理。只有保存状态缺失且策略为 `project` 时才沿用工程值。冲突状态保持未知。用 `saved_visibility(region, view)` 查询原层的保存状态。组隔离、分类、裁剪和其他点过滤条件需单独处理。
+
+Use `codes()` for the 128 project entries or pass a saved view from the same document and a fallback policy. Reuse this table for decoded seven-bit region codes. Code 61 marks deletion and is always invisible. Removed slots keep their original `layer` and use the default as `visibility_layer`. Valid user codes past the array are visible. Only absent saved flags with the `project` policy inherit project values. Conflicting flags remain unknown. Call `saved_visibility(region, view)` for the original layer’s saved flag. Handle group isolation, classification, clipping and other point filters separately.
+
 ## Assets and comment references
 
 `RcpResourceIndex::assets()` 按文件顺序列出资产。可用 `find_asset()` 按非零 GUID 查询，遇到重复标识返回歧义。每个资产分别保存包围盒、落地平面和连接点。连接点坐标不完整时保留原位置并报告诊断。

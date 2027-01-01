@@ -1,6 +1,7 @@
 #include "internal.hpp"
 #include "utf8.hpp"
 #include "rcp_project_internal.hpp"
+#include "rcp_navigation_internal.hpp"
 #include "rcp_number.hpp"
 #include "guid_text.hpp"
 #include "nwd/rcp_octree.hpp"
@@ -1058,51 +1059,25 @@ struct RcpProjectDocument::Impl {
       }
     if (const auto navigator =
             rcp_child_element(xml, root, "ProjectNavigator")) {
-      // The two navigator trees have identical nesting rules. Only descend
-      // through their own group elements, even for large custom depth limits.
-      auto visit_tree = [&](std::string_view container, std::string_view group,
-                            std::string_view leaf, auto &groups, auto &entries) {
-        const auto tree = rcp_child_element(xml, *navigator, container);
-        if (!tree)
-          return;
-        struct Frame {
-          Id next, group;
-        };
-        const auto all = xml.nodes();
-        std::vector<Frame> stack{{all[*tree].first_child, none}};
-        while (!stack.empty()) {
-          const auto [node, parent] = stack.back();
-          if (node == none) {
-            stack.pop_back();
-            continue;
-          }
-          const auto &item = all[node];
-          stack.back().next = item.next_sibling;
-          if (item.kind != RcpXmlNodeKind::element)
-            continue;
-          auto fill = [&](auto &record) {
-            record.xml_node = node;
-            record.parent_group = parent;
-            record.id = xml.attribute(node, "ID");
-            record.title = xml.attribute(node, "Title");
-            if constexpr (requires { record.visible; }) {
-              record.visible = xml.attribute(node, "Visible");
-              record.isolate_visible = xml.attribute(node, "IsolateVisible");
-            }
-            if constexpr (requires { record.virtual_scan; })
-              record.virtual_scan = xml.attribute(node, "VirtualScan");
-          };
-          if (item.name == group) {
-            auto id = static_cast<Id>(groups.size());
-            fill(groups.emplace_back());
-            stack.push_back({item.first_child, id});
-          } else if (item.name == leaf)
-            fill(entries.emplace_back());
-        }
+      auto visit = [&](std::string_view container, std::string_view group,
+                       std::string_view leaf, auto &groups, auto &entries) {
+        if (auto tree = rcp_child_element(xml, *navigator, container))
+          detail::rcp_visit_tree(
+              xml, *tree, group, leaf,
+              [&](Id node, Id parent) {
+                auto i = static_cast<Id>(groups.size());
+                detail::rcp_navigator_fields(xml, groups.emplace_back(), node,
+                                             parent);
+                return i;
+              },
+              [&](Id node, Id parent) {
+                detail::rcp_navigator_fields(xml, entries.emplace_back(), node,
+                                             parent);
+              });
       };
-      visit_tree("Scans", "ScanGroup", "Scan", scan_groups, scans);
-      visit_tree("States", "StateGroup", "ViewState", navigator_view_groups,
-                 navigator_view_states);
+      visit("Scans", "ScanGroup", "Scan", scan_groups, scans);
+      visit("States", "StateGroup", "ViewState", navigator_view_groups,
+            navigator_view_states);
     }
     if (const auto project = rcp_child_element(xml, root, "Project")) {
       for (const auto node : rcp_child_elements(xml, *project, "ShotInfo")) {

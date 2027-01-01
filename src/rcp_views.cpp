@@ -69,16 +69,9 @@ struct RcpSavedViewQuery::Impl {
     auto v = attr(node, key);
     if (!v && !required)
       return {};
-    if (v && !v->empty()) {
-      auto t = *v;
-      if (t.front() == '+' && t.size() > 1 && t[1] != '-')
-        t.remove_prefix(1);
-      auto end = t.data() + t.size();
-      int32_t n{};
-      auto r = std::from_chars(t.data(), end, n);
-      if (r.ec == std::errc{} && r.ptr == end)
+    if (v)
+      if (auto n = detail::rcp_integer(*v))
         return n;
-    }
     issue(node, "invalid or missing integer " + std::string(key));
     return {};
   }

@@ -32,7 +32,7 @@ add_library(nwd_reader STATIC src/container.cpp src/geometry.cpp src/primitives.
 set_source_files_properties(third_party/tiny-aes/aes.c PROPERTIES COMPILE_DEFINITIONS "CBC=0;CTR=0;AES_init_ctx=nwd_lwa_aes_init;AES_ECB_decrypt=nwd_lwa_aes_decrypt;AES_ECB_encrypt=nwd_lwa_aes_encrypt")
 add_library(nwd::reader ALIAS nwd_reader)
 target_sources(nwd_reader PRIVATE src/search_query.cpp src/search_paths.cpp src/node_overrides.cpp)
-target_sources(nwd_reader PRIVATE src/fbx.cpp src/fbx_decoder.c src/rfa.cpp src/native_paths.cpp src/rcp_geometry.cpp src/rcp_regions.cpp src/rcp_views.cpp src/rcp_classifications.cpp src/rcp_annotations.cpp src/rcp_attachments.cpp src/rcp_registration.cpp src/rcp_resources.cpp)
+target_sources(nwd_reader PRIVATE src/fbx.cpp src/fbx_decoder.c src/rfa.cpp src/native_paths.cpp src/rcp_geometry.cpp src/rcp_regions.cpp src/rcp_views.cpp src/rcp_classifications.cpp src/rcp_annotations.cpp src/rcp_attachments.cpp src/rcp_registration.cpp src/rcp_resources.cpp src/rcp_navigation.cpp)
 install(FILES third_party/ufbx/LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/nwd/licenses RENAME ufbx.txt)
 target_sources(nwd_reader PRIVATE src/path_dictionary.cpp src/grid.cpp src/grid_project.cpp src/redline.cpp src/spatial.cpp src/tagged_transform.cpp)
 target_sources(nwd_reader PRIVATE src/inline_partition.cpp src/inline_model.cpp src/protein_schema.cpp

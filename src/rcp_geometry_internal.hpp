@@ -13,6 +13,15 @@ inline std::optional<uint32_t> layer_number(RcpField v) noexcept {
     return {};
   return result;
 }
+inline std::optional<bool> layer_flag(RcpField f) noexcept {
+  // Layer records are zero-initialized before reading optional attributes.
+  if (!f)
+    return false;
+  auto v = layer_number(f);
+  if (!v)
+    return {};
+  return *v != 0;
+}
 inline SelectionPoint coordinates(const std::array<RcpField, 3> &xyz) {
   return {detail::rcp_number(xyz[0]), detail::rcp_number(xyz[1]),
           detail::rcp_number(xyz[2])};

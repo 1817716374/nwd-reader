@@ -234,15 +234,6 @@ struct Compiler {
     return std::move(program);
   }
 };
-std::optional<bool> flag(RcpField f) {
-  // Layer records are zero-initialized before reading optional attributes.
-  if (!f)
-    return false;
-  auto v = layer_number(f);
-  if (!v)
-    return {};
-  return *v != 0;
-}
 } // namespace
 struct RcpOperationFilter::Impl {
   std::vector<RcpFilterIssue> errors;
@@ -340,11 +331,11 @@ struct RcpRegionQuery::Impl {
           ambiguous_layers = true;
         has_default = true;
         default_layer = i;
-        default_visible = flag(l.visible);
+        default_visible = layer_flag(l.visible);
         continue;
       }
       ++ordinal;
-      auto removed = flag(l.removed);
+      auto removed = layer_flag(l.removed);
       if (removed == true)
         continue;
       auto &e = users.emplace_back();
@@ -352,7 +343,7 @@ struct RcpRegionQuery::Impl {
       e.ordinal = ordinal;
       e.tree = trees[i];
       e.removed = removed;
-      e.visible = flag(l.visible);
+      e.visible = layer_flag(l.visible);
       auto code = layer_number(l.index);
       if (code && *code > 0 && *code < links.size() && *code != 61)
         e.code = static_cast<uint8_t>(*code);
