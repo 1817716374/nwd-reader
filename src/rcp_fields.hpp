@@ -1,5 +1,5 @@
 #pragma once
-#include "nwd/rcp_views.hpp"
+#include "nwd/rcp_annotations.hpp"
 #include "rcp_number.hpp"
 
 namespace nwd::detail {
@@ -47,6 +47,17 @@ struct RcpFields {
       return none;
     }
     return result;
+  }
+  std::optional<RcpSavedTransform> transform(Id i) {
+    Id node = child(i, "tform");
+    if (node == none)
+      return {};
+    try {
+      return rcp_saved_transform(doc, node);
+    } catch (const Error &e) {
+      issue(node, e.what());
+      return {};
+    }
   }
   std::optional<int32_t> integer(Id i, Key name) {
     auto text = field(i, name);

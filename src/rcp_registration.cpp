@@ -34,10 +34,28 @@ Point cross(Point a, Point b) {
 }
 Point unit(Point v) {
   double n = std::hypot(v[0], v[1], v[2]);
-  require(std::isfinite(n) && n > 0, "degenerate RCP box orientation");
+  require(std::isfinite(n) && n > 0, "degenerate RCP frame orientation");
   for (double &c : v)
     c /= n;
   return v;
+}
+std::array<double, 9> frame_rotation(const RcpSavedTransform &t) {
+  std::array<double, 9> out{1, 0, 0, 0, 1, 0, 0, 0, 1};
+  if (t.rotation) {
+    // Reconstruct a right-handed frame from the first two saved columns.
+    const auto &r = *t.rotation;
+    for (double value : r)
+      require(std::isfinite(value), "invalid RCP frame rotation");
+    Point x = unit({r[0], r[3], r[6]}), y = unit({r[1], r[4], r[7]});
+    Point z = unit(cross(x, y));
+    y = unit(cross(z, x));
+    for (unsigned j = 0; j < 3; ++j) {
+      out[3 * j] = x[j];
+      out[3 * j + 1] = y[j];
+      out[3 * j + 2] = z[j];
+    }
+  }
+  return out;
 }
 RcpOrientedBox oriented_box(const RcpSavedTransform &t) {
   RcpOrientedBox b;
@@ -45,19 +63,7 @@ RcpOrientedBox oriented_box(const RcpSavedTransform &t) {
   b.size = t.scale.value_or(Point{1, 1, 1});
   for (double c : b.size)
     require(c >= 0, "negative RCP box size");
-  b.rotation = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-  if (t.rotation) {
-    // Reconstruct a right-handed frame from the first two saved columns.
-    const auto &r = *t.rotation;
-    Point x = unit({r[0], r[3], r[6]}), y = unit({r[1], r[4], r[7]});
-    Point z = unit(cross(x, y));
-    y = unit(cross(z, x));
-    for (unsigned j = 0; j < 3; ++j) {
-      b.rotation[3 * j] = x[j];
-      b.rotation[3 * j + 1] = y[j];
-      b.rotation[3 * j + 2] = z[j];
-    }
-  }
+  b.rotation = frame_rotation(t);
   constexpr unsigned masks[] = {2, 1, 4};
   b.minimum = b.maximum = b.center;
   for (unsigned i = 0; i < 8; ++i) {
@@ -75,6 +81,24 @@ RcpOrientedBox oriented_box(const RcpSavedTransform &t) {
   return b;
 }
 } // namespace
+std::array<double, 16> rcp_placement_matrix(const RcpSavedTransform &t) {
+  const auto r = frame_rotation(t);
+  const auto pos = t.translation.value_or(Point{});
+  auto scale = t.scale.value_or(Point{1, 1, 1});
+  if (std::all_of(scale.begin(), scale.end(),
+                  [](double x) { return std::abs(x - 1) < 1e-5; }))
+    scale = {1, 1, 1};
+  std::array<double, 16> out{};
+  for (unsigned j = 0; j < 3; ++j) {
+    out[12 + j] = pos[j];
+    for (unsigned k = 0; k < 3; ++k)
+      out[4 * k + j] = r[3 * j + k] * scale[k];
+  }
+  out[15] = 1;
+  for (double x : out)
+    require(std::isfinite(x), "invalid RCP placement matrix");
+  return out;
+}
 bool RcpOrientedBox::contains(Point p) const noexcept {
   for (unsigned a = 0; a < 3; ++a) {
     double d = 0;
@@ -92,17 +116,6 @@ struct RcpRegistrationIndex::Impl : detail::RcpFields {
   std::vector<RcpRegistrationGroup> groups;
   std::vector<RcpRegistrationMap> maps;
   std::vector<RcpPairMatchResult> matches;
-  std::optional<RcpSavedTransform> transform(Id i) {
-    Id node = child(i, "tform");
-    if (node == none)
-      return {};
-    try {
-      return rcp_saved_transform(doc, node);
-    } catch (const Error &e) {
-      issue(node, e.what());
-      return {};
-    }
-  }
   RcpScanImport settings(Id i) {
     RcpScanImport s;
     s.xml_node = i;

@@ -10,6 +10,9 @@ struct RcpOrientedBox {
   std::array<RcpSelectionPoint, 8> corners{};
   bool contains(RcpSelectionPoint point) const noexcept;
 };
+// Column-major affine placement for a ShotInfo original transform or an
+// asset frame. For OrientedBoundingBox use RcpRegistrationShot::box instead.
+std::array<double, 16> rcp_placement_matrix(const RcpSavedTransform &);
 struct RcpImportColumn {
   Id xml_node = none;
   std::optional<int32_t> index;

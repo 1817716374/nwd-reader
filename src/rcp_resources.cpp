@@ -1,4 +1,5 @@
 #include "nwd/rcp_resources.hpp"
+#include "nwd/rcp_registration.hpp"
 #include "guid_text.hpp"
 #include "rcp_fields.hpp"
 #include "rcp_guid_link.hpp"
@@ -95,7 +96,8 @@ struct RcpResourceIndex::Impl : detail::RcpFields {
   std::vector<RcpVirtualScan> virtuals;
   std::vector<RcpAttachment> attachments;
   std::vector<Link> navigator;
-  Lookup virtual_ids, attachment_ids;
+  std::vector<RcpAsset> assets;
+  Lookup virtual_ids, attachment_ids, asset_ids;
   RcpImageMember preview, screenshot;
   RcpAnnotationRef identity(Id i, Key key, Lookup &ids, Id index) {
     RcpAnnotationRef r{i, field(i, key), {}};
@@ -159,6 +161,53 @@ struct RcpResourceIndex::Impl : detail::RcpFields {
     a.cloud_id = field(i, "attachment360Id");
     a.cloud_version = field(i, "attachment360Ver");
   }
+  std::optional<RcpSelectionPoint> point(Id node, bool required, Key x, Key y,
+                                         Key z) {
+    if (!required && !field(node, x) && !field(node, y) && !field(node, z))
+      return {};
+    auto a = number(node, x), b = number(node, y), c = number(node, z);
+    if (!a || !b || !c) {
+      issue(node, "incomplete RCP resource vector " + std::string(x));
+      return {};
+    }
+    return RcpSelectionPoint{*a, *b, *c};
+  }
+  RcpAssetFrame frame(Id i, Key key) {
+    RcpAssetFrame f;
+    f.xml_node = child(i, key);
+    if (f.xml_node == none)
+      return f;
+    auto before = issues.size();
+    f.transform = transform(f.xml_node);
+    if (issues.size() != before)
+      return f;
+    try {
+      f.matrix =
+          rcp_placement_matrix(f.transform.value_or(RcpSavedTransform{}));
+    } catch (const Error &e) {
+      issue(f.xml_node, e.what());
+    }
+    return f;
+  }
+  void asset(Id i, Id owner) {
+    take();
+    auto id = static_cast<Id>(assets.size());
+    auto &a = assets.emplace_back();
+    a.xml_node = i;
+    a.collection_node = owner;
+    a.id = identity(i, "AssetId", asset_ids, id);
+    a.name = field(i, "AssetName");
+    a.bounding_box = frame(i, "AssetBoundingBox");
+    if (a.bounding_box.xml_node != none)
+      a.size = point(a.bounding_box.xml_node, true, "sizeX", "sizeY", "sizeZ");
+    a.landing_plane = frame(i, "AssetLandingPlane");
+    each(i, "AssetAttachmentPoints", [&](Id container) {
+      each(container, "T", [&](Id n) {
+        take();
+        a.attachment_points.push_back({n, point(n, true, "x", "y", "z")});
+      });
+    });
+  }
   void panorama(Id i) {
     take();
     auto index = static_cast<Id>(virtuals.size());
@@ -169,19 +218,10 @@ struct RcpResourceIndex::Impl : detail::RcpFields {
     v.cloud_id = field(i, "virtualScan360GUID");
     v.cloud_version = field(i, "virtualScan360GUIDver");
     Id node = v.camera_node = child(i, "camera");
-    auto point = [&](Key x, Key y, Key z) -> std::optional<RcpSelectionPoint> {
-      if (!field(node, x) && !field(node, y) && !field(node, z))
-        return {};
-      auto a = number(node, x), b = number(node, y), c = number(node, z);
-      if (!a || !b || !c) {
-        issue(node, "incomplete virtual camera vector " + std::string(x));
-        return {};
-      }
-      return RcpSelectionPoint{*a, *b, *c};
-    };
-    v.center = point("cameraCenterX", "cameraCenterY", "cameraCenterZ");
-    v.up = point("cameraUpX", "cameraUpY", "cameraUpZ");
-    v.eye = point("cameraEyeX", "cameraEyeY", "cameraEyeZ");
+    v.center =
+        point(node, false, "cameraCenterX", "cameraCenterY", "cameraCenterZ");
+    v.up = point(node, false, "cameraUpX", "cameraUpY", "cameraUpZ");
+    v.eye = point(node, false, "cameraEyeX", "cameraEyeY", "cameraEyeZ");
   }
   void connect() {
     Lookup ids;
@@ -251,6 +291,9 @@ struct RcpResourceIndex::Impl : detail::RcpFields {
         reader(source) {
     auto root = xml.root();
     info(root);
+    each(root, "AssetCollection", [&](Id owner) {
+      each(owner, "AssetInfo", [&](Id n) { asset(n, owner); });
+    });
     images(root);
     auto project = child(root, "Project");
     each(project, "PublishInfo", [&](Id i) { publish(i); });
@@ -278,6 +321,12 @@ RcpResourceIndex::virtual_scans() const noexcept {
 }
 std::span<const RcpAttachment> RcpResourceIndex::attachments() const noexcept {
   return impl_->attachments;
+}
+std::span<const RcpAsset> RcpResourceIndex::assets() const noexcept {
+  return impl_->assets;
+}
+RcpAnnotationLink RcpResourceIndex::find_asset(const Guid &g) const noexcept {
+  return detail::rcp_guid_link(impl_->asset_ids, g);
 }
 RcpAnnotationLink
 RcpResourceIndex::find_attachment(const Guid &g) const noexcept {

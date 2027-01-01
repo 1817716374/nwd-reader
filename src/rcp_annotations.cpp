@@ -15,6 +15,10 @@ using Status = RcpIdentityLinkStatus;
 using Point = RcpSelectionPoint;
 using Field = RcpField;
 using Nodes = std::unordered_map<Key, Id>;
+bool discussion_field(Key name) {
+  return name == "Comment" || name == "CommentId" || name == "ReplyCount" ||
+         name == "HasUnreadItems" || name == "IsResolved";
+}
 Kind kind(Key name) {
   constexpr Key names[] = {
       "alNote",     "alDistance",     "SinglePointMeasurement",
@@ -79,6 +83,11 @@ struct RcpAnnotationIndex::Impl {
   RcpAnnotationDisplay display;
   std::vector<RcpViewIssue> errors;
   std::map<Guid, Id> lookup, shots;
+  using Uses = std::map<Guid, std::vector<RcpAnnotationUse>>;
+  Uses tags, attachments;
+  std::vector<RcpComment> comments;
+  std::vector<RcpCommentField> comment_fields;
+  std::map<Key, Id, std::less<>> comment_ids;
   uint64_t remaining;
   void take() {
     require(remaining != 0, "RCP annotation record limit");
@@ -99,6 +108,9 @@ struct RcpAnnotationIndex::Impl {
     Nodes result;
     children(owner, [&](Id i, Key name) {
       take();
+      // These are repeatable records, collected separately in XML order.
+      if (discussion_field(name))
+        return;
       auto [it, added] = result.emplace(name, i);
       if (!added) {
         issue(i, "duplicate " + std::string(name));
@@ -499,6 +511,112 @@ struct RcpAnnotationIndex::Impl {
         entry.saved_view = {Status::unique, it->second};
     }
   }
+  static std::span<const RcpAnnotationUse> uses(const Uses &table,
+                                                const Guid &id) noexcept {
+    auto it = table.find(id);
+    if (it == table.end())
+      return {};
+    return it->second;
+  }
+  void reverse_links() {
+    auto append = [](Uses &out, Id i, const auto &refs) {
+      for (Id j = 0; j < refs.size(); ++j)
+        if (refs[j].guid)
+          out[*refs[j].guid].push_back({i, j});
+    };
+    for (Id i = 0; i < items.size(); ++i) {
+      append(tags, i, items[i].info.tags);
+      append(attachments, i, items[i].info.attachments);
+    }
+  }
+  RcpAnnotationLink find_comment(Key id) const noexcept {
+    if (id.empty())
+      return {};
+    auto it = comment_ids.find(id);
+    if (it == comment_ids.end())
+      return {Status::no_match};
+    if (it->second == none)
+      return {Status::ambiguous};
+    return {Status::unique, it->second};
+  }
+  void discussion() {
+    // Comment elements do not require a specific parent. Carry the enclosing
+    // measurement through the walk without climbing the tree for each reply.
+    struct Frame {
+      Id next, owner;
+    };
+    const auto all = xml.nodes();
+    std::vector<Frame> stack{{xml.root(), none}};
+    Id next_item = 0;
+    using K = RcpCommentField::Kind;
+    while (!stack.empty()) {
+      auto [i, owner] = stack.back();
+      if (i == none) {
+        stack.pop_back();
+        continue;
+      }
+      const auto &n = all[i];
+      stack.back().next = n.next_sibling;
+      if (n.kind != RcpXmlNodeKind::element)
+        continue;
+      if (next_item < items.size() && items[next_item].xml_node == i) {
+        if (items[next_item].kind != Kind::unknown)
+          owner = next_item;
+        ++next_item;
+      }
+      if (n.first_child != none)
+        stack.push_back({n.first_child, owner});
+      if (n.name == "Comment") {
+        take();
+        Id slot = static_cast<Id>(comments.size());
+        auto &c = comments.emplace_back();
+        c.xml_node = i;
+        c.parent_node = n.parent;
+        c.annotation = owner;
+        c.id = attr(i, "ID");
+        c.user = attr(i, "User");
+        c.user_id = attr(i, "UserId");
+        c.text = attr(i, "CommentText");
+        c.time_created = attr(i, "TimeCreated");
+        c.time_published = attr(i, "TimePublished");
+        c.original_post = integer(i, "IsOriginalPost");
+        c.published = integer(i, "IsPublished");
+        if (c.id && !c.id->empty()) {
+          auto [it, added] = comment_ids.emplace(*c.id, slot);
+          if (!added) {
+            it->second = none;
+            issue(i, "duplicate RCP comment ID");
+          }
+        }
+        continue;
+      }
+      K k;
+      if (n.name == "CommentId")
+        k = K::comment_id;
+      else if (n.name == "HasUnreadItems")
+        k = K::has_unread_items;
+      else if (n.name == "IsResolved")
+        k = K::is_resolved;
+      else if (n.name == "ReplyCount")
+        k = K::reply_count;
+      else
+        continue;
+      take();
+      auto &f = comment_fields.emplace_back();
+      f.xml_node = i;
+      f.parent_node = n.parent;
+      f.annotation = owner;
+      f.kind = k;
+      f.value = attr(i);
+      if (!f.value)
+        issue(i, "missing RCP comment field value");
+      else if (k != K::comment_id)
+        f.integer = integer(i);
+    }
+    for (auto &f : comment_fields)
+      if (f.kind == K::comment_id)
+        f.comment = find_comment(f.value.value_or(""));
+  }
   Impl(const RcpProjectReader &reader, uint64_t limit, uint32_t max_annotations)
       : project(reader), xml(project.project().xml()), remaining(limit) {
     auto records = project.project().shots();
@@ -516,6 +634,8 @@ struct RcpAnnotationIndex::Impl {
                integer(show, "ShowNotes"), integer(show, "ShowTags")};
     children(child(xml.root(), "Measurements"), [&](Id i, Key name) {
       take();
+      if (discussion_field(name))
+        return;
       require(items.size() < max_annotations, "RCP annotation count limit");
       read(i, kind(name));
     });
@@ -523,6 +643,8 @@ struct RcpAnnotationIndex::Impl {
       resolve(a.related_3d);
       resolve(a.related_25d);
     }
+    reverse_links();
+    discussion();
     views();
   }
 };
@@ -548,6 +670,24 @@ RcpAnnotationIndex::navigator_25d() const noexcept {
 }
 RcpAnnotationLink RcpAnnotationIndex::find(const Guid &id) const noexcept {
   return impl_->find(id);
+}
+std::span<const RcpAnnotationUse>
+RcpAnnotationIndex::tag_uses(const Guid &id) const noexcept {
+  return Impl::uses(impl_->tags, id);
+}
+std::span<const RcpAnnotationUse>
+RcpAnnotationIndex::attachment_uses(const Guid &id) const noexcept {
+  return Impl::uses(impl_->attachments, id);
+}
+std::span<const RcpComment> RcpAnnotationIndex::comments() const noexcept {
+  return impl_->comments;
+}
+std::span<const RcpCommentField>
+RcpAnnotationIndex::comment_fields() const noexcept {
+  return impl_->comment_fields;
+}
+RcpAnnotationLink RcpAnnotationIndex::find_comment(Key id) const noexcept {
+  return impl_->find_comment(id);
 }
 const RcpAnnotationVisibility &
 RcpAnnotationIndex::visible_annotations(Id id) const {

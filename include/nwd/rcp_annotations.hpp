@@ -122,6 +122,23 @@ struct RcpNavigatorView25D {
   RcpField id, title;
   RcpAnnotationLink saved_view;
 };
+struct RcpAnnotationUse {
+  Id annotation = none, slot = none; // index in info.tags or info.attachments
+};
+struct RcpComment {
+  Id xml_node = none, parent_node = none, annotation = none;
+  RcpField id, user, user_id, text, time_created, time_published;
+  std::optional<int32_t> original_post, published;
+};
+struct RcpCommentField {
+  enum class Kind { comment_id, has_unread_items, is_resolved, reply_count };
+  Id xml_node = none, parent_node = none, annotation = none;
+  Kind kind = Kind::comment_id;
+  RcpField value;
+  std::optional<int32_t> integer;
+  RcpAnnotationLink
+      comment; // exact CommentId -> comments(), no thread inference
+};
 struct RcpAnnotationDisplay {
   Id xml_node = none;
   std::optional<int32_t> measurements, notes, tags;
@@ -141,6 +158,14 @@ public:
   std::span<const RcpView25D> views_25d() const noexcept;
   std::span<const RcpNavigatorView25D> navigator_25d() const noexcept;
   RcpAnnotationLink find(const RcpAnnotationGuid &) const noexcept;
+  // Per-occurrence lookups, retaining the original slot even on repeated IDs.
+  std::span<const RcpAnnotationUse>
+  tag_uses(const RcpAnnotationGuid &) const noexcept;
+  std::span<const RcpAnnotationUse>
+  attachment_uses(const RcpAnnotationGuid &) const noexcept;
+  std::span<const RcpComment> comments() const noexcept;
+  std::span<const RcpCommentField> comment_fields() const noexcept;
+  RcpAnnotationLink find_comment(std::string_view id) const noexcept;
   const RcpAnnotationVisibility &visible_annotations(Id saved_view) const;
   const RcpAnnotationVisibility &
   visible_annotations(const RcpSavedViewQuery &) const;

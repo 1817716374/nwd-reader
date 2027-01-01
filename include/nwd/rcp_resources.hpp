@@ -35,6 +35,25 @@ struct RcpAttachment {
   RcpField saved_type, source_path, project_path, project_relative_path,
       cloud_id, cloud_version;
 };
+struct RcpAssetFrame {
+  Id xml_node = none;
+  std::optional<RcpSavedTransform> transform;
+  // Columns X and Z are the saved frame directions after scale.
+  std::optional<std::array<double, 16>> matrix;
+};
+struct RcpAssetPoint {
+  Id xml_node = none;
+  std::optional<RcpSelectionPoint> position;
+};
+struct RcpAsset {
+  Id xml_node = none, collection_node = none;
+  RcpAnnotationRef id;
+  RcpField name;
+  RcpAssetFrame bounding_box, landing_plane;
+  std::optional<RcpSelectionPoint>
+      size; // explicit sizeX/Y/Z, separate from tform/S
+  std::vector<RcpAssetPoint> attachment_points;
+};
 enum class RcpImageRole { preview, screenshot };
 struct RcpImageMember {
   enum class Status {
@@ -68,6 +87,8 @@ public:
   std::span<const RcpPublishInfo> publications() const noexcept;
   std::span<const RcpVirtualScan> virtual_scans() const noexcept;
   std::span<const RcpAttachment> attachments() const noexcept;
+  std::span<const RcpAsset> assets() const noexcept;
+  RcpAnnotationLink find_asset(const RcpAnnotationGuid &) const noexcept;
   RcpAnnotationLink find_attachment(const RcpAnnotationGuid &) const noexcept;
   RcpAnnotationLink find_virtual_scan(const RcpAnnotationGuid &) const noexcept;
   RcpAnnotationLink navigator_virtual_scan(Id scan_index) const;

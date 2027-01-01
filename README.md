@@ -217,6 +217,10 @@ Use `RcpSelectionFilter` from `<nwd/rcp_filters.hpp>` for per-scan point and box
 
 Use [`<nwd/rcp_regions.hpp>`](include/nwd/rcp_regions.hpp) to read region assignments, deletion status and their sources in batches by original RCS point index. Check region visibility separately or test points and boxes against a single operation tree. See [point region queries](docs/RCP.md#point-region-queries).
 
+[资产与评论引用](docs/RCP.md#assets-and-comment-references) 可读取资产坐标系、连接点和评论，并按标签或附件 GUID 反查批注。
+
+[Assets and comment references](docs/RCP.md#assets-and-comment-references) expose asset frames, attachment points, comments and annotation lookups by tag or attachment GUID.
+
 [导航扫描与工程资源](docs/RCP.md#navigator-scans-and-project-resources) 可读取多层扫描组、虚拟扫描相机、附件和保存历史，并按需提取预览图与截图。
 
 [Navigator scans and project resources](docs/RCP.md#navigator-scans-and-project-resources) expose nested scan groups, virtual cameras, attachments, save history and on-demand previews and screenshots.

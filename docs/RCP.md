@@ -70,6 +70,40 @@ for (const auto &link : project.external_geometry_files) {
 
 `load_project()` shares an RCP reader across references to the same resolved project. Opening an RCP indexes its external scans, subject to its runtime record limit. Search paths, exact path remaps and the per-file voxel limit also apply to these scans. Set `ProjectOptions::max_external_rcp_runtime_records` to zero to disable linked RCP projects, or `load_external_rcs` to false to disable both RCP and RCS loading. For standalone readers, `RcpProjectOptions::max_runtime_records` bounds the number of records before opening external files.
 
+## Assets and comment references
+
+`RcpResourceIndex::assets()` 按文件顺序列出资产。可用 `find_asset()` 按非零 GUID 查询，遇到重复标识返回歧义。每个资产分别保存包围盒、落地平面和连接点。连接点坐标不完整时保留原位置并报告诊断。
+
+`RcpResourceIndex::assets()` returns assets in document order. `find_asset()` matches a nonzero GUID and flags duplicate IDs. Each asset keeps its bounding box, landing plane and attachment points separate. Incomplete points retain their slots with a diagnostic.
+
+```cpp
+#include <nwd/rcp_resources.hpp>
+#include <nwd/rcp_registration.hpp>
+
+std::vector<nwd::Id> notes_using_attachment(
+    const nwd::RcpAnnotationIndex& index, const nwd::RcpAnnotationGuid& id) {
+    std::vector<nwd::Id> result;
+    for (auto use : index.attachment_uses(id))
+        result.push_back(use.annotation);
+    return result;
+}
+
+std::optional<std::array<double, 16>> shot_placement(
+    const nwd::RcpRegistrationShot& shot) {
+    if (!shot.transform)
+        return std::nullopt;
+    return nwd::rcp_placement_matrix(*shot.transform);
+}
+```
+
+- `rcp_placement_matrix()` 读取扫描原始放置和资产坐标系，返回列主序矩阵，平移位于 12 至 14。先将旋转正交化，再按局部轴缩放。三轴与 1 的差都小于 `1e-5` 时按单位缩放计算。退化旋转会抛出 `nwd::Error`。资产的 `size` 来自独立尺寸属性。扫描包围盒请直接使用 `shot.box`。
+- `tag_uses()` 和 `attachment_uses()` 返回引用该 GUID 的批注序号及其在对应引用列表中的位置。重复引用分别返回，标签和附件分别查找。
+- `comments()` 和 `comment_fields()` 保留原始父节点。仅当记录位于已知批注之下时，`annotation` 才指向该批注。`CommentId` 与 `Comment/@ID` 按非空文本精确匹配。回复数、已读和解决状态按所在节点保留，接口不推断回复关系。
+
+- `rcp_placement_matrix()` converts original shot placements and asset frames to column-major matrices with translation in elements 12 through 14. It orthonormalizes the rotation and scales local axes. Scale is treated as identity when all three values differ from one by less than `1e-5`. Degenerate rotation throws `nwd::Error`. Asset `size` comes from independent attributes. Use `shot.box` for oriented scan bounds.
+- `tag_uses()` and `attachment_uses()` return each referring annotation index and the slot in its reference list. Repeated uses remain distinct. Tags and attachments have separate lookups.
+- `comments()` and `comment_fields()` retain the XML parent. Only descendants of known annotations receive an `annotation` index. `CommentId` matches nonempty `Comment/@ID` text exactly. Reply counts, unread flags and resolution flags retain their own locations. Reply relationships are left unspecified.
+
 ## Navigator scans and project resources
 
 `RcpProjectDocument::scans()` 按 XML 顺序包含多层 `ScanGroup` 内的扫描。沿 `parent_group` 回溯 `scan_groups()`，直至 `nwd::none`。扫描组保存导航树的标题、可见性和隔离值，与配准组分别编号。扫描序号只在当前文档内有效。含有嵌套组的文件请按 ID 重新定位扫描。
