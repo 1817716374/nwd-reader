@@ -1404,6 +1404,35 @@ The following functions in `<nwd/primitives.hpp>` take original values in geomet
 
 Raw float palettes can merge positive and negative zeros while keeping the first sign. This can affect archive checksums. XYZ replay at nonzero precision still needs verification against real files.
 
+**跨文件查找片段来源 / Tracing fragments across files**
+
+给定来源模型和目标模型中的文件分区路径，`match_fragment_sources` 按相对层级、保存的几何校验值、图元类型、变换及几何内容查找候选。下例在两侧使用模型 0。分区路径指向类型 32，根路径为 0，嵌套文件分区需要单独查询。两侧均需载入层级和完整属性页。读取时设置 `Options::products = true` 可同时核对已解析的非零节点 GUID。
+
+Given a source model and a file partition path in the target model, `match_fragment_sources` compares relative hierarchy, saved geometry keys, primitive classification, transforms and geometry. The example uses model 0 in both scenes. Pass a type 32 path (0 for the root) and query nested file partitions separately. Load hierarchy and complete property pages on both sides. Set `Options::products = true` when reading both scenes to check resolved nonzero node GUIDs as well.
+
+```cpp
+#include <nwd/fragment_sources.hpp>
+#include <iostream>
+
+void trace(const nwd::Scene &source, const nwd::Scene &target,
+           nwd::Id partition) {
+  auto links = nwd::match_fragment_sources(source, 0, target, 0, partition);
+  for (nwd::Id i = 0; i < links.rows.size(); ++i) {
+    if (links.rows[i].status == nwd::FragmentSourceRow::Status::unique)
+      std::cout << i << " -> " << links.find(i).front().instance << '\n';
+  }
+}
+```
+
+- `rows` 与目标 `Model::instances` 对齐，`find(i)` 借用结果对象中的候选列表，`source_counts` 记录每个来源实例被引用的次数。只有双向各一个候选才标记为 `unique`。文件版本变化后，唯一候选也不能证明构件身份。\
+  `rows` follows the target instance table. `find(i)` borrows candidates from the result and `source_counts` counts matches per source instance. A `unique` result requires one candidate in each direction. It cannot prove identity across revisions.
+- `exporter_ids(model, path)` 返回当前节点的导出器标识及属性位置。查询逐级比较分区根以下的正值标识，保留重复次数。冲突计入 `rejected_identity`。\
+  `exporter_ids(model, path)` returns direct exporter IDs and attribute locations. The matcher compares positive IDs with multiplicity at each level below the partition roots. `rejected_identity` counts conflicting candidates.
+- `placement` 将来源片段矩阵映射到目标的保存坐标系，不应用 NWF 覆盖或额外单位换算。可用 `exact_matrix` 禁用浮点容差。仅普通材质提供 `same_material`，启用 `require_same_material` 会排除材质未知或不同的候选。\
+  `placement` maps source run matrices into the saved target frame without NWF overrides or additional unit scaling. Use `exact_matrix` to disable roundoff tolerance. Only plain materials report `same_material`. Enabling `require_same_material` excludes unknown and unequal materials.
+- 支持分离片段流中的类型 94–96、103–105，部分压缩组合可能无匹配。默认要求来源校验值能直接重算。对保留历史校验值的文件，可显式设置 `policy = nwd::NormalSourcePolicy::include_retained` 并检查 `direct_match`。查询不会改写场景。\
+  The matcher covers types 94–96 and 103–105 in separate fragment streams. Some compression combinations may yield no matches. Source keys must recompute directly by default. For retained historical keys, opt into `policy = nwd::NormalSourcePolicy::include_retained` and inspect `direct_match`. Both scenes remain unchanged.
+
 **第三方缓存几何 / Third-party cache geometry**
 
 对于带零目录指针、64 KiB 分页标记和三个缓存块的 `lizlib` 448 文件，读取器可直接解码坐标表、压缩条带长度和索引。文件未保存压缩设置时，`Model::geometry_compression` 仍为空。缺少分区或逻辑层级时，请检查 `Scene::warnings`，保留实例中的原始路径 ID，仅在 `Model::paths` 非空时构造 `ModelIndex`。

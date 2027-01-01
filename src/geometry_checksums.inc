@@ -288,14 +288,9 @@ bool finite_frame(const GeometryReference &ref) {
       return false;
   return std::isfinite(ref.tolerance);
 }
-bool normal_pair(const Geometry &a, const Geometry &b, Channels left_channels,
-                 const std::optional<GeometryCompression> &compression,
-                 const Options &opts, unsigned pass_limit, unsigned &passes,
-                 uint64_t &limit) {
-  auto right_channels = normal_page(b, true);
-  if (!right_channels.normal ||
-      bool(left_channels.color) != bool(right_channels.color) ||
-      bool(left_channels.uv) != bool(right_channels.uv))
+bool same_strips(const Geometry &a, const Geometry &b, uint64_t &limit) {
+  if (a.strip_encoding.lengths == StripEncoding::Lengths::absent ||
+      b.strip_encoding.lengths == StripEncoding::Lengths::absent)
     return false;
   auto n = a.coordinate_indices.size();
   if (n != b.coordinate_indices.size() ||
@@ -321,6 +316,24 @@ bool normal_pair(const Geometry &a, const Geometry &b, Channels left_channels,
         return false;
     }
   }
+  return true;
+}
+bool normal_pair(const Geometry &a, const Geometry &b, Channels left_channels,
+                 const std::optional<GeometryCompression> &compression,
+                 const Options &opts, unsigned pass_limit, unsigned &passes,
+                 uint64_t &limit) {
+  auto right_channels = normal_page(b, true);
+  if (!right_channels.normal ||
+      bool(left_channels.color) != bool(right_channels.color) ||
+      bool(left_channels.uv) != bool(right_channels.uv))
+    return false;
+  if (!same_strips(a, b, limit))
+    return false;
+  auto n = a.coordinate_indices.size();
+  auto charge = [&](size_t count) {
+    require(count <= limit, "normal source comparison limit");
+    limit -= count;
+  };
   if (auto &packed = a.coordinate_quantization) {
     if (!compression || !packed->finite ||
         packed->saved_precision != compression->coordinate_precision)

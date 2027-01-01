@@ -7,6 +7,7 @@
 #include "studio_points.hpp"
 #include "dwfx_cache.hpp"
 #include "matrix4.hpp"
+#include <nwd/fragment_sources.hpp>
 #include "nwd/rcs_spatial.hpp"
 #include "cloud_paths.hpp"
 #include "rfa_paths.hpp"
@@ -4781,6 +4782,32 @@ std::optional<Matrix> detail::rfa_file_frame(const Model &m, Id path) {
   if (!file || file->type != 39)
     return {};
   return multiply(attribute_matrix(base_attribute(m)), attribute_matrix(file));
+}
+Matrix fragment_partition_placement(const Model &target, Id partition,
+                                    const Model &source, uint64_t max_paths) {
+  detail::require(
+      !target.missing_partition() && !source.missing_partition() &&
+          partition < target.paths.size() && target.paths.size() <= max_paths &&
+          path_object(target, partition).type == 32 && !source.paths.empty() &&
+          path_object(source, 0).type == 32,
+      "invalid fragment partition");
+  for (Id path = partition; path != none;) {
+    Id parent = target.paths[path].parent;
+    detail::require(path ? parent < path : parent == none,
+                    "invalid fragment partition ancestry");
+    path = parent;
+  }
+  PathFrames frames;
+  auto dst = cached_path_frame(target, 0, partition, frames, max_paths);
+  auto src = model_base_matrix(source);
+  (void)inverse(dst);
+  auto inv = inverse(src);
+  if (src == dst)
+    return identity();
+  auto placement = multiply(dst, inv);
+  for (double v : placement)
+    detail::require(std::isfinite(v), "nonfinite fragment placement");
+  return placement;
 }
 Matrix model_base_matrix(const Model &m) {
   detail::require(!m.missing_partition(), "missing model base partition");
