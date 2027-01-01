@@ -1702,11 +1702,11 @@ SceneTracks inspect_scene(const nwd::Scene& scene, nwd::Id block,
 }
 ```
 
-- `slot.at(elapsed)` 接受从起点正向经过的非负秒数。空的 `window` 表示没有时长上限，零时长固定在起点。调用方另行处理脚本跳转和 TimeLiner 时间缩放。
+- `slot.at(elapsed)` 接受从起点正向经过的非负秒数。空的 `window` 表示没有时长上限，零时长固定在起点。脚本跳转需另行处理。TimeLiner 任务取样见下文。
 - `animator_play_target` 复用 `SavedItemPathIndex`，根据脚本所在块的命名空间和动作路径查找动画。检查路径状态、重名标志和目标类型后，用返回的块和条目创建调度。`schedule.play(action, current)` 返回起止位置、方向、跳转和结束行为。当前时刻模式需要传入当前位置。未知模式或缺少必需的时间时返回空。
 - `animator_overlaps` 接收同一来源和块的映射及调度结果。每条记录给出两条轨道的 ID、各自目标下标、放置节点和 `targets.instances` 中的公共范围。请检查 `incomplete` 中的轨道。共享目标不代表两条轨道同时改变同一通道，也不能据此确定覆盖顺序。
 
-- `slot.at(elapsed)` takes nonnegative elapsed seconds from a forward start. An absent `window` is unbounded. A zero window stays at the start. Apply script seeks and TimeLiner scaling separately.
+- `slot.at(elapsed)` takes nonnegative elapsed seconds from a forward start. An absent `window` is unbounded. A zero window stays at the start. Handle script seeks separately. See below for TimeLiner tasks.
 - `animator_play_target` uses a `SavedItemPathIndex` to look up the action path in the script block’s animation namespace. Check the path status, duplicate names and target type before scheduling the returned block and item. `schedule.play(action, current)` reports positions, direction, seek and end behavior. Current-position mode needs a supplied position. Unknown modes and missing required times return no command.
 - Pass the map and schedule from the same source and block to `animator_overlaps`. Each row identifies two tracks, the target index within each group, the placement node and their shared range in `targets.instances`. Check the track IDs in `incomplete`. Shared membership alone cannot establish simultaneous channel changes or override order.
 
@@ -1738,6 +1738,42 @@ void inspect_transforms(const nwd::AnimatorTimeline& timeline,
     }
 }
 ```
+
+**按施工任务取样 / Sampling TimeLiner tasks**
+
+用同一份 `ProductData` 构建 `timeliner_events` 和 `AnimatorTimeline`。每个直接动画事件保留独立的任务、绑定和起点。同一目标可以共享调度与片段索引。多次取样时可预先按目标分组并缓存 `plan.task(report, i)`。传入从 `report.playback.start` 开始经过的仿真秒数。任务按保存设置缩放到工期、从起点播放或对齐终点。超出仿真范围、尚未开始、已过最后一段或没有活动轨道时，返回空值。
+
+Build `timeliner_events` and `AnimatorTimeline` from the same unchanged `ProductData`. Direct events retain separate task IDs, bindings and offsets. Reuse one schedule and transform index per target. For repeated queries, group events by target and cache `plan.task(report, i)`. Supply simulation seconds since `report.playback.start`. The saved mode stretches playback to the task duration, starts it at the task start or aligns its end. An empty result indicates a time outside the simulation or activation window, or no active tracks.
+
+```cpp
+#include <nwd/animator.hpp>
+
+void sample_tasks(const nwd::TimeLinerEventReport& report,
+                  const nwd::AnimatorTimeline& timeline,
+                  const nwd::AnimatorTransformIndex& index,
+                  double seconds) {
+    const auto& plan = index.schedule();
+    for (nwd::Id i = 0; i < report.events.size(); ++i) {
+        const auto& e = report.events[i];
+        if (e.kind != nwd::TimeLinerEventKind::animator || e.action != nwd::none)
+            continue;
+        const auto& target = report.bindings.at(e.binding).target;
+        if (target.block != plan.block || target.item != plan.item)
+            continue;
+        const auto task = plan.task(report, i);
+        if (auto state = index.sample_task(timeline, task, seconds)) {
+            // Keep task.node and task.event with these per-span results.
+            (void)state->matrices;
+            (void)state->overrides;
+            (void)state->unsampled;
+        }
+    }
+}
+```
+
+`task.at(seconds)` 返回对应轨道共用的 `seconds` 和 `clock`。将两者一起交给 `timeline.interval`，或将时钟写入 `AnimatorSampleOptions::clock` 后调用 `timeline.sample`，也可读取相机轨道。时间缩放作用于关键帧时间，保留原始记录。直接循环轨道没有有限窗口，原时长为零或工期为负时也不缩放。脚本动作和并发事件间的覆盖顺序需另行处理。
+
+`task.at(seconds)` supplies the shared track time. Pass its `seconds` and `clock` together to `timeline.interval`, or set `AnimatorSampleOptions::clock` for `timeline.sample`, including camera tracks. Scaling maps timestamps without modifying saved keys. Unbounded direct looping tracks, zero source durations and negative task spans skip scaling. Script actions and precedence across concurrent events are separate.
 
 **旧版区域求值 / Evaluating legacy zones**
 

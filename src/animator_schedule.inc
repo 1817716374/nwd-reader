@@ -72,6 +72,8 @@ AnimatorSchedule AnimatorTimeline::schedule(Id id) const {
   AnimatorSchedule out;
   out.block = block_;
   out.item = id;
+  out.type = target.type;
+  out.scene = g.scene;
   out.flags = *target.animator_flags();
   out.duration = target.type == 35 ? g.folder_window : *g.duration;
   out.infinite = target.type == 32 && target.infinite;
@@ -331,6 +333,13 @@ AnimatorTransformIndex::AnimatorTransformIndex(const AnimatorMap &map,
 AnimatorTransforms
 AnimatorTransformIndex::sample(const AnimatorTimeline &timeline, double elapsed,
                                bool propagate_center) const {
+  return sample_impl(timeline, elapsed, propagate_center, nullptr);
+}
+
+AnimatorTransforms
+AnimatorTransformIndex::sample_impl(const AnimatorTimeline &timeline,
+                                    double elapsed, bool propagate_center,
+                                    const AnimatorTrackTime *shared) const {
   using namespace detail::matrix4;
   detail::require(timeline.block() == schedule_.block &&
                       std::isfinite(elapsed) && elapsed >= 0,
@@ -350,7 +359,7 @@ AnimatorTransformIndex::sample(const AnimatorTimeline &timeline, double elapsed,
     auto &slot = schedule_.tracks[i];
     if (slot.type != 37)
       continue;
-    auto time = slot.at(elapsed);
+    auto time = shared ? *shared : slot.at(elapsed);
     options.clock = time.clock;
     auto v = timeline.sample(slot.track, time.seconds, options);
     if (v) {

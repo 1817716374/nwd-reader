@@ -148,4 +148,5 @@ std::vector<AnimationItemInfo> analyze_animation(const SavedItems &saved,
 #include "animator_frame.inc"
 #include "animator_timeline.inc"
 #include "animator_schedule.inc"
+#include "animator_timeliner.inc"
 } // namespace nwd

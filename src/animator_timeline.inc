@@ -83,9 +83,27 @@ AnimatorTimeline::interval(Id track, double seconds,
                                            *clock.end_time >= 0)),
                   "invalid Animator time");
   auto &items = saved_->items;
-  auto time = [&](Id i) { return items[i].keyframe->time; };
+  double factor = 1;
+  if (clock.scale) {
+    auto [source, target] = *clock.scale;
+    detail::require(std::isfinite(source) && source > 0 &&
+                        std::isfinite(target) && target >= 0,
+                    "invalid Animator time scale");
+    factor = target / source;
+    detail::require(std::isfinite(factor) && (target == 0 || factor > 0),
+                    "Animator scale out of range");
+  }
+  // AdjustDuration assigns the endpoint exactly. Transform the searched
+  // keys, not the query, to preserve ties and positive repeat boundaries.
+  auto time = [&](Id i) {
+    double t = items[i].keyframe->time;
+    if (!clock.scale)
+      return t;
+    return t == clock.scale->source ? clock.scale->target : t * factor;
+  };
   auto flags = *items[track].animator_flags();
   auto last = time(keys.back());
+  detail::require(std::isfinite(last), "Animator timestamp overflow");
   AnimatorInterval out{track, keys.front(), keys.front()};
   // SetCurrentTime selects slot zero when the last timestamp is zero,
   // including a list of coincident zero-time keys.

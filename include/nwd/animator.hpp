@@ -1,6 +1,7 @@
 #pragma once
 #include <nwd/rfa_conversion.hpp>
 #include <nwd/search.hpp>
+#include <nwd/timeliner.hpp>
 
 namespace nwd {
 // Supply a previously computed conversion (also available on material and
@@ -78,11 +79,17 @@ AnimatorMap animator_targets(const Project &, Id owner, Id block,
                              const SelectionSearchOptions & = {},
                              std::span<const AnimatorFamily> = {});
 
+struct AnimatorTimeScale {
+  double source = 0, target = 0; // positive source, nonnegative target
+};
 struct AnimatorClock {
   // Elapsed seconds on one track, before repeat and ping-pong mapping.
   // Set end_time for a finite enclosing playback window. No scene scheduling.
   std::optional<double> end_time;
   bool reverse = false;
+  // Scale key timestamps before repeat mapping. Queries, end_time and
+  // returned local_time are in the destination domain.
+  std::optional<AnimatorTimeScale> scale = {};
 };
 struct AnimatorInterval {
   Id track = none, left = none, right = none; // original SavedItems IDs
@@ -125,12 +132,33 @@ struct AnimatorPlay {
   // Position sent to SetTargetPosition, when the action requests one.
   std::optional<double> target;
 };
+// A single direct TimeLiner event. IDs refer to the supplied event report
+// and its ProductData. No references to the report or track payloads.
+struct AnimatorTask {
+  Id event = none, binding = none, window = none, node = none, task = none;
+  Id block = none, item = none, scene = none;
+  TimeLinerAnimationBehavior behavior{};
+  int64_t start_offset = 0, end_offset = 0, span_seconds = 0;
+  double offset_seconds = 0, duration = 0; // event start and original duration
+  AnimationGroupFlags scene_flags;
+  bool empty = false;
+  std::optional<double> leg_seconds; // adjusted window, absent if unbounded
+  std::optional<AnimatorTimeScale> scale; // only if adjustment was applicable
+  // Seconds relative to playback.start. No value outside the simulation,
+  // before activation, after the final leg or for an empty schedule.
+  std::optional<AnimatorTrackTime> at(double simulation_seconds) const;
+};
 struct AnimatorSchedule {
   Id block = none, item = none;
   AnimationGroupFlags flags;
   double duration = 0; // finite reference for script positions, in seconds
   bool infinite = false;
   std::vector<AnimatorScheduledTrack> tracks;
+  Id scene = none;
+  uint32_t type = 0;
+  // Supply the report from the same unchanged document and an animator
+  // event with no script action targeting this scene or track.
+  AnimatorTask task(const TimeLinerEventReport &, Id event) const;
   // For a play action already resolved to this item. Supply current position
   // for start mode 2. Unknown modes and missing positions return no command.
   std::optional<AnimatorPlay> play(const AnimationPlayRecord &,
@@ -231,6 +259,9 @@ class AnimatorTransformIndex {
   std::vector<AnimatorContributor> contributors_;
   std::vector<AnimatorSpan> spans_;
   std::vector<Id> incomplete_;
+  AnimatorTransforms sample_impl(const AnimatorTimeline &, double elapsed,
+                                 bool propagate_center,
+                                 const AnimatorTrackTime *shared) const;
 
 public:
   AnimatorTransformIndex(const AnimatorMap &, const AnimatorSchedule &,
@@ -244,6 +275,11 @@ public:
   std::span<const Id> incomplete() const noexcept { return incomplete_; }
   // Temporary state-model changes only. No permanent placement, external
   // appearance layers, simulated rendering or changes to the source.
+  // Reuse the target spans across events for this schedule. Each result
+  // describes one event in isolation, with no mixing of concurrent events.
+  std::optional<AnimatorTransforms>
+  sample_task(const AnimatorTimeline &, const AnimatorTask &,
+              double simulation_seconds, bool propagate_center = false) const;
   AnimatorTransforms sample(const AnimatorTimeline &, double elapsed,
                             bool propagate_center = false) const;
 };
