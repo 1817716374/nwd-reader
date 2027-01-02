@@ -1,6 +1,7 @@
 #include "internal.hpp"
 #include "spatial_rules.hpp"
 #include "guid_store.hpp"
+#include "light_block.hpp"
 #include "nwc_companion.hpp"
 #include "xref_string.hpp"
 #include <nwd/sheet.hpp>
@@ -2042,31 +2043,11 @@ std::optional<std::array<double, 3>> SavedLight::direction() const noexcept {
 
 SavedLightIndex::SavedLightIndex(const Scene &scene, Id block) {
   using detail::require;
-  require(scene.products && block < scene.products->blocks.size() &&
-              block < scene.products->chunks.size(),
-          "saved light block missing");
-  const auto &b = scene.products->blocks[block];
-  const auto *saved = std::get_if<SavedItems>(&b.value);
-  const std::string_view name = scene.products->chunks[block].name;
-  const auto split = name.rfind('\\');
-  const auto prefix =
-      split == name.npos ? std::string_view{} : name.substr(0, split);
-  require(saved && b.status == ProductStatus::decoded &&
-              name.substr(split == name.npos ? 0 : split + 1) ==
-                  "LcOpLightsElement",
-          "expected decoded saved light block");
-  require(scene.models.size() < none && saved->items.size() < none,
-          "light index limit");
+  require(bool(scene.products), "saved light block missing");
+  const auto source = detail::light_block(*scene.products, block, &scene);
+  const auto *saved = &source.saved;
   entries_.resize(saved->items.size());
-  for (Id i = 0; i < scene.models.size(); ++i) {
-    if (scene.models[i].name != prefix)
-      continue;
-    if (model_ != none) {
-      model_ = none;
-      return;
-    }
-    model_ = i;
-  }
+  model_ = source.model;
   if (model_ == none)
     return;
   using Guid = std::array<uint8_t, 16>;

@@ -3993,6 +3993,48 @@ void inspect_light(const nwd::ObjectGraph &graph, nwd::Id asset_id,
 
 Pass the graph-local ID of a type 185 object as `asset_id`. URI candidate slots index `asset.files` directly. Names and paths refer to graph strings. The `embedded` index refers to the original graph's `embedded_files`, avoiding a payload copy. Photometric parameters retain stored values and unit codes. Inspect `asset.values` for additional fields and `invalid_parameters` for recognized parameters with incompatible types or counts.
 
+#### 灯光标识与引用坐标 / Light identifiers and placement
+
+用 `<nwd/light.hpp>` 中的 `LightLinkIndex` 查询单个已解码的 `LcOpLightsElement`。传入 `ProductData` 可直接查询 NWF 保存项。传入 `Scene` 时，只有唯一同名模型参与查询。索引按需构建，返回的范围依赖索引的生命周期。
+
+- `find(guid)` 按 Windows 字节序查询非零 GUID。`items` 是保存项自身标识命中的项号，`saved_assets` 是按资产标识命中的项号，`model_assets` 是按资产标识命中的模型光源引用。保留全部命中，不按类型过滤。保存项和资产的 GUID 可能不同。
+- `saved_asset(item)` 和 `model_asset(ref)` 返回各自图中的资产对象号、状态和可用标识。版本 411–442 读取类型 182 的 GUID，443 起读取类型 185 单个光度根的 `uuids.VersionGUID`。多根、无效或缺失标识不会自动匹配。损坏的引用、无法解析的 JSON 或超出记录上限会抛出 `nwd::Error`。
+- `duplicates(item)` 按 2026 版追加灯光时的内容规则比较对象类型、随眼标志、投影阴影标志及数值字段。开关、资产和保存项的独立位置与目标点不参与比较。可比较的项包含自身。结果仅用于核对重复内容，不能据此合并实例。
+- `ProjectLightPlacement` 借用工程，按 `project_light_scopes()` 中的节点与块号读取顶层灯光。点光源提供位置，平行光提供方向，聚光灯和光度网灯提供两者。没有基准变换时保留对象字段。发生变换时按内到外的顺序变换保存的位置和目标点，再计算方向。退化方向留空。坐标使用根工程单位，乘以 `meters_per_unit()` 可转为米。
+
+Build `LightLinkIndex` from `<nwd/light.hpp>` for one decoded `LcOpLightsElement`. Pass `ProductData` for saved items alone, including NWF. With a `Scene`, only a unique model in the block namespace contributes model results. Construct the index on demand and keep it alive while using the returned spans.
+
+- `find(guid)` accepts a nonzero GUID in Windows byte order. `items` matches saved item IDs, `saved_assets` lists items whose assets match, and `model_assets` lists model light references with matching assets. The lookup retains all matches across light types. An item and its asset can have different GUIDs.
+- `saved_asset(item)` and `model_asset(ref)` report the graph-local asset object, status and available GUID. Versions 411–442 use the type 182 GUID. From version 443, type 185 uses `uuids.VersionGUID` on a single photometric root. Ambiguous roots and missing or invalid identifiers give no GUID matches. Broken references, asset JSON parsing errors and record limits throw `nwd::Error`.
+- `duplicates(item)` compares object type, eye and cast-shadow flags and numerical properties using the 2026 light append rule. It excludes the on/off state, asset and separate saved handles. Comparable items include themselves. Keep occurrences distinct even when their contents match.
+- `ProjectLightPlacement` borrows the project. Use node and block IDs from `project_light_scopes()` for top-level lights. Point lights provide position, distant lights provide direction, and spot and web lights provide both. Without a base change the stored object fields remain intact. Each base change transforms the handles from the inner reference outward. The final handles determine direction unless degenerate. Multiply positions in root units by `meters_per_unit()` for meters.
+
+```cpp
+#include <nwd/light.hpp>
+
+void inspect_lights(const nwd::Scene &scene, nwd::Id block, nwd::Id item) {
+    const auto &saved = std::get<nwd::SavedItems>(
+        scene.products->blocks.at(block).value);
+    nwd::LightLinkIndex links(scene, block);
+    auto by_item = links.find(saved.items.at(item).guid);
+    auto duplicates = links.duplicates(item);
+    if (const auto &asset = links.saved_asset(item); asset.guid) {
+        auto by_asset = links.find(*asset.guid);
+        for (auto ref : by_asset.model_assets) {
+            const auto &model = scene.models.at(links.model());
+            const auto &light = nwd::resolve_object(model, ref);
+            // Inspect light.type, ref.graph and ref.object here.
+        }
+    }
+}
+
+nwd::PlacedLight placed_light(const nwd::Project &project, nwd::Id node,
+                              nwd::Id block, nwd::Id item) {
+    nwd::ProjectLightPlacement placement(project, node, block);
+    return placement.light(item);
+}
+```
+
 `LcOpNwdGeometryCompress` 在版本 26 之前只存储标志，`reserved_byte` 为空。版本 26 起还可读取精度字段和保留字节。
 
 Before version 26, `LcOpNwdGeometryCompress` stores only flags and `reserved_byte` is absent. From version 26 onward the record also includes precision fields and the reserved byte.

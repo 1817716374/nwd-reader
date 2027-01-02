@@ -372,3 +372,4 @@ MetadataAssetValues metadata_asset_values(const ObjectGraph &graph, Id owner,
 }
 } // namespace nwd
 #include "material_sources.inc"
+#include "light_links.inc"

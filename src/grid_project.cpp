@@ -1,4 +1,6 @@
 #include <nwd/grid.hpp>
+#include <nwd/light.hpp>
+#include "light_block.hpp"
 #include "internal.hpp"
 #include "matrix4.hpp"
 #include "model_base_action.hpp"
@@ -135,12 +137,85 @@ std::vector<ProjectGridBlock> project_grid_blocks(const Project &project,
   return result;
 }
 
+namespace {
+const ProjectSource &placement_source(const Project &project, Id node) {
+  require(node < project.nodes.size(), "occurrence outside project");
+  const auto id = project.nodes[node].source;
+  require(id < project.sources.size(), "source outside project");
+  return project.sources[id];
+}
+
+// Replay Action2 from the owning model or SceneSet outward. Each consumer
+// decides which properties change and whether a scale factor is needed.
+template <class Visit>
+uint32_t placement_actions(const Project &project, Id node,
+                           const ProjectSource &source, std::string_view name,
+                           Visit visit) {
+  const auto &start = project.nodes[node];
+  uint32_t units;
+  require(start.status == "loaded" && start.placement_supported,
+          "unplaced element node");
+  const Model *model = nullptr;
+  Id link = node;
+  if (source.nwf) {
+    require(start.model == none && source.nwf->path_map_namespace == name,
+            "wrong NWF element context");
+    units = source.nwf->linear_units;
+  } else {
+    require(source.scene && start.model < source.scene->models.size(),
+            "expected element model occurrence");
+    model = &source.scene->models[start.model];
+    require(model->name == name && model->linear_units >= 0,
+            "wrong element model or unknown units");
+    for (const auto &other : source.scene->models)
+      require(&other == model || other.name != name,
+              "ambiguous element model namespace");
+    units = static_cast<uint32_t>(model->linear_units);
+    link = start.parent;
+    require(link < node && project.nodes[link].source == start.source,
+            "invalid element model parent");
+  }
+  for (;;) {
+    const auto &occ = project.nodes[link];
+    require(occ.status == "loaded" && occ.placement_supported &&
+                occ.model == none,
+            "unplaced element reference");
+    if (occ.parent == none) {
+      require(occ.reference == none, "element reference without parent");
+      break;
+    }
+    require(occ.parent < link, "invalid element reference ancestry");
+    const auto &parent = project.nodes[occ.parent];
+    require(parent.source < project.sources.size() &&
+                project.sources[parent.source].nwf,
+            "element reference without SceneSet");
+    const auto &nwf = *project.sources[parent.source].nwf;
+    require(occ.reference < nwf.references.size(),
+            "element reference outside SceneSet");
+    const auto &ref = nwf.references[occ.reference];
+    if (model) {
+      visit(link, detail::prepare_reference_base_action(*model, ref,
+                                                        nwf.linear_units));
+      model = nullptr;
+    } else {
+      const auto identity = detail::matrix4::identity();
+      const auto next = detail::reference_unit_transform(units, identity, ref,
+                                                         nwf.linear_units);
+      const auto action = detail::prepare_model_base_action(
+          identity, next.matrix, next.orientation_hint);
+      visit(link, detail::ReferenceBaseAction{action, next.input_units,
+                                              next.output_units});
+    }
+    units = nwf.linear_units;
+    link = occ.parent;
+  }
+  return units;
+}
+} // namespace
+
 ProjectGridPlacement::ProjectGridPlacement(const Project &project, Id node,
                                            Id block) {
-  require(node < project.nodes.size(), "grid occurrence outside project");
-  const auto &start = project.nodes[node];
-  require(start.source < project.sources.size(), "grid source outside project");
-  const auto &source = project.sources[start.source];
+  const auto &source = placement_source(project, node);
   const auto *products = products_of(source);
   require(products != nullptr, "grid placement requires product data");
   const auto name = prefix(*products, block);
@@ -148,63 +223,72 @@ ProjectGridPlacement::ProjectGridPlacement(const Project &project, Id node,
   grids_ = std::get_if<Grids>(&record.value);
   require(record.status == ProductStatus::decoded && grids_,
           "grid block not decoded");
-  require(start.status == "loaded" && start.placement_supported,
-          "unplaced grid node");
-  const Model *model = nullptr;
-  Id link = node;
-  if (source.nwf) {
-    require(start.model == none && source.nwf->path_map_namespace == name,
-            "wrong NWF grid context");
-    root_units_ = source.nwf->linear_units;
-  } else {
-    require(source.scene && start.model < source.scene->models.size(),
-            "expected grid model occurrence");
-    model = &source.scene->models[start.model];
-    require(model->name == name && model->linear_units >= 0,
-            "wrong grid model or unknown units");
-    for (const auto &other : source.scene->models)
-      require(&other == model || other.name != name,
-              "ambiguous grid model namespace");
-    root_units_ = static_cast<uint32_t>(model->linear_units);
-    link = start.parent;
-    require(link < node && project.nodes[link].source == start.source,
-            "invalid grid model parent");
-  }
-  for (;;) {
-    const auto &occ = project.nodes[link];
-    require(occ.status == "loaded" && occ.placement_supported &&
-                occ.model == none,
-            "unplaced grid reference");
-    if (occ.parent == none) {
-      require(occ.reference == none, "grid reference without parent");
-      break;
-    }
-    require(occ.parent < link, "invalid grid reference ancestry");
-    const auto &parent = project.nodes[occ.parent];
-    require(parent.source < project.sources.size() &&
-                project.sources[parent.source].nwf,
-            "grid reference without SceneSet");
-    const auto &nwf = *project.sources[parent.source].nwf;
-    require(occ.reference < nwf.references.size(),
-            "grid reference outside SceneSet");
-    const auto &ref = nwf.references[occ.reference];
-    if (model) {
-      steps_.push_back(step(link, detail::prepare_reference_base_action(
-                                      *model, ref, nwf.linear_units)));
-      model = nullptr;
-    } else {
-      const auto identity = detail::matrix4::identity();
-      const auto next = detail::reference_unit_transform(root_units_, identity,
-                                                         ref, nwf.linear_units);
-      steps_.push_back(
-          step(link, {detail::prepare_model_base_action(identity, next.matrix,
-                                                        next.orientation_hint),
-                      next.input_units, next.output_units}));
-    }
-    root_units_ = nwf.linear_units;
-    link = occ.parent;
-  }
+  root_units_ = placement_actions(
+      project, node, source, name, [&](Id link, const auto &a) {
+        steps_.push_back(step(link, a));
+      });
   meters_per_unit_ = detail::grid_unit_meters(root_units_);
+}
+
+ProjectLightPlacement::ProjectLightPlacement(const Project &project, Id node,
+                                             Id block) {
+  const auto &source = placement_source(project, node);
+  const auto *products = products_of(source);
+  require(products != nullptr, "light placement requires product data");
+  const auto b = detail::light_block(*products, block, nullptr);
+  saved_ = &b.saved;
+  root_units_ = placement_actions(
+      project, node, source, b.prefix, [&](Id link, const auto &a) {
+        const auto &d = a.action.delta;
+        auto m = detail::affine_from_tagged_transform(d.matrix, d.flags);
+        steps_.push_back({link, d.flags, a.input_units, a.output_units, m});
+      });
+  meters_per_unit_ = detail::grid_unit_meters(root_units_);
+}
+
+PlacedLight ProjectLightPlacement::light(Id item) const {
+  require(item < saved_->items.size(), "light item outside block");
+  const auto &entry = saved_->items[item];
+  require(entry.light && entry.parent == none, "expected top-level light item");
+  PlacedLight out;
+  out.handles = *entry.light;
+  auto &h = out.handles;
+  const auto type = detail::checked_light_type(entry);
+  if (h.object != none) {
+    require(h.object < saved_->objects.objects.size(), "saved light ID");
+    const auto &o = saved_->objects.objects[h.object];
+    require(o.type == type, "inconsistent light object");
+    if (auto f = metadata_distant_light_fields(o))
+      out.direction = f->direction;
+    else if (auto fields = metadata_light_fields(o)) {
+      out.position = fields->position;
+      out.direction = fields->direction;
+    } else
+      throw Error("invalid light geometry");
+  }
+  for (const auto &s : steps_) {
+    if (!s.flags)
+      continue;
+    auto transform = [&](std::array<double, 3> &point) {
+      const auto p = point;
+      const auto &m = s.affine;
+      for (unsigned i = 0; i < 3; ++i) {
+        point[i] = ((m[i] * p[0] + m[i + 4] * p[1]) + m[i + 8] * p[2]) +
+                   m[i + 12];
+        require(std::isfinite(point[i]), "nonfinite light placement");
+      }
+    };
+    transform(h.position);
+    transform(h.target);
+    if (h.object != none)
+      out.geometry_updated = true;
+  }
+  if (out.geometry_updated) {
+    if (h.kind != SavedLightKind::distant)
+      out.position = h.position;
+    out.direction = h.direction();
+  }
+  return out;
 }
 
 GridSystemView ProjectGridPlacement::view(Id id) const {
