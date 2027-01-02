@@ -4287,6 +4287,40 @@ nwd::PropertyLocatorIndex index(model, options);
 - In node queries, `stored_fields_only` excludes generated fields. Modern name matching supplies known internal category names only when an explicit class is absent. Supply localized labels via `standard_display_names`. Check for `name_context` or `property_context` when names are unavailable or missing format settings can change a match.
 - The property tree indexes scalars only for explicit categories and configured field labels. With `SelectionSearchOptions::property_tree`, each model uses its owning scene's version. Generated fields set `PropertyReference::property` to `none`. Read `scalar` to identify the field and `attribute` to locate its source.
 
+## 结构化属性定位与 GUID / Schema properties and GUIDs
+
+`PropertyIndexOptions::schema` 可将直接挂接的类型 184 加入属性树索引。独立构造索引时使用模型所属场景的版本和定义表。通过 `SelectionSearchOptions::property_tree` 启用时，这两个字段由库按目标模型填写。
+
+Enable `PropertyIndexOptions::schema` to include directly attached type 184 attributes. For a standalone index, supply the owning scene's version and definitions. Selection queries using `SelectionSearchOptions::property_tree` bind both per target model.
+
+```cpp
+#include <nwd/schema.hpp>
+
+void inspect(const nwd::Scene& scene, nwd::Id model_id,
+             const nwd::SelectionLocatorPath& path) {
+    nwd::PropertyIndexOptions options;
+    auto& schema = options.schema.emplace();
+    schema.source_version = scene.version;
+    schema.schemas = scene.schemas;
+    const auto& model = scene.models.at(model_id);
+    nwd::PropertyLocatorIndex tree(model, options);
+    auto hit = tree.resolve(path);
+    for (const auto& row : hit.records) {
+        if (row.schema_ordinal == nwd::none) continue;
+        const auto& graph = model.graphs.at(row.attribute.graph);
+        const auto* instance = nwd::schema_attribute(graph, row.attribute.object);
+        auto key = nwd::schema_identifier(*instance, scene.schemas);
+        auto paths = tree.owners(row.attribute);
+        // row.schema_ordinal identifies the leaf in visit_schema_properties.
+    }
+}
+```
+
+- 叶字段按 `display_id` 匹配，版本 419 之前使用旧字段 ID。数组元素共享名称，`schema_ordinal` 在同一属性内区分各次出现。没有显式类别时，需提供对应读取器的 `default_category_display`。默认只采用非空 ASCII 名称、字符串和 GUID 值标签。可通过 `schema.display_name` 和 `schema.format_value` 提供本地化名称和格式。某个叶名称未知时，该类别下的字段查询返回 `display_context_required`。
+- `schema_identifier` 取根结构中第一个所有权标记为 1 的 GUID 字段，`multiple` 表示存在其他候选。使用 `SchemaGuidIndex index(scene)` 或 `SchemaGuidIndex index(products)` 查询单个文件。用 `fields(guid)` 查所有出现位置，`identifiers(guid)` 只查非零实例标识，两者均返回 `occurrences()` 的下标。保留重复项。仅凭相同 GUID 无法确定引用关系。场景索引包含已加载的产品块，跳过未完整解码的块和外部载荷。
+- Leaf names use `display_id`, which selects the old field ID before version 419. Vector elements share a label. Use `schema_ordinal` within each attribute to distinguish them. Supply `default_category_display` for an implicit category under a supported reader profile. Defaults cover nonempty ASCII names and string or GUID labels. Supply `schema.display_name` and `schema.format_value` for other display conventions. Unknown leaf names yield `display_context_required` for field lookups in that category.
+- `schema_identifier` selects the first direct GUID field with ownership value 1. Check `multiple` for additional candidates. Build `SchemaGuidIndex index(scene)` or `SchemaGuidIndex index(products)` for one file. Both `fields(guid)` and `identifiers(guid)` return indices into `occurrences()`. The former includes every field, the latter only nonzero instance identifiers. Duplicate matches remain distinct. Equal bytes alone do not establish a reference. The scene index includes loaded products and skips incomplete blocks and undecoded external payloads.
+
 ## 语义优先级与传感器 / Semantic priority and sensors
 
 `<nwd/attributes.hpp>` 中的 `semantic_priority(object)` 读取类型 35 的双精度原值。对同一对象的每次引用，可用 `instance_factor(profile)` 查询该次的乘数。读取器代际由调用方指定，不能用文件版本代替。2013 和 2017 按双精度取倒数，2026 和 2027 先转成单精度再求单精度倒数。零值、超出安全范围的换算或未知代际返回 `nullopt`，原值仍可读取。接口不合并父子节点的优先级。

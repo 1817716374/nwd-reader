@@ -70,8 +70,7 @@ struct NodeMatchResult {
   NodeMatch status = NodeMatch::no_match;
   Id condition = none;
   std::optional<PropertyReference> source;
-  // For a schema leaf, source identifies the category and this is its
-  // scalar ordinal, never an index into Object.properties.
+  // Same as source->schema_ordinal when the match identifies a schema leaf.
   Id schema_ordinal = none;
 };
 enum class NodeNameProfile { require_context, legacy_2017, modern_2026 };
@@ -176,7 +175,7 @@ struct ZoneEvaluation {
 };
 struct SelectionSearchOptions {
   NodeSearchOptions query; // schemas and source_version come from each Scene
-  // Opt into direct property-tree scopes and optional scalars. Display labels
+  // Opt into property-tree scopes with scalar and schema fields. Labels
   // and internal attribute visibility use the same policy as
   // PropertyLocatorIndex.
   std::optional<PropertyIndexOptions> property_tree;

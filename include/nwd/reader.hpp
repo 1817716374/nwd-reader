@@ -5896,6 +5896,8 @@ struct PropertyReference {
   Reference attribute; // source Model.graphs attribute object
   Id property = none;  // Object.properties index, or none for non-vector fields
   ScalarField scalar = ScalarField::none;
+  // Scalar leaf in visit_schema_properties order, scoped to attribute.
+  Id schema_ordinal = none;
 };
 // Borrowed source context. graphs is needed only for name-valued references.
 struct SearchValueView {
@@ -5944,6 +5946,23 @@ struct ScalarIndexOptions {
   std::optional<uint32_t> source_version;
   std::optional<std::string> nat64_display, text_display;
 };
+// Type 184. The definition table is borrowed during index construction.
+// Scene and project selections bind both source fields per target model.
+struct SchemaIndexOptions {
+  std::optional<uint32_t> source_version;
+  std::optional<std::span<const SchemaDefinition>> schemas;
+  // Opt into a default category for attributes without an explicit class.
+  MetadataRegistry profile = MetadataRegistry::manage_2026;
+  std::optional<std::string> default_category_display;
+  // Without a resolver only nonempty ASCII display IDs are used as labels.
+  // The callback can translate a display ID, but cannot change its identity.
+  std::function<std::optional<std::string>(std::string_view)> display_name;
+  // The view and its path expire on return. By default only strings and
+  // GUIDs have value labels. Use the source reference for occurrence IDs.
+  std::function<std::optional<std::string>(const Model &, PropertyReference,
+                                           const SchemaPropertyView &)>
+      format_value;
+};
 struct PropertyIndexOptions {
   bool include_internal = false;
   uint64_t max_entries = 20000000;
@@ -5957,6 +5976,7 @@ struct PropertyIndexOptions {
   // format_value only receives vector fields. Scalar labels are derived
   // from the profile and the source bytes.
   std::optional<ScalarIndexOptions> scalars;
+  std::optional<SchemaIndexOptions> schema;
 };
 enum class PropertyLocatorStatus {
   resolved,
@@ -5973,7 +5993,7 @@ struct PropertyLocatorResult {
   // Borrowed from the index; records retain source graph/property identities.
   std::span<const PropertyReference> records;
 };
-// Index directly attached property vectors and optional scalar attributes.
+// Index direct property vectors and optional scalar and schema attributes.
 // No application plugins are invoked.
 class PropertyLocatorIndex {
   struct Impl;

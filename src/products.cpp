@@ -781,8 +781,8 @@ void read_zone(Cursor &r, SavedItem &item, uint32_t version) {
 }
 void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
            std::span<const SchemaDefinition> schemas, const Options &options,
-           ObjectReader &objects, unsigned depth, uint32_t child_list = 0,
-           Id fixed_type = none,
+           ObjectReader &objects, uint64_t &schema_budget, unsigned depth,
+           uint32_t child_list = 0, Id fixed_type = none,
            std::vector<SheetAttachment> *attachments = nullptr) {
   require(depth < 128, "saved item nesting limit");
   for (uint32_t k = 0; k < n; ++k) {
@@ -807,9 +807,17 @@ void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
     }
     if (version >= 246)
       guid(r, s.guid);
-    if (version >= 410)
-      for (auto c = count(r, options.max_objects); c; --c)
-        s.properties.push_back(read_schema_instance(r, schemas));
+    if (version >= 410) {
+      // Charge all saved items in the block, including nested child lists.
+      // An empty instance still occupies one slot in the property vector.
+      for (auto c = count(r, schema_budget); c; --c) {
+        require(c <= schema_budget, "saved schema property resource limit");
+        auto instance = read_schema_instance(r, schemas, &schema_budget);
+        if (instance.schema == none)
+          --schema_budget;
+        s.properties.push_back(std::move(instance));
+      }
+    }
     uint32_t children = 0;
     switch (s.type) {
     case 48: {
@@ -989,7 +997,7 @@ void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
     }
     if (children)
       items(r, out, id, children, version, schemas, options, objects,
-            depth + 1, 0, none, attachments);
+            schema_budget, depth + 1, 0, none, attachments);
     // Recursing can reallocate out.items. Reacquire the parent by index.
     auto type = out.items[id].type;
     if (type == 86)
@@ -1022,7 +1030,7 @@ void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
         auto second = count(r, options.max_objects);
         if (second)
           items(r, out, id, second, version, schemas, options, objects,
-                depth + 1, 1);
+                schema_budget, depth + 1, 1);
       }
     }
     out.items[id].complete = true;
@@ -2019,7 +2027,9 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
             : count(r, options.max_objects);
     ObjectReader objects(r.data, v.objects, version, options, nullptr, false,
                          schemas);
-    items(r, v, none, v.root_count, version, schemas, options, objects, 0, 0,
+    uint64_t schema_budget = options.max_objects;
+    items(r, v, none, v.root_count, version, schemas, options, objects,
+          schema_budget, 0, 0,
           kind == "LcOpCurrentAnimationElement" ? 1
           : kind == "LcOpOdyFileInfoChunk"      ? 70
                                                 : none);
@@ -2457,8 +2467,9 @@ SheetFileInfoData decode_sheet_file_info(
   Cursor r(bytes, "sheet file information");
   ObjectReader objects(bytes, saved.objects, version, options, nullptr, false,
                        schemas);
-  items(r, saved, none, 1, version, schemas, options, objects, 0, 0, 70,
-        result.serialized_file_slots ? &result.attachments : nullptr);
+  uint64_t schema_budget = options.max_objects;
+  items(r, saved, none, 1, version, schemas, options, objects, schema_budget, 0,
+        0, 70, result.serialized_file_slots ? &result.attachments : nullptr);
   r.exact();
   return result;
 }

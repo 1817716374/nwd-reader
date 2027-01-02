@@ -1,6 +1,8 @@
 #include "internal.hpp"
 #include "geometry_stream.hpp"
 #include "guid_text.hpp"
+#include <nwd/schema.hpp>
+#include <map>
 namespace nwd {
 namespace {
 using namespace detail;
@@ -233,6 +235,195 @@ bool visit_schema_properties(const ExternalGeometry &external,
   detail::require(external.payload_decoded, "undecoded external schema payload");
   return project_properties(external.schema, external.properties, schemas,
                             version, visitor);
+}
+namespace {
+bool identifier_field(const SchemaField &field) noexcept {
+  return field.type == 1 && field.qualifier == 1;
+}
+std::optional<SchemaIdentifier>
+instance_identifier(Id id, const SchemaValue &value,
+                    std::span<const SchemaDefinition> schemas) {
+  if (id == none)
+    return {};
+  detail::require(id < schemas.size(), "schema identifier reference");
+  const auto &root = schemas[id].root;
+  detail::require(root.type == 20 && value.type == 20 &&
+                      root.children.size() == value.children.size() &&
+                      root.children.size() < none,
+                  "schema identifier root");
+  std::optional<SchemaIdentifier> result;
+  for (Id i = 0; i < root.children.size(); ++i) {
+    if (!identifier_field(root.children[i]))
+      continue;
+    const auto &v = value.children[i];
+    detail::require(v.type == 1 && v.children.empty(),
+                    "schema identifier value");
+    if (result) {
+      result->multiple = true;
+      break;
+    }
+    result = SchemaIdentifier{i, v.guid};
+  }
+  return result;
+}
+} // namespace
+std::optional<SchemaIdentifier>
+schema_identifier(const SchemaInstance &instance,
+                  std::span<const SchemaDefinition> schemas) {
+  return instance_identifier(instance.schema, instance.value, schemas);
+}
+std::optional<SchemaIdentifier>
+schema_identifier(const ExternalGeometry &external,
+                  std::span<const SchemaDefinition> schemas) {
+  detail::require(external.payload_decoded,
+                  "undecoded external schema payload");
+  return instance_identifier(external.schema, external.properties, schemas);
+}
+struct SchemaGuidIndex::Impl {
+  using Guid = std::array<uint8_t, 16>;
+  struct Group {
+    std::vector<Id> fields, identifiers;
+  };
+  std::vector<SchemaGuidOccurrence> all;
+  std::map<Guid, Group> groups;
+  uint64_t remaining;
+  explicit Impl(uint64_t work) : remaining(work) {}
+  void charge(uint64_t count = 1) {
+    detail::require(count <= remaining, "schema GUID index work limit");
+    remaining -= count;
+  }
+  void add(SchemaGuidOccurrence at, Id id, const SchemaValue &value,
+           std::span<const SchemaDefinition> schemas) {
+    charge();
+    if (id == none)
+      return;
+    detail::require(id < schemas.size() && schemas[id].root.type == 20,
+                    "schema GUID index root");
+    at.schema = id;
+    Id ordinal = 0;
+    bool found = false;
+    visit_schema_values(schemas[id].root, value, [&](auto path) {
+      charge();
+      const auto &leaf = path.back();
+      if (leaf.field->type > 4)
+        return true;
+      detail::require(ordinal < none, "schema GUID ordinal limit");
+      at.ordinal = ordinal++;
+      if (leaf.field->type != 1)
+        return true;
+      at.root_field = path.size() == 2 ? leaf.index : none;
+      at.ownership = leaf.field->qualifier;
+      at.identifier =
+          !found && at.root_field != none && identifier_field(*leaf.field);
+      found |= at.identifier;
+      at.guid = leaf.value->guid;
+      detail::require(all.size() < none, "schema GUID record limit");
+      const auto index = static_cast<Id>(all.size());
+      all.push_back(at);
+      auto &group = groups[at.guid];
+      group.fields.push_back(index);
+      if (at.identifier && at.guid != Guid{})
+        group.identifiers.push_back(index);
+      return true;
+    });
+  }
+  void graph(const ObjectGraph &g, SchemaGuidOccurrence at,
+             std::span<const SchemaDefinition> schemas) {
+    charge();
+    for (const auto &entry : g.schema_attributes) {
+      detail::require(entry.owner < g.objects.size() &&
+                          g.objects[entry.owner].type == 184,
+                      "schema GUID attribute owner");
+      if (at.block == none)
+        at.record.object = entry.owner;
+      else
+        at.object = entry.owner;
+      add(at, entry.instance.schema, entry.instance.value, schemas);
+    }
+  }
+  void models(const Scene &scene) {
+    detail::require(scene.models.size() < none, "schema GUID model limit");
+    for (Id i = 0; i < scene.models.size(); ++i) {
+      const auto &model = scene.models[i];
+      charge(model.geometries.size());
+      auto external = [&](ModelRecord record, Id, const ExternalGeometry &e) {
+        if (e.payload_decoded)
+          add({SchemaGuidSource::external_geometry, i, record}, e.schema,
+              e.properties, scene.schemas);
+      };
+      auto visit = [&](const ObjectGraph &g, ModelRecord record) {
+        graph(g, {SchemaGuidSource::model_attribute, i, record}, scene.schemas);
+        if (g.geometry_arena)
+          for (const auto &item : g.geometry_arena->special) {
+            charge();
+            if (item.data.external) {
+              record.object = item.owner;
+              external(record, none, *item.data.external);
+            }
+          }
+      };
+      detail::visit_model_graphs(model, visit, external);
+    }
+  }
+  void products(const ProductData &data) {
+    detail::require(data.blocks.size() < none, "schema GUID block limit");
+    for (Id b = 0; b < data.blocks.size(); ++b) {
+      charge();
+      const auto &block = data.blocks[b];
+      if (block.status != ProductStatus::decoded)
+        continue;
+      std::visit(
+          [&](const auto &value) {
+            if constexpr (requires { value.objects.schema_attributes; }) {
+              SchemaGuidOccurrence at{};
+              at.source = SchemaGuidSource::product_attribute;
+              at.block = b;
+              graph(value.objects, at, data.schemas);
+            }
+          },
+          block.value);
+      if (auto *saved = std::get_if<SavedItems>(&block.value)) {
+        detail::require(saved->items.size() < none, "schema GUID item limit");
+        for (Id i = 0; i < saved->items.size(); ++i) {
+          charge();
+          const auto &slots = saved->items[i].properties;
+          detail::require(slots.size() < none, "schema GUID property limit");
+          for (Id j = 0; j < slots.size(); ++j) {
+            SchemaGuidOccurrence at{};
+            at.source = SchemaGuidSource::saved_property;
+            at.block = b;
+            at.item = i;
+            at.property = j;
+            add(at, slots[j].schema, slots[j].value, data.schemas);
+          }
+        }
+      }
+    }
+  }
+};
+SchemaGuidIndex::SchemaGuidIndex(const Scene &scene, uint64_t max_work) {
+  auto impl = std::make_shared<Impl>(max_work);
+  impl->models(scene);
+  if (scene.products)
+    impl->products(*scene.products);
+  impl_ = std::move(impl);
+}
+SchemaGuidIndex::SchemaGuidIndex(const ProductData &data, uint64_t max_work) {
+  auto impl = std::make_shared<Impl>(max_work);
+  impl->products(data);
+  impl_ = std::move(impl);
+}
+std::span<const SchemaGuidOccurrence>
+SchemaGuidIndex::occurrences() const & noexcept {
+  return impl_->all;
+}
+std::span<const Id> SchemaGuidIndex::fields(const Impl::Guid &guid) const & {
+  auto it = impl_->groups.find(guid);
+  return it == impl_->groups.end() ? std::span<const Id>{} : it->second.fields;
+}
+std::span<const Id> SchemaGuidIndex::identifiers(const Impl::Guid &guid) const & {
+  auto it = impl_->groups.find(guid);
+  return it == impl_->groups.end() ? std::span<const Id>{} : it->second.identifiers;
 }
 namespace detail {
 SchemaInstance read_schema_instance(Cursor &r,

@@ -1,6 +1,7 @@
 #include "internal.hpp"
 #include <nwd/search.hpp>
 #include "guid_text.hpp"
+#include "schema_property.hpp"
 #include "group_class.hpp"
 #include <nwd/attributes.hpp>
 #include <nwd/presenter.hpp>
@@ -467,13 +468,10 @@ struct NodeQuery::Impl {
         [&](const SchemaPropertyView &p) {
           // The field ID and vector path are not property name components.
           Name n{{p.display_id, p.display_id, {}}};
-          if (!p.display_id || p.display_id->empty() ||
-              p.display_id->find(char(0)) != std::string_view::npos)
+          if (!detail::valid_schema_key(p.display_id.value_or("")))
             n.available = false;
           else
-            n.display_known =
-                std::all_of(p.display_id->begin(), p.display_id->end(),
-                            [](unsigned char ch) { return ch < 128; });
+            n.display_known = detail::ascii_schema_key(*p.display_id);
           auto hit = compare(*c.property, normalize(n), c.source.options,
                              NameUse::property);
           if (hit == Status::no_match)
@@ -483,17 +481,14 @@ struct NodeQuery::Impl {
             if (p.tag == 4)
               r = generated_string(c, p.text);
             else {
-              Value v;
-              v.tag = p.tag;
-              v.number[0] = p.value().number;
-              v.integer =
-                  p.tag == 3 ? p.value().integer != 0 : p.value().integer;
+              auto v = detail::schema_numeric_value(p);
               r = value(c, v, g, model.graphs);
             }
           }
           if (r.status == Status::match ||
               (!known(r.status) && known(best.status))) {
-            r.source = PropertyReference{attribute, none};
+            r.source = PropertyReference{attribute, none, ScalarField::none,
+                                         p.ordinal};
             r.schema_ordinal = p.ordinal;
             best = r;
           }

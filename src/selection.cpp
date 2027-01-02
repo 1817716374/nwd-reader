@@ -644,9 +644,15 @@ struct MembershipReader {
     if (index == properties.end()) {
       work(m.paths.size());
       const auto &options = *search->property_tree;
-      if (options.scalars) {
+      if (options.scalars || options.schema) {
         auto local = options;
-        local.scalars->source_version = context.target(where.first)->version;
+        const auto &scene = *context.target(where.first);
+        if (local.scalars)
+          local.scalars->source_version = scene.version;
+        if (local.schema) {
+          local.schema->source_version = scene.version;
+          local.schema->schemas = scene.schemas;
+        }
         index = properties.try_emplace(&m, m, std::move(local)).first;
       } else
         index = properties.try_emplace(&m, m, options).first;
@@ -658,7 +664,14 @@ struct MembershipReader {
     if (found.status != PropertyLocatorStatus::resolved)
       return false;
     work(found.records.size());
+    // All leaves of one attribute are contiguous in the index. Expand a
+    // shared owner's paths once even if many vector elements match.
+    Reference previous{none, none};
     for (auto &row : found.records) {
+      if (row.attribute.graph == previous.graph &&
+          row.attribute.object == previous.object)
+        continue;
+      previous = row.attribute;
       auto owners = index->second.owners(row.attribute);
       work(owners.size());
       for (auto id : owners)

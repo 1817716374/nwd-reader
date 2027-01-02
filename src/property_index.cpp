@@ -1,5 +1,6 @@
 #include "internal.hpp"
 #include <nwd/attributes.hpp>
+#include "schema_property.hpp"
 #include <cmath>
 #include <map>
 namespace nwd {
@@ -14,6 +15,9 @@ Name property_name(const ObjectGraph &g, Id id) {
   if (value.internal)
     internal.append(*value.internal);
   return {std::string(value.display.value_or("")), std::move(internal)};
+}
+Name generated_name(std::string display, std::string_view internal) {
+  return {std::move(display), std::string(1, '\0').append(internal)};
 }
 std::string string_label(std::string_view s) {
   std::string out;
@@ -96,6 +100,7 @@ struct PropertyLocatorIndex::Impl {
   struct Category {
     std::vector<PropertyReference> records;
     std::map<Name, PropertyGroup> properties;
+    bool incomplete_names = false;
   };
   std::map<Key, std::vector<Id>> owners;
   std::map<Name, Category> categories;
@@ -103,6 +108,17 @@ struct PropertyLocatorIndex::Impl {
 PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
                                            PropertyIndexOptions options) {
   auto out = std::make_shared<Impl>();
+  const auto &schema = options.schema;
+  std::string_view default_category;
+  if (schema) {
+    detail::require(schema->source_version && schema->schemas,
+                    "schema index requires a stream version and table");
+    if (schema->default_category_display) {
+      default_category = default_attribute_category(184, schema->profile);
+      detail::require(!default_category.empty(),
+                      "unknown schema default category");
+    }
+  }
   const auto &scalars = options.scalars;
   if (scalars)
     detail::require(scalars->source_version &&
@@ -129,7 +145,10 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
       if (ref.object == none)
         continue;
       const auto &attribute = resolve_object(m, ref);
-      if (attribute.type != 84 && attribute.type != 86) {
+      if (attribute.type == 184) {
+        if (!schema)
+          continue;
+      } else if (attribute.type != 84 && attribute.type != 86) {
         if (!scalars)
           continue;
         if (attribute.type == 64 || attribute.type == 66 || attribute.type == 67) {
@@ -145,7 +164,8 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
       }
       if (!options.include_internal && (attribute.flags & 0x20000))
         continue;
-      if (attribute.class_name == none)
+      if (attribute.class_name == none &&
+          (attribute.type != 184 || default_category.empty()))
         continue;
       auto &owners = out->owners[{ref.graph, ref.object}];
       if (owners.empty() || owners.back() != path) {
@@ -158,7 +178,10 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
     Reference ref{id.first, id.second};
     const auto &g = m.graphs[ref.graph];
     const auto &a = g.objects[ref.object];
-    auto category_name = property_name(g, a.class_name);
+    auto category_name =
+        a.class_name == none
+            ? generated_name(*schema->default_category_display, default_category)
+            : property_name(g, a.class_name);
     if (out->categories.find(category_name) == out->categories.end())
       charge_name(category_name);
     auto &category = out->categories[std::move(category_name)];
@@ -196,6 +219,46 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
       charge();
       value->second.records.push_back(source);
     };
+    if (a.type == 184) {
+      const auto *instance = schema_attribute(g, ref.object);
+      detail::require(instance != nullptr, "missing schema attribute");
+      visit_schema_properties(
+          *instance, *schema->schemas, *schema->source_version,
+          [&](const SchemaPropertyView &p) {
+            // A leaf is addressed by its displayed field ID. A vector index
+            // distinguishes occurrences but is never part of that name.
+            const auto key = p.display_id.value_or("");
+            std::optional<std::string> display;
+            if (detail::valid_schema_key(key)) {
+              if (schema->display_name)
+                display = schema->display_name(key);
+              else if (detail::ascii_schema_key(key))
+                display = key;
+            }
+            if (!display) {
+              charge();
+              category.incomplete_names = true;
+              return true;
+            }
+            PropertyReference source{ref, none, ScalarField::none, p.ordinal};
+            auto &property =
+                group(source, generated_name(std::move(*display), key));
+            std::optional<std::string> label, typed;
+            if (schema->format_value)
+              label = schema->format_value(m, source, p);
+            else if (p.tag == 4)
+              label = string_label(p.text.value_or(""));
+            if (label) {
+              if (p.tag == 4)
+                typed = string_key(4, !p.text, p.text.value_or(""));
+              else
+                typed = value_key(g, detail::schema_numeric_value(p));
+            }
+            add(property, std::move(label), std::move(typed));
+            return true;
+          });
+      continue;
+    }
     if (a.type != 84 && a.type != 86) {
       const auto field = scalar_attribute(g, ref.object, *scalars->source_version,
                                           scalars->profile);
@@ -209,7 +272,7 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
       auto key = string_key(4, !text, text.value_or(""));
       auto &property = group(
           {ref, none, field->field},
-          {display, std::string(1, '\0').append(field->property_key())});
+          generated_name(display, field->property_key()));
       add(property, string_label(text.value_or("")), std::move(key));
       continue;
     }
@@ -247,6 +310,8 @@ PropertyLocatorIndex::resolve(const SelectionLocatorPath &path) const {
     return {Status::ambiguous, {}};
   if (path.parts.size() == 1)
     return {Status::resolved, category->second.records};
+  if (category->second.incomplete_names)
+    return {Status::display_context_required, {}};
   const auto &properties = category->second.properties;
   auto property = properties.lower_bound({path.parts[1], {}});
   if (property == properties.end() || property->first.first != path.parts[1])
