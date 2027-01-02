@@ -180,7 +180,8 @@ std::u16string expand_embedded_reference_path(std::u16string_view path,
   return result;
 }
 struct ExternalReferenceIndex::Impl {
-  const ExternalReferenceTable *table;
+  using Paths = std::span<const std::pair<std::string, std::string>>;
+  Paths paths;
   std::unordered_map<std::string_view, std::vector<Id>> entries;
   struct ReadEntries {
     std::vector<Id> entries;
@@ -189,7 +190,7 @@ struct ExternalReferenceIndex::Impl {
   };
   std::unordered_map<std::u16string, ReadEntries> read_entries;
   ExternalReadPathResolution query(ExternalReadPathResolution result) const {
-    if (result.path.empty())
+    if (result.status != ExternalReadPathStatus::original || result.path.empty())
       return result;
     const auto found = read_entries.find(result.path);
     if (found == read_entries.end())
@@ -202,21 +203,23 @@ struct ExternalReferenceIndex::Impl {
     result.table_encoding_replaced = read.key_replaced || !read.target.valid;
     return result;
   }
-  explicit Impl(const ExternalReferenceTable &source) : table(&source) {
-    detail::require(source.path_remaps.size() < none, "XRef index entry limit");
-    for (Id i = 0; i < source.path_remaps.size(); ++i) {
-      entries[source.path_remaps[i].first].push_back(i);
-      auto key = detail::xref_string(source.path_remaps[i].first);
+  explicit Impl(Paths source) : paths(source) {
+    detail::require(paths.size() < none, "XRef index entry limit");
+    for (Id i = 0; i < paths.size(); ++i) {
+      entries[paths[i].first].push_back(i);
+      auto key = detail::xref_string(paths[i].first);
       auto &read = read_entries[std::move(key.value)];
       read.entries.push_back(i);
       read.key_replaced = !key.valid;
-      read.target = detail::xref_string(source.path_remaps[i].second);
+      read.target = detail::xref_string(paths[i].second);
     }
   }
 };
 ExternalReferenceIndex::ExternalReferenceIndex(
     const ExternalReferenceTable &table)
-    : impl(std::make_shared<Impl>(table)) {}
+    : impl(std::make_shared<Impl>(table.path_remaps)) {}
+ExternalReferenceIndex::ExternalReferenceIndex(const NwfData &data)
+    : impl(std::make_shared<Impl>(data.path_remaps)) {}
 ExternalPathResolution
 ExternalReferenceIndex::resolve(const ExternalGeometry &g) const {
   if (g.null_strings[2])
@@ -235,24 +238,30 @@ ExternalReferenceIndex::resolve(const ExternalGeometry &g) const {
     return result;
   }
   result.status = ExternalPathStatus::remapped;
-  result.path = impl->table->path_remaps[found->second.front()].second;
+  result.path = impl->paths[found->second.front()].second;
+  return result;
+}
+static ExternalReadPathResolution binary_path(std::string_view bytes,
+                                              bool is_null) {
+  ExternalReadPathResolution result;
+  if (is_null) {
+    result.status = ExternalReadPathStatus::null_path;
+    return result;
+  }
+  auto source = detail::xref_string(bytes, true);
+  result.path = std::move(source.value);
+  // ReadWideString sets stream error before ReadEntry can consult the table.
+  if (!source.valid)
+    result.status = ExternalReadPathStatus::invalid_encoding;
   return result;
 }
 ExternalReadPathResolution
 ExternalReferenceIndex::resolve_read_path(const ExternalGeometry &g) const {
-  ExternalReadPathResolution result;
-  if (g.null_strings[2]) {
-    result.status = ExternalReadPathStatus::null_path;
-    return result;
-  }
-  auto source = detail::xref_string(g.source_path, true);
-  result.path = std::move(source.value);
-  // ReadWideString sets stream error before ReadEntry can consult the table.
-  if (!source.valid) {
-    result.status = ExternalReadPathStatus::invalid_encoding;
-    return result;
-  }
-  return impl->query(std::move(result));
+  return impl->query(binary_path(g.source_path, g.null_strings[2]));
+}
+ExternalReadPathResolution
+ExternalReferenceIndex::scene_path(const NwfReference &r) const {
+  return impl->query(binary_path(r.original_path, r.original_path_is_null));
 }
 ExternalReadPathResolution
 ExternalReferenceIndex::query_path(std::u16string_view path) const {

@@ -1186,6 +1186,46 @@ IDs are case sensitive and the empty ID is distinct from `cache`. Duplicate entr
 
 For references, call `load_project` with either `ProjectOptions::root_sheet_id` or `use_saved_default_sheet = true`. These options apply only to the root file and conflict with a nonempty `nwf_context_namespace`. Omitting both preserves the usual loading behavior. Check `Project::complete` and node status for missing external files.
 
+#### 图纸来源和附件 / Sheet sources and attachments
+
+`read_sheet_products()` 同时读取文件根部的 XRef 表。以下示例用于含有 SceneSet 的 NWF，其他文件可仅传 `products` 查询初始路径。
+
+`read_sheet_products()` also reads the root XRef table. The example uses an NWF with SceneSets. For other files, pass only `products` to inspect initial paths.
+
+```cpp
+auto products = doc.read_sheet_products();
+auto nwf = doc.read_nwf();
+auto catalog = nwd::sheet_catalog(products);
+nwd::SheetSourceIndex sources(products, &nwf);
+for (const auto& scope : catalog.scopes) {
+    for (auto item : scope.items) {
+        auto initial = sources.initial_path(item);
+        auto link = sources.source_link(item);
+        if (link.status == nwd::SheetSourceStatus::unique) {
+            // link.scene_set is a chunk ID.
+            // link.references.front() indexes that SceneSet's references.
+        }
+    }
+}
+```
+
+- `initial_path` 仅映射初始文件名，原始文件名和图纸 ID 保留在 `sheet_info`。检查 `scope`、`xref_block` 和可选的 `file`。表内同名键按保存顺序记录，最后一项生效。多个根表或根表不可读时，依赖该表的路径无法确定。
+- `source_link` 只在同一图纸 ID 的唯一场景集中比较非零 `source_guid`。重复引用全部保留。命中是来源线索，不能单凭它决定放置位置。两个输入须来自同一文档，并在索引使用期间保持有效且不变。返回的索引区间依赖 `sources` 的生命周期。
+- 用 `nwd::ExternalReferenceIndex index(nwf)` 创建索引，再调用 `index.scene_path(ref)` 查询引用。返回的 `entries` 依赖该索引。`load_project` 对文件内的键精确匹配一次，再查找映射后的文件。调用方对原路径的显式映射优先。节点保留 `requested_path`、`scene_xref_entry` 和 `scene_caller_remapped`。
+- `initial_path` maps only the initial filename. The raw filename and sheet ID remain in `sheet_info`. Inspect `scope`, `xref_block` and the optional `file`. Duplicate keys retain their saved order and the last match wins. A missing result can indicate a required but unreadable or ambiguous root table.
+- `source_link` compares nonzero `source_guid` values within the unique SceneSet for that exact sheet ID. It preserves repeated references. A match is evidence of origin and does not select a placement. Keep both inputs from the same document alive and unchanged. Returned spans borrow `sources`.
+- Use a named `ExternalReferenceIndex` constructed from `nwf` to inspect `scene_path(ref)` and its borrowed `entries`. `load_project` performs one exact lookup before locating the mapped file. Explicit caller overrides of the original path take priority. Inspect `requested_path`, `scene_xref_entry` and `scene_caller_remapped` on the node.
+
+[`<nwd/sheet.hpp>`](include/nwd/sheet.hpp) 提供独立的 `decode_sheet_file_info`。输入为完整解压的 FileInfo 块、文件版本、读取器配置、已知流上下文、资源限制和公共模式。普通记录用上下文 0。上下文 1、2、3 以及 Manage 2026 的 6 含缩略图和底层文件槽。仅对已知上下文使用此接口，库不自动猜测。附件保留所属条目、作用、字节范围和数据，不写临时文件。
+
+[Sheet record API](include/nwd/sheet.hpp) exposes `decode_sheet_file_info` for a complete decompressed FileInfo body, file version, reader profile, known stream context, limits and schemas. Use context 0 for ordinary persistence. Contexts 1, 2, 3 and Manage 2026 context 6 carry thumbnail and backing file slots. The caller supplies the context. Each present attachment retains its item ID, role, byte range and data in memory.
+
+`split_sheet_file_key` 和 `combine_sheet_file_key` 按 Freedom 2013 的问号或 Manage 2026 的换行符处理逻辑文件名。它们与文件版本 431 起分别保存的文件名和图纸 ID 字段相互独立。`sheet_cache_selection` 在源文件的 FileInfo 中查询图纸，返回首次命中位置和匹配数。未指定 ID 时，它先查当前图纸，再查该图纸的初始 ID。`sheet_cache_filename` 使用源图纸从零开始的序号生成候选名，-1 表示省略序号。候选名不证明缓存有效。
+
+`split_sheet_file_key` and `combine_sheet_file_key` use a question mark for Freedom 2013 and a line feed for Manage 2026. These logical keys are independent of the separate filename and sheet fields stored from version 431. `sheet_cache_selection` returns the first matching position and match counts in the source FileInfo. With no requested ID it first finds the current sheet, then looks up its initial ID. `sheet_cache_filename` uses the source sheet’s zero-based ordinal or -1 for no suffix. Verify the candidate’s metadata separately.
+
+**图纸测量 / Drawing measurements**
+
 `PlotTransform::point` 对点应用局部仿射变换，`vector` 对向量忽略平移。`plot_measure_space(graph, representation)` 沿外观和视口读取世界坐标到测量坐标的矩阵。未保存矩阵时返回单位阵。`homogeneous` 保留三个分量，`project` 在除数为零或结果非有限时返回空值。调用方需自行处理纸张、画布和显示单位。
 
 `PlotTransform::point` applies the local affine transform. `vector` omits translation. `plot_measure_space(graph, representation)` follows the appearance and viewport to the world-to-measurement matrix, using identity if absent. `homogeneous` preserves all three components. `project` returns an empty optional for a zero or nonfinite divisor or nonfinite result. Paper, canvas and display units are separate.

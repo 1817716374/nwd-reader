@@ -78,7 +78,8 @@ SheetCatalog build_sheets(const ProductData &data, std::span<const Model> models
         continue;
       const auto &name = item.sheet_info->sheet_id;
       scope(name).items.push_back({block, i});
-      if (name == file.default_sheet_id)
+      if (item.sheet_info->sheet_id_is_null == file.default_sheet_id_is_null &&
+          name == file.default_sheet_id)
         ++matches;
     }
     if (out.file_info_blocks.size() == 1) {
@@ -121,6 +122,129 @@ const SavedItem *sheet_item(const ProductData &data, SheetItemRef ref) noexcept 
     return nullptr;
   const auto &item = s->items[ref.item];
   return item.parent == 0 && item.complete && item.sheet_info ? &item : nullptr;
+}
+struct SheetSourceIndex::Impl {
+  using Guid = std::array<uint8_t, 16>;
+  struct Context {
+    Id block = none;
+    bool duplicate = false, loaded = false;
+    std::map<Guid, std::vector<Id>> by_source;
+  };
+  const ProductData &data;
+  ExternalReferenceScope scope;
+  std::optional<ExternalReferenceIndex> xrefs;
+  std::unordered_map<std::string_view, Context> contexts;
+
+  Impl(const ProductData &products, const NwfData *nwf)
+      : data(products), scope(external_reference_scope(products)) {
+    if (scope.table)
+      xrefs.emplace(*scope.table);
+    for (Id i = 0; i < data.chunks.size(); ++i) {
+      const auto [name, kind] = sheet_parts(data.chunks[i].name);
+      if (kind != "LcOpNwfSceneSet")
+        continue;
+      auto &context = contexts[name];
+      if (context.block == none)
+        context.block = i;
+      else
+        context.duplicate = true;
+    }
+    if (!nwf)
+      return;
+    auto add = [&](std::string_view name, Id block,
+                   const std::vector<NwfReference> &refs) {
+      const auto it = contexts.find(name);
+      if (it == contexts.end() || it->second.block != block)
+        return;
+      auto &context = it->second;
+      if (context.duplicate || context.loaded) {
+        context.duplicate = true;
+        return;
+      }
+      context.loaded = true;
+      detail::require(refs.size() < none, "sheet reference count limit");
+      for (Id i = 0; i < refs.size(); ++i)
+        if (refs[i].source_guid != Guid{})
+          context.by_source[refs[i].source_guid].push_back(i);
+    };
+    add(nwf->path_map_namespace, nwf->scene_set_chunk, nwf->references);
+    for (const auto &c : nwf->additional_contexts)
+      add(c.name_space, c.scene_set_chunk, c.references);
+  }
+
+  const SavedSheetInfo *info(SheetItemRef ref) const {
+    auto *item = sheet_item(data, ref);
+    if (!item || data.chunks[ref.block].name != "LcOpOdyFileInfoChunk")
+      return nullptr;
+    const auto &saved = std::get<SavedItems>(data.blocks[ref.block].value);
+    if (saved.root_count != 1 || !ref.item || !saved.items[0].complete ||
+        !saved.items[0].file_info)
+      return nullptr;
+    return &*item->sheet_info;
+  }
+};
+SheetSourceIndex::SheetSourceIndex(const ProductData &data, const NwfData *nwf)
+    : impl(std::make_shared<Impl>(data, nwf)) {}
+SheetInitialPath SheetSourceIndex::initial_path(SheetItemRef ref) const {
+  SheetInitialPath result;
+  result.scope = impl->scope.status;
+  result.xref_block = impl->scope.block;
+  const auto *info = impl->info(ref);
+  if (!info || !info->initial_file)
+    return result;
+  ExternalReadPathResolution read;
+  if (info->initial_file_is_null || info->legacy_file_and_sheet_is_null) {
+    read.status = ExternalReadPathStatus::null_path;
+  } else {
+    auto source = detail::xref_string(*info->initial_file, true);
+    if (!source.valid) {
+      read.status = ExternalReadPathStatus::invalid_encoding;
+      read.path = std::move(source.value);
+    } else if (impl->xrefs) {
+      read = impl->xrefs->query_path(source.value);
+    } else if (result.scope == ExternalReferenceScopeStatus::absent ||
+               source.value.empty()) {
+      read.path = std::move(source.value);
+    } else {
+      return result;
+    }
+  }
+  result.file = std::move(read);
+  return result;
+}
+SheetSourceLink SheetSourceIndex::source_link(SheetItemRef ref) const {
+  using Status = SheetSourceStatus;
+  SheetSourceLink result;
+  const auto *info = impl->info(ref);
+  if (!info)
+    return result;
+  if (info->sheet_id_is_null) {
+    result.status = Status::no_scene_set;
+    return result;
+  }
+  const auto it = impl->contexts.find(info->sheet_id);
+  if (it == impl->contexts.end()) {
+    result.status = Status::no_scene_set;
+    return result;
+  }
+  const auto &context = it->second;
+  if (context.duplicate) {
+    result.status = Status::duplicate_scene_set;
+    return result;
+  }
+  result.scene_set = context.block;
+  if (!context.loaded)
+    result.status = Status::context_unavailable;
+  else if (!info->source_guid || *info->source_guid == Impl::Guid{})
+    result.status = Status::no_source_guid;
+  else if (auto match = context.by_source.find(*info->source_guid);
+           match != context.by_source.end()) {
+    result.references = match->second;
+    result.status = result.references.size() == 1 ? Status::unique
+                                                  : Status::ambiguous;
+  } else
+    result.status = Status::unmatched;
+  return result;
 }
 SheetGuidStatus sheet_scene_guid(const ProductData &data, SheetItemRef ref,
                                  Id block) noexcept {

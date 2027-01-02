@@ -4031,6 +4031,10 @@ struct SavedSheetInfo {
   std::optional<std::string> legacy_file_and_sheet;
   std::optional<std::string> initial_sheet_display_name;
   std::optional<std::array<uint8_t, 16>> source_guid;
+  // The pre-431 combined field has its own marker. Absent fields stay false.
+  bool sheet_id_is_null = false, initial_file_is_null = false,
+       initial_sheet_is_null = false, legacy_file_and_sheet_is_null = false,
+       initial_sheet_display_name_is_null = false;
 };
 struct SavedFileInfo {
   std::string default_sheet_id;
@@ -4038,6 +4042,7 @@ struct SavedFileInfo {
   std::optional<std::array<uint8_t, 16>> source_guid, file_version_guid;
   std::vector<Id>
       default_sheet_matches; // SavedItems.items; preserves ambiguity
+  bool default_sheet_id_is_null = false;
 };
 enum class SavedLightKind : uint32_t {
   point = 82, distant = 83, spot = 84, web = 85
@@ -4781,6 +4786,7 @@ struct ProteinUriReadResolution {
 // Build once for a caller-selected XRef scope. Exact case-sensitive keys;
 // no basename/prefix matching or filesystem access. Keep the source table
 // alive and unchanged while the index and its returned views are used.
+struct NwfData;
 class ExternalReferenceIndex {
   struct Impl;
   std::shared_ptr<const Impl> impl;
@@ -4789,6 +4795,9 @@ class ExternalReferenceIndex {
 
 public:
   explicit ExternalReferenceIndex(const ExternalReferenceTable &);
+  // Borrows NwfData::path_remaps, shared by all contexts in that document.
+  explicit ExternalReferenceIndex(const NwfData &);
+  ExternalReadPathResolution scene_path(const NwfReference &) const;
   ExternalPathResolution resolve(const ExternalGeometry &) const;
   // UTF-8 stream read semantics: NUL termination, native conversion and last
   // matching table entry. Raw inspection above retains exact saved byte keys.
@@ -5463,6 +5472,34 @@ enum class SheetDefaultStatus {
   absent, incomplete, ambiguous, unmatched, matched
 };
 enum class SheetGuidStatus { unavailable, equal, different };
+enum class SheetSourceStatus : uint8_t {
+  invalid_item, no_scene_set, duplicate_scene_set, context_unavailable,
+  no_source_guid, unmatched, unique, ambiguous
+};
+struct SheetSourceLink {
+  SheetSourceStatus status = SheetSourceStatus::invalid_item;
+  Id scene_set = none; // directory index of the unique local SceneSet
+  // Positions in that SceneSet's references. Only nonzero source GUIDs.
+  std::span<const Id> references;
+};
+struct SheetInitialPath {
+  ExternalReferenceScopeStatus scope = ExternalReferenceScopeStatus::absent;
+  Id xref_block = none;
+  // Absent for missing fields, invalid items or an indeterminate root table.
+  std::optional<ExternalReadPathResolution> file;
+};
+// Supply products and optional NWF contexts from the same document. Keep
+// both immutable and alive. Returned spans borrow the index, including
+// duplicate root-table keys and repeated reference occurrences.
+class SheetSourceIndex {
+  struct Impl;
+  std::shared_ptr<const Impl> impl;
+
+public:
+  explicit SheetSourceIndex(const ProductData &, const NwfData * = nullptr);
+  SheetInitialPath initial_path(SheetItemRef) const;
+  SheetSourceLink source_link(SheetItemRef) const;
+};
 struct SheetCatalog {
   std::vector<SheetScope> scopes;
   std::vector<Id> file_info_blocks;
@@ -5517,7 +5554,7 @@ public:
   NwfData read_nwf_sheet(std::string_view id) const;
   // Catalog reads only FileInfo and schema dependencies. Sheet products
   // also include scene properties, backgrounds, lights, headlights,
-  // current views and thumbnails.
+  // current views, thumbnails and the root XRef table.
   SheetCatalog read_sheet_catalog() const;
   ProductData read_sheet_products() const;
   NwfData read_nwf() const;
@@ -5690,6 +5727,9 @@ struct ProjectNode {
   Id appearance_owner = none;
   Id first_default_owner = none, first_default_snapshot = none;
   std::shared_ptr<const ModelIndex> appearance_reset_index;
+  // Last matching root XRef row in the parent NWF, before caller remaps.
+  Id scene_xref_entry = none;
+  bool scene_caller_remapped = false;
 };
 struct ProjectAppearance {
   Id source = none, model = none,

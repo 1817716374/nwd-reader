@@ -2,6 +2,8 @@
 #include "spatial_rules.hpp"
 #include "guid_store.hpp"
 #include "nwc_companion.hpp"
+#include "xref_string.hpp"
+#include <nwd/sheet.hpp>
 #include "geometry_stream.hpp"
 #include "blowfish.hpp"
 #include <cctype>
@@ -776,7 +778,8 @@ void read_zone(Cursor &r, SavedItem &item, uint32_t version) {
 void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
            std::span<const SchemaDefinition> schemas, const Options &options,
            ObjectReader &objects, unsigned depth, uint32_t child_list = 0,
-           Id fixed_type = none) {
+           Id fixed_type = none,
+           std::vector<SheetAttachment> *attachments = nullptr) {
   require(depth < 128, "saved item nesting limit");
   for (uint32_t k = 0; k < n; ++k) {
     require(out.items.size() < options.max_objects && out.items.size() < none,
@@ -788,6 +791,8 @@ void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
     s.child_list = child_list;
     s.offset = r.pos;
     s.type = fixed_type == none ? r.u32() : fixed_type;
+    if (parent != none && out.items[parent].type == 70)
+      require(s.type == 71, "file info contains non-sheet child");
     s.name = r.string(&s.name_is_null);
     if (version <= 2) {
       auto text = r.string();
@@ -843,15 +848,15 @@ void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
       break;
     case 71: {
       auto &v = s.sheet_info.emplace();
-      v.sheet_id = r.string();
+      v.sheet_id = r.string(&v.sheet_id_is_null);
       v.sheet_type = r.u32();
       for (auto n = count(r, options.max_objects); n; --n)
         v.property_categories.push_back(objects.object(r));
       if (version >= 431) {
-        v.initial_file = r.string();
-        v.initial_sheet = r.string();
+        v.initial_file = r.string(&v.initial_file_is_null);
+        v.initial_sheet = r.string(&v.initial_sheet_is_null);
       } else if (version >= 222) {
-        v.legacy_file_and_sheet = r.string();
+        v.legacy_file_and_sheet = r.string(&v.legacy_file_and_sheet_is_null);
         const auto &combined = *v.legacy_file_and_sheet;
         const auto separator = combined.find('?');
         v.initial_file = combined.substr(0, separator);
@@ -859,9 +864,24 @@ void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
           v.initial_sheet = combined.substr(separator + 1);
       }
       if (version >= 251)
-        v.initial_sheet_display_name = r.string();
+        v.initial_sheet_display_name =
+            r.string(&v.initial_sheet_display_name_is_null);
       if (version >= 246)
         guid(r, v.source_guid.emplace());
+      if (attachments) {
+        for (auto role : {SheetFileRole::thumbnail, SheetFileRole::backing_file}) {
+          if (!boolean(r))
+            continue;
+          auto &entry = attachments->emplace_back();
+          entry.item = id;
+          entry.role = role;
+          entry.offset = r.pos;
+          const auto slot = role == SheetFileRole::thumbnail ? 0u : 1u;
+          entry.file = read_embedded_asset(r, {}, none, slot,
+                                           options.max_decoded_chunk);
+          entry.end_offset = r.pos;
+        }
+      }
       break;
     }
     case 82:
@@ -965,14 +985,14 @@ void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
     }
     if (children)
       items(r, out, id, children, version, schemas, options, objects,
-            depth + 1);
+            depth + 1, 0, none, attachments);
     // Recursing can reallocate out.items. Reacquire the parent by index.
     auto type = out.items[id].type;
     if (type == 86)
       read_zone(r, out.items[id], version);
     if (type == 70) {
       auto &v = *out.items[id].file_info;
-      v.default_sheet_id = r.string();
+      v.default_sheet_id = r.string(&v.default_sheet_id_is_null);
       for (auto n = count(r, options.max_objects); n; --n)
         v.property_categories.push_back(objects.object(r));
       if (version >= 306) {
@@ -981,9 +1001,8 @@ void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
       }
       for (Id j = id + 1; j < out.items.size(); ++j) {
         const auto &sheet = out.items[j];
-        require(sheet.parent != id || sheet.sheet_info.has_value(),
-                "file info contains non-sheet child");
         if (sheet.parent == id && sheet.sheet_info &&
+            sheet.sheet_info->sheet_id_is_null == v.default_sheet_id_is_null &&
             sheet.sheet_info->sheet_id == v.default_sheet_id)
           v.default_sheet_matches.push_back(j);
       }
@@ -2430,6 +2449,163 @@ void detail::bind_product_paths(ProductBlock &block, std::string_view chunk,
       block.value);
 }
 #include "sheet_catalog.inc"
+SheetFileInfoData decode_sheet_file_info(
+    std::span<const uint8_t> bytes, uint32_t version, SheetStreamProfile profile,
+    uint32_t context, Options options,
+    std::span<const SchemaDefinition> schemas) {
+  using namespace detail;
+  require(profile == SheetStreamProfile::freedom_2013 ||
+              profile == SheetStreamProfile::manage_2026,
+          "unknown sheet stream profile");
+  require(version <= 450 && (profile != SheetStreamProfile::freedom_2013 ||
+                             version < 431),
+          "unsupported sheet stream version");
+  require(context <= 3 || (context == 6 &&
+                            profile == SheetStreamProfile::manage_2026),
+          "unsupported sheet stream context");
+  require(bytes.size() <= options.max_decoded_chunk,
+          "sheet file information size limit");
+  SheetFileInfoData result;
+  result.serialized_file_slots = context != 0;
+  auto &saved = result.saved;
+  saved.root_count = 1;
+  Cursor r(bytes, "sheet file information");
+  ObjectReader objects(bytes, saved.objects, version, options, nullptr, false,
+                       schemas);
+  items(r, saved, none, 1, version, schemas, options, objects, 0, 0, 70,
+        result.serialized_file_slots ? &result.attachments : nullptr);
+  r.exact();
+  return result;
+}
+
+static char16_t sheet_separator(SheetStreamProfile profile) {
+  if (profile == SheetStreamProfile::freedom_2013)
+    return u'?';
+  detail::require(profile == SheetStreamProfile::manage_2026,
+                  "unknown sheet stream profile");
+  return u'\n';
+}
+SheetFileKey split_sheet_file_key(std::u16string_view key,
+                                  SheetStreamProfile profile) {
+  key = key.substr(0, key.find(u'\0'));
+  const auto i = key.find(sheet_separator(profile));
+  if (i == key.npos)
+    return {key, std::nullopt};
+  return {key.substr(0, i), key.substr(i + 1)};
+}
+std::u16string combine_sheet_file_key(std::u16string_view file,
+                                      std::u16string_view sheet,
+                                      SheetStreamProfile profile) {
+  const auto separator = sheet_separator(profile);
+  std::u16string result(file.substr(0, file.find(u'\0')));
+  sheet = sheet.substr(0, sheet.find(u'\0'));
+  if (!sheet.empty()) {
+    result.push_back(separator);
+    result.append(sheet);
+  }
+  return result;
+}
+SheetCacheSelection sheet_cache_selection(const SavedItems &file_info,
+                                          std::u16string_view requested) {
+  using Status = SheetCacheStatus;
+  SheetCacheSelection result;
+  const auto &items = file_info.items;
+  if (file_info.root_count != 1 || items.empty() || !items[0].file_info ||
+      !items[0].complete || items.size() > size_t(INT32_MAX))
+    return result;
+  const auto &file = *items[0].file_info;
+  // FindSheet and IndexOfSheetId distinguish null from an allocated empty
+  // string and compare the UTF-16 units through the first zero.
+  auto lookup = [&](const std::optional<std::u16string> &key, Id &first,
+                    uint32_t &matches) {
+    for (Id i = 1; i < items.size(); ++i) {
+      const auto &item = items[i];
+      if (item.parent != 0 || !item.complete || !item.sheet_info)
+        return false;
+      const auto &info = *item.sheet_info;
+      if (key.has_value() == info.sheet_id_is_null)
+        continue;
+      if (key) {
+        const auto id = detail::xref_string(info.sheet_id, true);
+        if (!id.valid) {
+          result.status = Status::invalid_encoding;
+          return false;
+        }
+        if (*key != id.value)
+          continue;
+      }
+      if (!matches++)
+        first = i;
+    }
+    return true;
+  };
+  requested = requested.substr(0, requested.find(u'\0'));
+  if (!requested.empty()) {
+    result.sheet.emplace(requested);
+  } else {
+    std::optional<std::u16string> current;
+    if (!file.default_sheet_id_is_null) {
+      auto id = detail::xref_string(file.default_sheet_id, true);
+      if (!id.valid) {
+        result.status = Status::invalid_encoding;
+        return result;
+      }
+      current = std::move(id.value);
+    }
+    if (!lookup(current, result.current, result.current_matches))
+      return result;
+    if (result.current == none) {
+      result.status = Status::current_not_found;
+      return result;
+    }
+    const auto &info = *items[result.current].sheet_info;
+    if (info.initial_sheet && !info.initial_sheet_is_null) {
+      auto id = detail::xref_string(*info.initial_sheet, true);
+      if (!id.valid) {
+        result.status = Status::invalid_encoding;
+        return result;
+      }
+      result.sheet = std::move(id.value);
+    }
+  }
+  if (!lookup(result.sheet, result.selected, result.selected_matches))
+    return result;
+  if (result.selected == none) {
+    result.status = Status::unindexed;
+  } else {
+    result.status = Status::indexed;
+    // FileInfo has only direct, leaf SheetInfo children, checked above.
+    result.sheet_index = static_cast<int32_t>(result.selected - 1);
+  }
+  return result;
+}
+std::optional<std::u16string> sheet_cache_filename(std::u16string_view file,
+                                                   int32_t sheet_index,
+                                                   SheetStreamProfile profile) {
+  detail::require(profile == SheetStreamProfile::freedom_2013 ||
+                      profile == SheetStreamProfile::manage_2026,
+                  "unknown sheet stream profile");
+  file = file.substr(0, file.find(u'\0'));
+  if (file.empty() || sheet_index < -1)
+    return std::nullopt;
+  const bool legacy = profile == SheetStreamProfile::freedom_2013;
+  const auto end = file.find_last_of(legacy ? u"\\." : u"\\/.");
+  auto stem = end != file.npos && file[end] == u'.' ? file.substr(0, end) : file;
+  const size_t limit = legacy ? 260 : 255;
+  if (stem.size() + 4 >= limit)
+    return std::nullopt;
+  std::u16string name(stem);
+  if (sheet_index != -1) {
+    name.push_back(u'-');
+    for (char c : std::to_string(sheet_index))
+      name.push_back(static_cast<char16_t>(c));
+  }
+  name += u".nwc";
+  if (name == file || name.size() >= limit)
+    return std::nullopt;
+  return name;
+}
+
 SheetCatalog Document::read_sheet_catalog() const {
   return sheet_catalog(read_products_impl(ProductFilter::catalog, {}));
 }
@@ -2481,7 +2657,8 @@ ProductData Document::read_products_impl(
       kind.remove_prefix(pos + 1);
     if ((filter == ProductFilter::catalog &&
          c.name != "LcOpOdyFileInfoChunk") ||
-        (filter == ProductFilter::sheet && !sheet_product(kind)) ||
+        (filter == ProductFilter::sheet && !sheet_product(kind) &&
+         c.name != "LcOpXRefTable") ||
         (selected && detail::outside_sheet(c.name, *selected)))
       return;
     auto &b = out.blocks[i];

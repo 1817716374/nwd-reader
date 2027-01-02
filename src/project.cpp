@@ -683,20 +683,22 @@ class Loader {
       return {};
     return {found.begin()->second, "resolved"};
   }
-  Resolution resolve_path(
-      const std::filesystem::path &owner, const std::filesystem::path &p,
-      const std::vector<std::pair<std::string, std::string>> &remaps = {}) {
+  std::optional<Resolution>
+  caller_remap(const std::filesystem::path &p) {
+    if (options.remaps.empty())
+      return std::nullopt;
+    const auto k = key(p);
     std::vector<std::filesystem::path> candidates;
     for (const auto &[from, to] : options.remaps)
-      if (key(path(from)) == key(p))
+      if (key(path(from)) == k)
         candidates.push_back(to);
-    if (!candidates.empty())
-      return choose(candidates);
-    for (const auto &[from, to] : remaps)
-      if (key(path(from)) == key(p)) {
-        auto t = path(to);
-        candidates.push_back(t.is_absolute() ? t : owner.parent_path() / t);
-      }
+    if (candidates.empty())
+      return std::nullopt;
+    return choose(candidates);
+  }
+  Resolution locate(const std::filesystem::path &owner,
+                    const std::filesystem::path &p) {
+    std::vector<std::filesystem::path> candidates;
     if (p.is_relative())
       candidates.push_back(owner.parent_path() / p);
     auto r = choose(candidates);
@@ -715,10 +717,11 @@ class Loader {
     }
     return choose(candidates);
   }
-  Resolution
-  resolve(const std::filesystem::path &owner, const std::string &requested,
-          const std::vector<std::pair<std::string, std::string>> &remaps = {}) {
-    return resolve_path(owner, path(requested), remaps);
+  Resolution resolve_path(const std::filesystem::path &owner,
+                          const std::filesystem::path &p) {
+    if (auto result = caller_remap(p))
+      return *result;
+    return locate(owner, p);
   }
   // Keep the directory identity used for validation through the scene read.
   struct Companion {
@@ -770,12 +773,44 @@ class Loader {
     return entry.metadata.get();
   }
 
-  Resolution resolve_scene(const std::filesystem::path &owner,
+  // One immutable index per shared NWF source. The backing NwfData lives
+  // on the heap even when the project source vector grows during recursion.
+  std::map<Id, ExternalReferenceIndex> scene_xrefs;
+
+  Resolution resolve_scene(const std::filesystem::path &owner, Id sid,
                            const NwfData &data, const NwfReference &r,
                            ProjectNode &node) {
-    auto direct = resolve(owner, r.original_path, data.path_remaps);
-    if (!options.use_nwc_companions || direct.status == "ambiguous" ||
-        r.original_path.empty())
+    if (r.original_path_is_null)
+      return {{}, "null_path"};
+    auto &index = scene_xrefs.try_emplace(sid, data).first->second;
+    auto read = index.scene_path(r);
+    node.scene_xref_entry = read.entry;
+    if (read.status == ExternalReadPathStatus::invalid_encoding)
+      return {{}, "invalid_encoding"};
+    if (r.original_path.empty() || r.original_path.front() == '\0')
+      return {{}, "empty_path"};
+    // An explicit original-path override also wins over a stale XRef.
+    if (!options.remaps.empty()) {
+      const auto raw = r.original_path.substr(0, r.original_path.find('\0'));
+      if (auto mapped = caller_remap(path(raw))) {
+        node.scene_caller_remapped = true;
+        return *mapped;
+      }
+    }
+    if (read.path.empty())
+      return {{}, "empty_path"};
+    if (read.table_encoding_replaced)
+      return {{}, "invalid_encoding"};
+    auto original = path(std::move(read.path));
+    if (read.entry != none && !options.remaps.empty()) {
+      if (auto mapped = caller_remap(original)) {
+        node.scene_caller_remapped = true;
+        return *mapped;
+      }
+    }
+    // ReadXRef selects a single effective path before local file lookup.
+    auto direct = locate(owner, original);
+    if (!options.use_nwc_companions || direct.status == "ambiguous")
       return direct;
     if (r.cache_format == NwfCacheFormat::nw5_validation) {
       // Old projects may reference a directly readable source (e.g. 3DS).
@@ -786,13 +821,9 @@ class Loader {
                r.cache_format != NwfCacheFormat::plugin_options ||
                r.cache_plugins.empty())
       return direct;
-    auto original = path(r.original_path);
     const auto ext = key(original.extension());
     if (ext.empty() || ext == ".nwc" || ext == ".nwd" || ext == ".nwf")
       return direct;
-    for (const auto &[from, to] : options.remaps)
-      if (key(path(from)) == key(original))
-        return direct;
     if (direct.status == "resolved" &&
         key(direct.file.extension()) != ext)
       return direct;
@@ -862,7 +893,7 @@ class Loader {
       // have no container directory or Navisworks XRef table.
       r.uses_xref = false;
       try {
-        auto target = resolve(owner, requested);
+        auto target = resolve_path(owner, path(requested));
         r.status = target.status;
         r.file = target.file;
       } catch (const std::exception &e) {
@@ -882,13 +913,7 @@ class Loader {
       std::optional<Resolution> caller_override;
       if (!null && (wide.valid || !binary) && !wide.value.empty() &&
           !options.remaps.empty()) {
-        std::vector<std::filesystem::path> candidates;
-        const auto original_key = key(path(wide.value));
-        for (const auto &[from, to] : options.remaps)
-          if (key(path(from)) == original_key)
-            candidates.push_back(to);
-        if (!candidates.empty())
-          caller_override = choose(candidates);
+        caller_override = caller_remap(path(wide.value));
       }
       r.source_encoding_replaced = !null && !wide.valid;
       if (null) {
@@ -4139,7 +4164,7 @@ class Loader {
       n.legacy_override_patch = r.legacy_override_patch;
       n.name = r.display_name.empty() ? r.name : r.display_name;
       n.requested_path = r.original_path;
-      auto resolved = resolve_scene(file, *nwf, r, n);
+      auto resolved = resolve_scene(file, sid, *nwf, r, n);
       auto child = static_cast<Id>(out.nodes.size());
       n.status = resolved.status;
       out.nodes.push_back(std::move(n));
