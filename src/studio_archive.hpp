@@ -103,7 +103,7 @@ struct Topology {
   // Partition in reverse submission order, marking on pop. Each undirected edge
   // can have two members per group. Only one remaining candidate can
   // extend an unpaired edge, even when other groups share that edge.
-  bool partition() {
+  template <class UV> bool partition(const UV &uv) {
     struct Edge {
       Id key, corner;
     };
@@ -211,8 +211,10 @@ struct Topology {
           corners[c].mate = none;
       }
     }
-    // Visit edge runs by first corner, preserving the order of additions
-    // within a smoothing fan. Same-direction mates affect traversal only.
+    if (order.size() != faces.size())
+      return false;
+    // Only a unique neighbor can continue a smoothing fan. The manifold
+    // pass may have paired faces on a busier edge within one group.
     const auto threshold = std::cos(0.5);
     auto join = [&](Id a, Id b) {
       auto &s = corners[a].smooth;
@@ -220,7 +222,7 @@ struct Topology {
     };
     for (Id i = 0; i < corners.size(); ++i) {
       auto r = runs[i];
-      if (edges[r.begin].corner != i)
+      if (r.end - r.begin != 2 || edges[r.begin].corner != i)
         continue;
       for (Id k = r.begin; k < r.end; ++k) {
         auto a = edges[k].corner, b = corners[a].mate;
@@ -237,7 +239,32 @@ struct Topology {
         join(turn(a), b);
       }
     }
-    return order.size() == faces.size();
+    smooth();
+    // Strips have their own adjacency. Match both endpoint attributes
+    // against all remaining reversed edges, including across groups.
+    for (auto &v : corners)
+      v.mate = none;
+    auto same = [&](Id a, Id b) {
+      return corners[a].normal == corners[b].normal && uv(a) == uv(b);
+    };
+    for (auto face : order)
+      for (Id a = 3 * face; a < 3 * face + 3; ++a) {
+        if (corners[a].mate != none)
+          continue;
+        const auto r = runs[a];
+        for (Id j = r.end; j > r.begin; --j) {
+          const auto b = edges[j - 1].corner;
+          if (corners[b].mate != none ||
+              corners[a].position == corners[b].position)
+            continue;
+          if (same(a, turn(b)) && same(turn(a), b)) {
+            corners[a].mate = b;
+            corners[b].mate = a;
+            break;
+          }
+        }
+      }
+    return true;
   }
 
   // Average the unit face normals per fan, without a second normalization.
@@ -359,26 +386,32 @@ struct Topology {
 inline std::optional<uint32_t> replay(const StudioMesh &mesh,
                                       const StudioPart &part, const Geometry &g,
                                       const Options &options) {
-  const auto &slots = g.strip_indices;
+  const auto &source = g.strip_indices;
   const auto &palette = part.palette_vertices;
   const size_t count = part.strip_faces.size();
   if (!count || count > 2048 || count > options.max_objects ||
-      count > options.max_decoded_chunk / 1024 || slots.size() != 3 * count ||
+      count > options.max_decoded_chunk / 1024 || source.size() != 3 * count ||
       palette.size() > 3 * count ||
       (!part.faces.empty() && part.faces != part.strip_faces))
     return {};
   for (auto i : palette)
-    if (i >= mesh.vertices.size() || (!mesh.uv.empty() && i >= mesh.uv.size()))
+    if (i >= mesh.vertices.size() ||
+        (!mesh.uv.empty() &&
+         (i >= mesh.uv.size() || !std::isfinite(mesh.uv[i][0]) ||
+          !std::isfinite(mesh.uv[i][1]))))
       return {};
   std::vector<Point> points;
   points.reserve(palette.size());
   Point center{};
   if (!positions(mesh, part, points, center))
     return {};
-  Topology graph(count);
-  auto &corners = graph.corners;
+  auto texture = [&](Id v) {
+    return mesh.uv.empty() ? std::array<float, 2>{} : mesh.uv[palette[v]];
+  };
+  std::vector<Id> slots, canonical(points.size());
+  slots.reserve(source.size());
   {
-    std::vector<Id> sorted(points.size()), canonical(points.size());
+    std::vector<Id> sorted(points.size());
     std::iota(sorted.begin(), sorted.end(), 0u);
     std::sort(sorted.begin(), sorted.end(),
               [&](Id a, Id b) { return points[a] < points[b]; });
@@ -388,35 +421,72 @@ inline std::optional<uint32_t> replay(const StudioMesh &mesh,
                          ? canonical[sorted[i - 1]]
                          : v;
     }
-    for (Id c = 0; c < slots.size(); ++c) {
-      auto v = slots[c];
-      if (v >= points.size())
-        return {};
-      corners[c].position = canonical[v];
+    // The archive visits source faces newest first. Keep the last face
+    // for each unordered set of position/UV pairs. Never edit source IDs.
+    std::vector<Id> head(2 * count, none), previous(count, none);
+    std::vector<std::array<Id, 3>> keys(count);
+    size_t budget = 64 * count;
+    for (size_t i = count; i > 0; --i) {
+      auto &key = keys[i - 1];
+      for (Id j = 0; j < 3; ++j) {
+        key[j] = source[3 * (i - 1) + j];
+        if (key[j] >= points.size())
+          return {};
+      }
+      std::sort(key.begin(), key.end(),
+                [&](Id a, Id b) { return canonical[a] < canonical[b]; });
+      if (canonical[key[0]] == canonical[key[1]] ||
+          canonical[key[1]] == canonical[key[2]])
+        continue;
+      const auto hash = canonical[key[0]] * 73856093u ^
+                        canonical[key[1]] * 19349663u ^
+                        canonical[key[2]] * 83492791u;
+      auto &first = head[hash % head.size()];
+      bool duplicate = false;
+      for (auto j = first; j != none; j = previous[j]) {
+        if (!budget)
+          return {};
+        --budget;
+        const auto &other = keys[j];
+        if (canonical[key[0]] == canonical[other[0]] &&
+            canonical[key[1]] == canonical[other[1]] &&
+            canonical[key[2]] == canonical[other[2]] &&
+            texture(key[0]) == texture(other[0]) &&
+            texture(key[1]) == texture(other[1]) &&
+            texture(key[2]) == texture(other[2])) {
+          duplicate = true;
+          break;
+        }
+      }
+      if (duplicate)
+        continue;
+      previous[i - 1] = first;
+      first = static_cast<Id>(i - 1);
+      for (Id j = 1; j <= 3; ++j)
+        slots.push_back(source[3 * i - j]);
     }
   }
-  for (Id i = 0; i < count; ++i) {
+  if (slots.empty())
+    return {};
+  std::reverse(slots.begin(), slots.end());
+  Topology graph(slots.size() / 3);
+  auto &corners = graph.corners;
+  for (Id c = 0; c < slots.size(); ++c)
+    corners[c].position = canonical[slots[c]];
+  for (Id i = 0; i < graph.faces.size(); ++i) {
     const auto &a = points[slots[3 * i]];
     auto &n = graph.faces[i].normal;
     n = cross(difference(points[slots[3 * i + 1]], a),
               difference(points[slots[3 * i + 2]], a));
-    if (!normalize(n))
+    // Three distinct collinear points survive with a zero normal.
+    if (n == Point{})
+      n = {};
+    else if (!normalize(n))
       return {};
   }
-  if (!graph.partition())
+  auto uv = [&](Id c) { return texture(slots[c]); };
+  if (!graph.partition(uv))
     return {};
-  graph.smooth();
-  // UV seams break strips but leave the smoothing fan intact.
-  auto uv = [&](Id c) {
-    return mesh.uv.empty() ? std::array<float, 2>{}
-                           : mesh.uv[palette[slots[c]]];
-  };
-  if (!mesh.uv.empty())
-    for (Id c = 0; c < corners.size(); ++c) {
-      auto b = corners[c].mate;
-      if (b != none && c < b && (uv(c) != uv(turn(b)) || uv(turn(c)) != uv(b)))
-        corners[c].mate = corners[b].mate = none;
-    }
   std::vector<Id> emitted, lengths, indices, strip;
   emitted.reserve(slots.size());
   lengths.reserve(count);
