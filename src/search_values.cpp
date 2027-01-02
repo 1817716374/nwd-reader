@@ -1,5 +1,6 @@
 #include "internal.hpp"
 #include "grid_project.hpp"
+#include "search_name_value.hpp"
 #include <cmath>
 #include <limits>
 #include <nwd/attributes.hpp>
@@ -8,6 +9,13 @@ namespace nwd {
 namespace {
 bool floating(uint32_t tag) { return tag <= 11 && ((0xcc2u >> tag) & 1); }
 using Status = SearchValueStatus;
+bool valid_value(const Value &v, SearchValueProfile profile) {
+  if (v.tag != 3)
+    return v.tag <= 16;
+  if (profile == SearchValueProfile::portable)
+    return v.integer == 0 || v.integer == 1;
+  return v.integer >= INT32_MIN && v.integer <= INT32_MAX;
+}
 Status result(bool match) { return match ? Status::match : Status::no_match; }
 std::optional<std::string_view> source_string(const ObjectGraph &g, Id id) {
   if (id == none)
@@ -274,10 +282,8 @@ SearchValueStatus search_value_match(SearchOperator op, SearchValueView a,
                                      const SearchValueOptions &options) {
   if (op < SearchOperator::same_type || op > SearchOperator::within_week)
     return Status::unsupported_operation;
-  if (a.value.tag > 16 || b.value.tag > 16)
-    return Status::unsupported_value;
-  if ((a.value.tag == 3 && a.value.integer != 0 && a.value.integer != 1) ||
-      (b.value.tag == 3 && b.value.integer != 0 && b.value.integer != 1))
+  if (!valid_value(a.value, options.profile) ||
+      !valid_value(b.value, options.profile))
     return Status::unsupported_value;
   if (!search_storage_type_equal(a.value, b.value))
     return Status::no_match;
@@ -288,6 +294,24 @@ SearchValueStatus search_value_match(SearchOperator op, SearchValueView a,
     return text_match(op, source_string(a.strings, a.value.string),
                       source_string(b.strings, b.value.string), options);
   if (op == SearchOperator::equals || op == SearchOperator::not_equals) {
+    if (options.profile == SearchValueProfile::modern_2026) {
+      // Collate returns zero directly for these two same-tag cases. This
+      // affects saved predicates only, never the stored data or index keys.
+      if (tag == 9 || tag == 13)
+        return result(op == SearchOperator::equals);
+      if (tag == 3)
+        return result(((a.value.integer != 0) == (b.value.integer != 0)) ==
+                      (op == SearchOperator::equals));
+      if (tag == 8) {
+        const auto limit = options.max_text_units;
+        auto hit = detail::match_name_labels(
+            op, detail::search_name_label(a, limit, nullptr),
+            detail::search_name_label(b, limit, nullptr));
+        if (hit == NodeMatch::unsupported_value)
+          return Status::unsupported_value;
+        return result(hit == NodeMatch::match);
+      }
+    }
     bool equal = false;
     if (floating(tag) && options.modern_numeric)
       equal = options.modern_numeric->compare(a.value, b.value) == 0;
@@ -349,7 +373,7 @@ SearchValueStatus detail::search_string_value_match(
   if (op < SearchOperator::same_type || op > SearchOperator::within_week)
     return Status::unsupported_operation;
   const auto &v = target.value;
-  if (v.tag > 16 || (v.tag == 3 && v.integer != 0 && v.integer != 1))
+  if (!valid_value(v, options.profile))
     return Status::unsupported_value;
   if (v.tag != 4)
     return Status::no_match;

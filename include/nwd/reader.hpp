@@ -5922,6 +5922,9 @@ public:
   std::optional<int> compare(const Value &candidate,
                              const Value &target) const noexcept;
 };
+// Application-specific handling of nonnumeric values. This is independent
+// of numeric tolerances and category/property name lookup.
+enum class SearchValueProfile { portable, legacy_2017, modern_2026 };
 struct SearchValueOptions {
   SearchTextOptions text;
   // Explicit policy: older search uses exact numeric order; newer applications
@@ -5939,6 +5942,10 @@ struct SearchValueOptions {
   // Enables tolerant numeric equality and order. An explicit compare_numeric
   // callback still overrides the four ordering operators only.
   std::optional<SearchNumericContext> modern_numeric;
+  // Portable keeps both name fields and raw payload equality, rejecting
+  // noncanonical booleans. Modern compares name displays, normalizes booleans
+  // and treats same-tag 9 or 13 as equal for saved searches only.
+  SearchValueProfile profile = SearchValueProfile::portable;
 };
 enum class SearchValueStatus {
   match,

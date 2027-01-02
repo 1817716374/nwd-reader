@@ -1,6 +1,7 @@
 #include "internal.hpp"
 #include <nwd/search.hpp>
 #include "guid_text.hpp"
+#include "search_name_value.hpp"
 #include "schema_property.hpp"
 #include "group_class.hpp"
 #include <nwd/attributes.hpp>
@@ -146,6 +147,7 @@ struct NodeQuery::Impl {
     Status dispatch = Status::match;
     unsigned item = 0;
     SearchValueOptions values;
+    std::optional<detail::SearchNameLabel> target_label;
   };
   const ObjectGraph *graph = nullptr;
   NodeSearchOptions options;
@@ -153,6 +155,8 @@ struct NodeQuery::Impl {
 
   bool needs_guid = false, needs_state = false;
   std::unique_ptr<ObjectGraph> icons, mappings;
+  using EnumLabels = std::vector<detail::SearchNameLabel>;
+  EnumLabels icon_labels, mapping_labels;
   std::array<Name, mapping_name + 1> standards;
   // Only the modern name profile supplies type-specific default categories.
   std::vector<Name> defaults;
@@ -217,6 +221,11 @@ struct NodeQuery::Impl {
       return truth(true); // existence, inversion is outside the value phase
     if (op < SearchOperator::same_type)
       return truth(false);
+    if (v.tag == 8 && c.target_label) {
+      auto candidate = detail::search_name_label(
+          {v, strings, graphs}, c.values.max_text_units, &options);
+      return result(detail::match_name_labels(op, candidate, *c.target_label));
+    }
     return result(status(search_value_match(
         op, {v, strings, graphs}, {c.source.value, *graph, std::span(graph, 1)},
         c.values)));
@@ -303,6 +312,9 @@ struct NodeQuery::Impl {
       if (!id)
         return result(Status::property_context);
       const auto slot = static_cast<Id>(*id);
+      if (c.target_label)
+        return result(detail::match_name_labels(op, icon_labels.at(slot),
+                                                *c.target_label));
       if (!icons || icons->objects[slot].strings.empty())
         return result(Status::name_context);
       icon.reference = {0, slot};
@@ -597,10 +609,15 @@ struct NodeQuery::Impl {
                                       *op == SearchOperator::not_equals)) {
         const auto attr = presenter_attribute(g, attribute->object);
         const auto slot = static_cast<Id>(*attr->mapping);
-        if (!mappings || mappings->objects[slot].strings.empty())
+        if (c.target_label)
+          r = result(detail::match_name_labels(*op, mapping_labels.at(slot),
+                                               *c.target_label));
+        else if (!mappings || mappings->objects[slot].strings.empty())
           return result(Status::name_context);
-        v.reference = {0, slot};
-        r = value(c, v, *mappings, std::span(mappings.get(), 1));
+        else {
+          v.reference = {0, slot};
+          r = value(c, v, *mappings, std::span(mappings.get(), 1));
+        }
       } else
         r = value(c, v, g, model.graphs);
       r.source = PropertyReference{*attribute, none, ScalarField::presenter_mapping};
@@ -694,7 +711,21 @@ NodeQuery::NodeQuery(const ObjectGraph &graph,
     }
     return out->normalize(n);
   };
-  auto enum_labels = [&](Id size, auto key_at) {
+  auto enum_labels = [&](Id size, auto key_at, Impl::EnumLabels &resolved) {
+    if (out->options.values.profile == SearchValueProfile::modern_2026) {
+      resolved.reserve(size);
+      for (Id j = 0; j < size; ++j) {
+        auto key = key_at(j);
+        auto n = standard(key);
+        if (!n.available || !n.display_known ||
+            (!n.value.display && !labels.contains(key)))
+          resolved.push_back({NodeMatch::name_context, {}});
+        else
+          resolved.push_back(detail::search_label(
+              n.value.display, out->options.values.max_text_units));
+      }
+      return std::unique_ptr<ObjectGraph>{};
+    }
     std::unique_ptr<ObjectGraph> graph;
     for (Id j = 0; j < size; ++j) {
       auto key = key_at(j);
@@ -713,6 +744,9 @@ NodeQuery::NodeQuery(const ObjectGraph &graph,
     }
     return graph;
   };
+  auto mapping_key = [](Id i) {
+    return presenter_mapping_key(static_cast<PresenterMapping>(i));
+  };
   out->standards[0] = standard("LcOaNode");
   for (unsigned i = 1; i < nat64_name; ++i)
     out->standards[i] = standard(item_names[i - 1]);
@@ -720,9 +754,8 @@ NodeQuery::NodeQuery(const ObjectGraph &graph,
     out->standards[nat64_name] = standard("LcOaNat64AttributeValue");
     out->standards[text_name] = standard("LcOaTextAttributeText");
     out->standards[mapping_name] = standard(presenter_mapping_property);
-    out->mappings = enum_labels(6, [](Id i) {
-      return presenter_mapping_key(static_cast<PresenterMapping>(i));
-    });
+    if (out->options.values.profile != SearchValueProfile::modern_2026)
+      out->mappings = enum_labels(6, mapping_key, out->mapping_labels);
     if (out->options.name_profile == NodeNameProfile::modern_2026) {
       out->defaults.resize(201);
       for (Id i = 0; i < out->defaults.size(); ++i) {
@@ -739,6 +772,12 @@ NodeQuery::NodeQuery(const ObjectGraph &graph,
     Impl::Condition v;
     v.source = c;
     v.values = out->options.values;
+    if (v.values.profile == SearchValueProfile::modern_2026 &&
+        c.value.tag == 8 && (c.operation() == SearchOperator::equals ||
+                             c.operation() == SearchOperator::not_equals))
+      v.target_label = detail::search_name_label(
+          {c.value, graph, std::span(&graph, 1)}, v.values.max_text_units,
+          &out->options);
     if (c.category != none)
       v.category = out->normalize(name(graph, c.category));
     if (c.property != none)
@@ -761,16 +800,24 @@ NodeQuery::NodeQuery(const ObjectGraph &graph,
         }
         if (hit == Status::match) {
           v.item = i;
-          if (i == 5 && !out->icons)
-            out->icons = enum_labels(9, [](Id j) {
-              return node_icon_key(static_cast<NodeIcon>(j));
-            });
+          if (i == 5 && !out->icons && out->icon_labels.empty() &&
+              (v.target_label ||
+               v.values.profile != SearchValueProfile::modern_2026))
+            out->icons = enum_labels(
+                9, [](Id j) { return node_icon_key(static_cast<NodeIcon>(j)); },
+                out->icon_labels);
           out->needs_guid |= i == 4;
           out->needs_state |= i == 6 || i == 7;
           break;
         }
       }
     }
+    if (v.target_label && v.dispatch == Status::no_match && v.property &&
+        out->options.serialized_properties && !out->options.stored_fields_only &&
+        out->mapping_labels.empty() &&
+        out->standard(*v.property, mapping_name, c.options,
+                      Impl::NameUse::property) == Status::match)
+      out->mappings = enum_labels(6, mapping_key, out->mapping_labels);
     out->conditions.push_back(std::move(v));
   }
   impl_ = std::move(out);

@@ -102,6 +102,8 @@ struct NodeSearchOptions {
   // Optional runtime resource/alias normalization. Returned string views must
   // outlive this query. nullopt means unresolved context, not a null name.
   // Raw source names are used when absent; no runtime flags are then invented.
+  // Also resolves tag-8 value labels for SearchValueProfile::modern_2026,
+  // including the saved target. Null references bypass resource resolution.
   std::function<std::optional<NodeNameView>(NodeNameView)> resolve_name;
   // Effective visibility of internal Item fields (class internal name and
   // creator): constructor flag OR WhichProps bit1. Unknown by default.

@@ -4287,6 +4287,33 @@ nwd::PropertyLocatorIndex index(model, options);
 - In node queries, `stored_fields_only` excludes generated fields. Modern name matching supplies known internal category names only when an explicit class is absent. Supply localized labels via `standard_display_names`. Check for `name_context` or `property_context` when names are unavailable or missing format settings can change a match.
 - The property tree indexes scalars only for explicit categories and configured field labels. With `SelectionSearchOptions::property_tree`, each model uses its owning scene's version. Generated fields set `PropertyReference::property` to `none`. Read `scalar` to identify the field and `attribute` to locate its source.
 
+## 保存搜索的名称值和布尔值 / Name and Boolean values in saved searches
+
+```cpp
+#include <nwd/search.hpp>
+
+nwd::NodeSearchOptions saved_value_options() {
+    nwd::NodeSearchOptions options;
+    options.stored_fields_only = true;
+    options.values.profile = nwd::SearchValueProfile::modern_2026;
+    return options;
+}
+```
+
+把选项传给 `NodeQuery` 或赋给 `SelectionSearchOptions::query`。直接使用 `search_value_match` 时设置 `SearchValueOptions::profile`。类别与字段查找由 `name_profile` 控制，数值容差由 `modern_numeric` 控制，三者可独立选择。文件版本无法确定用户运行搜索时的应用设置。
+
+Pass these options to `NodeQuery` or assign them to `SelectionSearchOptions::query`. For `search_value_match`, set `SearchValueOptions::profile` directly. Select category and field lookup with `name_profile` and numeric tolerances with `modern_numeric` independently. The file version alone cannot identify the application's search settings.
+
+| 值比较 / Value profile | 名称值（8） / Name (8) | 布尔值（3） / Boolean (3) | 标签 9、13 / Tags 9 and 13 |
+|---|---|---|---|
+| `portable`（默认 / default） | 显示名和内部名 / Both fields | 仅 0、1 / Only 0 and 1 | 比较内容 / Compare payloads |
+| `legacy_2017` | 显示名和内部名 / Both fields | 比较原始 32 位值 / Compare raw 32-bit values | 比较内容 / Compare payloads |
+| `modern_2026`（2026/2027） | 仅显示名，区分大小写 / Case-sensitive display only | 非零为真 / Nonzero is true | 同标签即相等 / Equal within each tag |
+
+这些规则只用于搜索条件。标签 9 的字符串和标签 13 的二维点仍保留原始内容。名称引用为空时，新版按空显示名指针处理，与零长度字符串区分。节点查询可用 `resolve_name` 解析本地化的候选名称和目标名称，包括节点图标及 Presenter 映射。回调返回的文本须在查询期间有效。缺少必要资源时返回 `NodeMatch::name_context`。同名命中不能作为合并属性或实例的依据。
+
+These rules apply only to search predicates. Tag 9 strings and tag 13 points retain their payloads. In the modern profile a null name reference has a null display, distinct from an empty string. Node queries can use `resolve_name` to localize candidate and target names, including node icons and Presenter mappings. Returned text must outlive the query. Missing required resources yield `NodeMatch::name_context`. Keep matching properties and instances distinct even when their labels coincide.
+
 ## 保存搜索的数值容差 / Numeric tolerances in saved searches
 
 ```cpp
@@ -4853,11 +4880,11 @@ if (auto op = condition.operation(); op && condition.unknown_options() == 0) {
 }
 ```
 
-比较保留源类型：浮点 tag1/6/7/10/11 属于同一存储类型族，整数、时间和其他类型分别处理；`search_storage_type_equal()` 可单独查询此规则。不同存储类型在“不等”操作中也返回不匹配。相等比较不把整数转为浮点；NaN 不等于自身，名称值比较内部名与显示名，空字符串与空引用分开。字符串操作以首个 NUL 为结束，通配符 `?` 匹配一个 UTF-16 单元，`*` 匹配任意长度；包含操作不匹配空参数。
+比较保留源类型：浮点 tag1/6/7/10/11 属于同一存储类型族，整数、时间和其他类型分别处理；`search_storage_type_equal()` 可单独查询此规则。不同存储类型在“不等”操作中也返回不匹配。相等比较不把整数转为浮点；NaN 不等于自身，默认名称值比较内部名与显示名，空字符串与空引用分开。字符串操作以首个 NUL 为结束，通配符 `?` 匹配一个 UTF-16 单元，`*` 匹配任意长度；包含操作不匹配空参数。
 
 `SearchValueOptions.exact_numeric_order=true` 显式选择精确数值排序。需要自定义次序时提供 `compare_numeric(candidate, target)`，返回负数、零或正数；无法判断时返回 `nullopt`。回调优先于精确策略。默认不猜测新版应用的单位容差，数值次序操作返回 `numeric_context_required`。时间比较使用有符号整数，`within_day` / `within_week` 判断 `(target − 86400/604800, target]` 秒窗口，不按日历日或自然周分组。
 
-`SearchValueOptions.text` 设置大小写、重音和字符宽度处理。启用任一标志时，`transform` 必须提供调用方应用的完整 UTF-16 规范化规则；不能确定则返回 `nullopt`。字符宽度处理后的通配符是全角 `＊` / `？`。`max_text_units` 和 `max_match_steps` 限制字符串及匹配工作量，超限抛出异常。未知值类型、无图上下文的名称值、非法 UTF-8 或非标准布尔编码明确返回未支持状态；源值不改写。类别/属性存在等操作需要节点上下文，不属于这个值比较接口。
+`SearchValueOptions.text` 设置大小写、重音和字符宽度处理。启用任一标志时，`transform` 必须提供调用方应用的完整 UTF-16 规范化规则；不能确定则返回 `nullopt`。字符宽度处理后的通配符是全角 `＊` / `？`。`max_text_units` 和 `max_match_steps` 限制字符串及匹配工作量，超限抛出异常。未知值类型、无图上下文的名称值、非法 UTF-8 或默认策略下的非标准布尔编码明确返回未支持状态；源值不改写。类别/属性存在等操作需要节点上下文，不属于这个值比较接口。
 
 NWF 中的保存项路径通过 `Project.saved_path_bindings` 关联到引用出现位置。开启 `ProjectOptions.reader.products` 后，用 `saved_path_binding(project, owner, block, source_path_id)` 查询：`resolved` 返回目标 `node/path`；`project_root=true` 表示整个 NWF 出现的子树；`empty` 是空引用，`unresolved` 表示无法唯一匹配。使用项目公共路径表时，以路径 ID 索引 `NwfData::paths`。类型 1 和 2 的隐式路径表中，ID 0 是项目根，类型 2 的首条保存路径从 ID 1 开始。类型 0 的空表中，ID 0 为空。`nwd::none` 始终表示空引用。重复源 ID 共享绑定记录，原字段顺序和模型几何仍保留。缺失引用或歧义会使 `Project.complete=false`。
 
