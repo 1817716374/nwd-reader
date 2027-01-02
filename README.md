@@ -4287,6 +4287,27 @@ nwd::PropertyLocatorIndex index(model, options);
 - In node queries, `stored_fields_only` excludes generated fields. Modern name matching supplies known internal category names only when an explicit class is absent. Supply localized labels via `standard_display_names`. Check for `name_context` or `property_context` when names are unavailable or missing format settings can change a match.
 - The property tree indexes scalars only for explicit categories and configured field labels. With `SelectionSearchOptions::property_tree`, each model uses its owning scene's version. Generated fields set `PropertyReference::property` to `none`. Read `scalar` to identify the field and `attribute` to locate its source.
 
+## 保存搜索的数值容差 / Numeric tolerances in saved searches
+
+```cpp
+#include <nwd/search.hpp>
+
+nwd::SelectionSearchOptions search_options() {
+    nwd::SelectionSearchOptions options;
+    // 世界单位为米，显示毫米，保留一位小数 / meters, millimeters, one decimal
+    options.query.values.modern_numeric.emplace(0, 2, 1);
+    return options;
+}
+```
+
+按 2026/2027 的数值规则复现搜索时，向 `SearchNumericContext` 依次传入世界线性单位、显示线性单位和小数位数。使用项目的单位枚举（0–10）。上例的长度容差为 0.05 毫米，即 0.00005 米。普通数和角度使用半个显示步长，长度、面积和体积分别乘以单位换算系数的一、二、三次方。无效单位或无法表示的容差会抛出 `nwd::Error`。不同放置位置可用 `SelectionSearchOptions::configure` 单独设置。
+
+To reproduce the 2026/2027 numeric rules, pass world linear units, display linear units (project unit IDs 0–10) and decimal places to `SearchNumericContext`. The example gives a length tolerance of 0.05 mm or 0.00005 m. Plain numbers and angles use half a display increment. Length, area and volume multiply that increment by the first, second and third powers of the display-to-world scale. Invalid units or unrepresentable tolerances throw `nwd::Error`. Use `SelectionSearchOptions::configure` for per-placement settings.
+
+`search_value_match` 和 `NodeQuery` 都使用 `SearchValueOptions::modern_numeric`。浮点相等、不等和大小比较均按候选属性的类型取容差。候选值小于容差时精确比较，包括负数。其余有限值在差的绝对值不超过容差时视为相等。比较有方向性，不能用来排序或合并属性。整数要求类型相同并精确比较。默认保留精确相等，数值大小比较需要显式策略。自定义 `compare_numeric` 仅优先处理四个大小比较操作。
+
+Both `search_value_match` and `NodeQuery` use `SearchValueOptions::modern_numeric`. Floating equality, inequality and ordering use the candidate property's tolerance. Candidates below that threshold, including negatives, compare exactly. Other finite values compare equal within the inclusive absolute tolerance. This is directional. Do not use it to sort or merge properties. Integers require matching tags and compare exactly. The default retains exact equality and requires an explicit policy for numeric ordering. A custom `compare_numeric` takes precedence only for the four ordering operators.
+
 ## 属性值计数 / Counted property values
 
 当定位路径的末级使用 `值 [次数]` 格式时，显式启用 `counted_values`。默认按原文匹配，保留值本身的方括号。每条路径按挂接顺序取每个完整类别名的首个已索引属性，再统计其中所有匹配字段。共享属性的多个路径和项目中的重复放置分别计入。选择成员仍按放置和路径去重。
@@ -4834,7 +4855,7 @@ if (auto op = condition.operation(); op && condition.unknown_options() == 0) {
 
 比较保留源类型：浮点 tag1/6/7/10/11 属于同一存储类型族，整数、时间和其他类型分别处理；`search_storage_type_equal()` 可单独查询此规则。不同存储类型在“不等”操作中也返回不匹配。相等比较不把整数转为浮点；NaN 不等于自身，名称值比较内部名与显示名，空字符串与空引用分开。字符串操作以首个 NUL 为结束，通配符 `?` 匹配一个 UTF-16 单元，`*` 匹配任意长度；包含操作不匹配空参数。
 
-`SearchValueOptions.exact_numeric_order=true` 显式选择精确数值排序。需要应用容差时提供 `compare_numeric(candidate, target)`，返回负数、零或正数；无法判断时返回 `nullopt`。回调优先于精确策略。默认不猜测新版应用的单位容差，数值次序操作返回 `numeric_context_required`。时间比较使用有符号整数，`within_day` / `within_week` 判断 `(target − 86400/604800, target]` 秒窗口，不按日历日或自然周分组。
+`SearchValueOptions.exact_numeric_order=true` 显式选择精确数值排序。需要自定义次序时提供 `compare_numeric(candidate, target)`，返回负数、零或正数；无法判断时返回 `nullopt`。回调优先于精确策略。默认不猜测新版应用的单位容差，数值次序操作返回 `numeric_context_required`。时间比较使用有符号整数，`within_day` / `within_week` 判断 `(target − 86400/604800, target]` 秒窗口，不按日历日或自然周分组。
 
 `SearchValueOptions.text` 设置大小写、重音和字符宽度处理。启用任一标志时，`transform` 必须提供调用方应用的完整 UTF-16 规范化规则；不能确定则返回 `nullopt`。字符宽度处理后的通配符是全角 `＊` / `？`。`max_text_units` 和 `max_match_steps` 限制字符串及匹配工作量，超限抛出异常。未知值类型、无图上下文的名称值、非法 UTF-8 或非标准布尔编码明确返回未支持状态；源值不改写。类别/属性存在等操作需要节点上下文，不属于这个值比较接口。
 

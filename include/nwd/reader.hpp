@@ -5908,6 +5908,20 @@ struct SearchValueView {
 struct SearchTextOptions {
   bool ignore_case = false, ignore_accents = false, ignore_widths = false;
 };
+// Runtime preferences for the 2026/2027 numeric search rules. Precompute
+// once per world/display pair. The file version does not imply these settings.
+class SearchNumericContext {
+  std::array<double, 4> tolerances_{};
+
+public:
+  SearchNumericContext(uint32_t world_units, uint32_t display_units,
+                       int32_t decimal_places);
+  double tolerance(uint32_t candidate_tag) const noexcept;
+  // Returns no result for incompatible or nonnumeric tags. Direction matters.
+  // This comparison is not a strict weak ordering and must not be used to sort.
+  std::optional<int> compare(const Value &candidate,
+                             const Value &target) const noexcept;
+};
 struct SearchValueOptions {
   SearchTextOptions text;
   // Explicit policy: older search uses exact numeric order; newer applications
@@ -5922,6 +5936,9 @@ struct SearchValueOptions {
       transform;
   uint64_t max_text_units = 1ull << 20;
   uint64_t max_match_steps = 100000000;
+  // Enables tolerant numeric equality and order. An explicit compare_numeric
+  // callback still overrides the four ordering operators only.
+  std::optional<SearchNumericContext> modern_numeric;
 };
 enum class SearchValueStatus {
   match,

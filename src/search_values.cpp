@@ -1,4 +1,7 @@
 #include "internal.hpp"
+#include "grid_project.hpp"
+#include <cmath>
+#include <limits>
 #include <nwd/attributes.hpp>
 #include <bit>
 namespace nwd {
@@ -212,6 +215,60 @@ bool search_storage_type_equal(const Value &a, const Value &b) noexcept {
   return a.tag <= 16 && b.tag <= 16 &&
          (a.tag == b.tag || (floating(a.tag) && floating(b.tag)));
 }
+SearchNumericContext::SearchNumericContext(uint32_t world_units,
+                                           uint32_t display_units,
+                                           int32_t decimal_places) {
+  // Divide exact counts of 1e-10 m to avoid rounding the two unit lengths
+  // before taking their ratio. All supported counts fit in 53 bits.
+  auto count = [](uint32_t unit) {
+    return std::round(detail::grid_unit_meters(unit) * 1e10);
+  };
+  double scale = count(display_units) / count(world_units);
+  // Three conversion pairs use the adjacent higher double at the boundary.
+  if ((display_units == 1 && (world_units == 5 || world_units == 10)) ||
+      (display_units == 3 && world_units == 6))
+    scale = std::nextafter(scale, std::numeric_limits<double>::infinity());
+  const double base = 0.5 / std::pow(10.0, static_cast<double>(decimal_places));
+  for (size_t i = 0; i < tolerances_.size(); ++i) {
+    double t = base * std::pow(scale, static_cast<double>(i));
+    detail::require(t > 0 && std::isfinite(t),
+                    "unrepresentable numeric search tolerance");
+    tolerances_[i] = t;
+  }
+}
+double SearchNumericContext::tolerance(uint32_t tag) const noexcept {
+  switch (tag) {
+  case 1:
+  case 7:
+    return tolerances_[0];
+  case 6:
+    return tolerances_[1];
+  case 10:
+    return tolerances_[2];
+  case 11:
+    return tolerances_[3];
+  default:
+    return 0;
+  }
+}
+std::optional<int> SearchNumericContext::compare(const Value &a,
+                                                 const Value &b) const noexcept {
+  if (!search_storage_type_equal(a, b))
+    return {};
+  if (floating(a.tag)) {
+    const double x = a.number[0], y = b.number[0], t = tolerance(a.tag);
+    // The threshold check is directional, even for negative candidates.
+    if (x < t ? x == y : std::abs(x - y) <= t)
+      return 0;
+    return x < y ? -1 : 1;
+  }
+  if (a.tag == 14 || a.tag == 16)
+    return (a.unsigned_integer() > b.unsigned_integer()) -
+           (a.unsigned_integer() < b.unsigned_integer());
+  if (a.tag == 2 || a.tag == 15)
+    return (a.integer > b.integer) - (a.integer < b.integer);
+  return {};
+}
 SearchValueStatus search_value_match(SearchOperator op, SearchValueView a,
                                      SearchValueView b,
                                      const SearchValueOptions &options) {
@@ -232,7 +289,9 @@ SearchValueStatus search_value_match(SearchOperator op, SearchValueView a,
                       source_string(b.strings, b.value.string), options);
   if (op == SearchOperator::equals || op == SearchOperator::not_equals) {
     bool equal = false;
-    if (floating(tag))
+    if (floating(tag) && options.modern_numeric)
+      equal = options.modern_numeric->compare(a.value, b.value) == 0;
+    else if (floating(tag))
       equal = a.value.number[0] == b.value.number[0];
     else if (tag == 0)
       equal = true;
@@ -256,8 +315,10 @@ SearchValueStatus search_value_match(SearchOperator op, SearchValueView a,
   if (floating(tag) || tag == 2 || tag >= 14) {
     if (op < SearchOperator::less_than || op > SearchOperator::greater_than)
       return Status::no_match;
-    if (options.compare_numeric) {
-      auto compared = options.compare_numeric(a, b);
+    if (options.compare_numeric || options.modern_numeric) {
+      auto compared = options.compare_numeric
+                          ? options.compare_numeric(a, b)
+                          : options.modern_numeric->compare(a.value, b.value);
       return compared ? result(ordered(op, *compared, 0))
                       : Status::numeric_context_required;
     }
