@@ -249,6 +249,377 @@ std::span<const Id> PresenterShaderIndex::owners(Id id) const noexcept {
   return parameters_[nodes_[id].argument].owners;
 }
 
+bool PresenterTimeDate::valid() const noexcept {
+  if (month < 1 || month > 12 || !day || hour > 23 || minute > 59 ||
+      second > 59 || zone < -12 || zone > 12)
+    return false;
+  constexpr uint32_t days[]{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+  return day <= days[month - 1] + (month == 2 && leap);
+}
+
+namespace {
+struct ArchiveFields {
+  const LightWorksObject &object;
+  bool &conflict;
+
+  std::optional<uint32_t> word(Id id, std::string_view name,
+                               uint32_t type) const {
+    if (auto f = unique_field(object, id, name, conflict)) {
+      if (auto value = std::get_if<uint32_t>(&f->value); value && f->type == type)
+        return *value;
+      conflict = true;
+    }
+    return {};
+  }
+  std::optional<double> scalar(Id id, std::string_view name) const {
+    if (auto f = unique_field(object, id, name, conflict)) {
+      if (auto value = std::get_if<double>(&f->value); value && f->type == 3)
+        return *value;
+      conflict = true;
+    }
+    return {};
+  }
+};
+} // namespace
+
+std::optional<PresenterTimeDate> presenter_time_date(const LightWorksObject &o) {
+  if (o.type != 68 || o.reference != none || o.null_reference)
+    return {};
+  bool conflict = false;
+  ArchiveFields fields{o, conflict};
+  auto sec = fields.word(1, "sec", 2), min = fields.word(3, "min", 2),
+       hour = fields.word(4, "hour", 2), day = fields.word(5, "day", 2),
+       month = fields.word(6, "mon", 2), year = fields.word(7, "year", 1),
+       zone = fields.word(8, "tz", 1);
+  if (conflict || !sec || !min || !hour || !day || !month || !year || !zone)
+    return {};
+  return PresenterTimeDate{std::bit_cast<int32_t>(*year),
+                           std::bit_cast<int32_t>(*zone), *month, *day,
+                           *hour, *min, *sec};
+}
+std::optional<std::string_view>
+PresenterArchiveEntity::display_name() const noexcept {
+  return packed_texture_name ? std::string_view("Texture Space") : name;
+}
+
+struct PresenterArchiveIndex::Impl {
+  static constexpr Id entity_type = 1507338, item_type = 1507340,
+                      material_type = 1507345, desc_type = 1507429;
+  struct Node {
+    Id target = none, owner = none, entity = none;
+    Id offset = 0, count = 0;
+  };
+  struct Attachments {
+    std::vector<Id> images, shaders;
+  };
+  const LightWorksArchive &archive;
+  PresenterShaderIndex shaders;
+  std::vector<Node> nodes;
+  std::vector<Id> slots;
+  std::vector<PresenterArchiveEntity> entities;
+  std::vector<Attachments> attached;
+
+  Id definition(Id id) const noexcept {
+    return id < nodes.size() ? nodes[id].target : none;
+  }
+  Id entity_id(Id slot) const noexcept {
+    Id id = definition(slot);
+    return id == none ? none : nodes[id].entity;
+  }
+  std::span<const Id> children(Id id) const noexcept {
+    Id target = definition(id);
+    if (target == none)
+      return {};
+    const auto &n = nodes[target];
+    return std::span<const Id>(slots).subspan(n.offset, n.count);
+  }
+
+  // A shared Entity is resolved once. Do not recursively expand nested
+  // Entity references or guess an owner for a shared shader definition.
+  Impl(const LightWorksArchive &a, uint64_t limit)
+      : archive(a), shaders(a, limit), nodes(a.objects.size()) {
+    const auto &objects = a.objects;
+    for (Id i = 0; i < nodes.size(); ++i) {
+      const auto &o = objects[i];
+      auto &n = nodes[i];
+      if (o.parent != none) {
+        auto &parent = nodes[o.parent]; // parent order checked by shader index
+        detail::require(parent.target == o.parent, "Presenter reference child");
+        ++parent.count;
+        n.owner = parent.entity != none ? parent.entity : parent.owner;
+      }
+      if (o.null_reference)
+        continue;
+      n.target = o.reference == none ? i : o.reference;
+      if (n.target == i && o.type == entity_type) {
+        n.entity = static_cast<Id>(entities.size());
+        entities.emplace_back().object = i;
+      }
+    }
+    Id count = 0;
+    for (auto &n : nodes) {
+      count += n.count;
+      n.offset = count;
+    }
+    slots.resize(count);
+    for (size_t i = nodes.size(); i-- > 0;) {
+      Id parent = objects[i].parent;
+      if (parent != none)
+        slots[--nodes[parent].offset] = static_cast<Id>(i);
+    }
+    attached.resize(entities.size());
+    for (Id i = 0; i < entities.size(); ++i)
+      read_entity(entities[i], attached[i]);
+    for (auto &e : entities)
+      if (e.payload != none && objects[e.payload].type == material_type)
+        read_channels(e);
+  }
+  Id single_child(Id parent, Id type, PresenterArchiveEntity &e) const {
+    Id result = none;
+    for (Id slot : children(parent)) {
+      if (type != none && archive.objects[slot].type != type)
+        continue;
+      if (result != none) {
+        e.conflicting = true;
+        return none;
+      }
+      // Item and payload sharing are separate from Entity references.
+      // Do not multiply potentially large child ranges via shared wrappers.
+      if (definition(slot) != slot) {
+        e.incomplete = true;
+        return none;
+      }
+      result = slot;
+    }
+    if (result == none)
+      e.incomplete = true;
+    return result;
+  }
+  void read_entity(PresenterArchiveEntity &e, Attachments &links) const {
+    const auto &objects = archive.objects;
+    e.incomplete = !archive.complete;
+    e.name = string_field(objects[e.object], 1, "name", e.conflicting);
+    e.item = single_child(e.object, item_type, e);
+    if (e.item == none)
+      return;
+    const auto &item = objects[e.item];
+    e.class_name = string_field(item, 1, "class_name", e.conflicting);
+    ArchiveFields header{item, e.conflicting};
+    e.flags = header.word(2, "flags", 39);
+    e.id = header.word(3, "id", 2);
+    e.user_spec = header.word(4, "user_spec", 2);
+    e.version = header.word(5, "version", 2);
+    e.payload = single_child(e.item, none, e);
+    if (e.payload == none)
+      return;
+    const auto &payload = objects[e.payload];
+    ArchiveFields fields{payload, e.conflicting};
+    Id image_field = none;
+    std::string_view expected;
+    switch (payload.type) {
+    case material_type:
+      expected = "material";
+      e.scale = fields.scalar(1, "scale");
+      e.material_flags = fields.word(2, "mat_flags", 39);
+      image_field = 3;
+      break;
+    case 1507346:
+      expected = "shader";
+      break;
+    case 1507347:
+      expected = "texture-space";
+      e.texture_flags = fields.word(1, "tex_space_flags", 39);
+      break;
+    case 1507348:
+      expected = "foreground";
+      break;
+    case 1507349:
+      expected = "background";
+      image_field = 1;
+      break;
+    case 1507350:
+      expected = "light";
+      e.light_flags = fields.word(1, "light_flags", 39);
+      e.light_usage = fields.word(2, "light_usage", 39);
+      break;
+    case 1507352:
+      expected = "render-style";
+      e.style_flags = fields.word(1, "style_flags", 39);
+      image_field = 2;
+      break;
+    default:
+      e.incomplete = true;
+    }
+    if (image_field != none)
+      if (auto flag = fields.word(image_field, "user_image", 6))
+        e.user_image = *flag != 0;
+    if (!e.class_name)
+      e.incomplete = true;
+    else if (!expected.empty() && *e.class_name != expected)
+      e.conflicting = true;
+
+    for (Id slot : children(e.payload)) {
+      switch (objects[slot].type) {
+      case 18:
+        links.images.push_back(slot);
+        break;
+      case 64:
+        links.shaders.push_back(slot);
+        break;
+      case desc_type:
+        if (definition(slot) != slot) {
+          e.incomplete = true;
+          break;
+        }
+        for (Id child : children(slot))
+          if (objects[child].type == 64)
+            links.shaders.push_back(child);
+        break;
+      }
+    }
+    // A narrow literal was passed as UTF-16 to the entity constructor.
+    // Only recognize the exact UTF-8 signature and matching payload.
+    constexpr std::string_view packed =
+        "\xe6\x95\x94\xe7\x91\xb8\xe7\x89\xb5\xe2\x81\xa5\xe7\x81\x93\xe6\x8d\xa1\x65";
+    e.packed_texture_name = !e.incomplete && !e.conflicting &&
+                            payload.type == 1507347 && e.name == packed &&
+                            archive.engine_version == 0x08030000 &&
+                            archive.encoding == 1;
+  }
+  void read_channels(PresenterArchiveEntity &e) const {
+    using S = PresenterChannelStatus;
+    constexpr auto first = static_cast<Id>(PresenterShaderClass::colour);
+    const auto flags = e.material_flags.value_or(0);
+    const bool reliable = e.material_flags && !e.conflicting;
+    for (Id i = 0; i < e.channels.size(); ++i) {
+      auto &c = e.channels[i];
+      if (!reliable)
+        c.status = S::incomplete;
+      else if (flags & (0x100u << i))
+        c.status = S::skipped;
+      else if ((flags & (1u << i)) || e.incomplete)
+        c.status = S::incomplete;
+    }
+    // Nested entities consume the next set, non-skipped low bit.
+    // Direct Shader children select a channel by class instead of position.
+    Id cursor = 0;
+    auto next_nested = [&] {
+      while (cursor < e.channels.size()) {
+        Id i = cursor++;
+        if ((flags & (1u << i)) && !(flags & (0x100u << i)))
+          return i;
+      }
+      return none;
+    };
+    for (Id slot : children(e.payload)) {
+      auto type = archive.objects[slot].type;
+      Id channel = none, entity = none, shader_slot = slot;
+      if (type == entity_type) {
+        if (!reliable)
+          continue;
+        channel = next_nested();
+        if (channel == none) {
+          e.conflicting = true;
+          continue;
+        }
+        shader_slot = none;
+        if (Id id = entity_id(slot); id != none) {
+          const auto &child = entities[id];
+          entity = child.object;
+          if (child.payload != none && !child.incomplete && !child.conflicting &&
+              (archive.objects[child.payload].type == 1507346 ||
+               archive.objects[child.payload].type == 1507347) &&
+              attached[id].shaders.size() == 1)
+            shader_slot = attached[id].shaders.front();
+        }
+      } else if (type != 64)
+        continue;
+      const auto *s = shaders.shader(shader_slot);
+      if (type == 64) {
+        if (!s || !s->class_code || s->conflicting_fields) {
+          if (s && s->conflicting_fields)
+            e.conflicting = true;
+          e.incomplete = true;
+          continue;
+        }
+        channel = *s->class_code - first;
+        if (channel >= e.channels.size()) {
+          e.incomplete = true;
+          continue;
+        }
+      }
+      auto &c = e.channels[channel];
+      if (c.slot != none || c.status == S::skipped ||
+          (type == 64 && reliable && (flags & (1u << channel)))) {
+        c.status = S::conflicting;
+        e.conflicting = true;
+        continue;
+      }
+      c.slot = slot;
+      c.entity = entity;
+      if (!s || !s->class_code) {
+        c.status = S::incomplete;
+        continue;
+      }
+      c.shader = s->object;
+      if (s->conflicting_fields || *s->class_code != first + channel) {
+        c.status = S::conflicting;
+        e.conflicting = true;
+      } else
+        c.status = type == 64 ? S::direct : S::nested;
+    }
+    for (const auto &c : e.channels)
+      if (c.status == S::incomplete)
+        e.incomplete = true;
+    if (e.incomplete || e.conflicting)
+      for (auto &c : e.channels)
+        if (c.status == S::absent)
+          c.status = S::incomplete;
+  }
+};
+
+PresenterArchiveIndex::PresenterArchiveIndex(const LightWorksArchive &a,
+                                             uint64_t max_objects)
+    : impl_(std::make_shared<Impl>(a, max_objects)) {}
+const PresenterShaderIndex &PresenterArchiveIndex::shaders() const noexcept {
+  return impl_->shaders;
+}
+std::span<const PresenterArchiveEntity>
+PresenterArchiveIndex::entities() const noexcept {
+  return impl_->entities;
+}
+const PresenterArchiveEntity *
+PresenterArchiveIndex::entity(Id slot) const noexcept {
+  Id id = impl_->entity_id(slot);
+  return id == none ? nullptr : &impl_->entities[id];
+}
+const PresenterArchiveEntity *
+PresenterArchiveIndex::owner(Id slot) const noexcept {
+  if (slot >= impl_->nodes.size())
+    return nullptr;
+  Id id = impl_->nodes[slot].owner;
+  return id == none ? nullptr : &impl_->entities[id];
+}
+Id PresenterArchiveIndex::definition(Id slot) const noexcept {
+  return impl_->definition(slot);
+}
+std::span<const Id> PresenterArchiveIndex::children(Id slot) const noexcept {
+  return impl_->children(slot);
+}
+std::span<const Id> PresenterArchiveIndex::images(Id slot) const noexcept {
+  Id id = impl_->entity_id(slot);
+  if (id == none)
+    return {};
+  return impl_->attached[id].images;
+}
+std::span<const Id> PresenterArchiveIndex::shader_slots(Id slot) const noexcept {
+  Id id = impl_->entity_id(slot);
+  if (id == none)
+    return {};
+  return impl_->attached[id].shaders;
+}
+
 namespace {
 auto binding_key(const PresenterAssignment &a) {
   const auto &b = a.target;
@@ -571,8 +942,9 @@ PresenterImageIndex::PresenterImageIndex(const Project &p, uint64_t max_rows,
   std::map<const LightWorksArchive *, PresenterShaderIndex> shaders;
   for (auto &use : uses_) {
     const auto &file = files[use.resource];
+    const auto role = presenter_inline_class(file.slot);
     if (file.owner_kind != PresenterResourceOwnerKind::material ||
-        file.shader_name.empty())
+        file.shader_name.empty() || !role)
       continue;
     auto it = targets.find(target_key(use.node, use.path));
     if (it == targets.end())
@@ -594,6 +966,7 @@ PresenterImageIndex::PresenterImageIndex(const Project &p, uint64_t max_rows,
       for (Id owner : owners) {
         const auto *shader = index.shader(owner);
         if (!shader || shader->conflicting_fields ||
+            shader->class_code != static_cast<uint32_t>(*role) ||
             shader->type_name != file.shader_name)
           continue;
         auto args = index.arguments(owner);

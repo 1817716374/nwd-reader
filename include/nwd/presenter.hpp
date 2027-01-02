@@ -1,5 +1,6 @@
 #pragma once
 #include <nwd/reader.hpp>
+#include <iterator>
 
 namespace nwd {
 // These codes belong to Presenter, not TextureMapping in NWF scene sets.
@@ -56,6 +57,23 @@ enum class PresenterShaderClass : uint32_t {
   interface_shader = 0x8c0001
 };
 std::string_view presenter_shader_class_name(uint32_t code) noexcept;
+// Type 97 and legacy_material_shaders use the Navisworks slot order.
+// LightWorks MaterialEntity uses its own class order in the flag word.
+constexpr std::optional<PresenterShaderClass>
+presenter_inline_class(Id slot) noexcept {
+  using C = PresenterShaderClass;
+  constexpr C order[]{C::colour, C::displacement, C::reflectance,
+                      C::texture_space, C::transparency};
+  if (slot >= std::size(order))
+    return {};
+  return order[slot];
+}
+constexpr Id presenter_inline_slot(PresenterShaderClass channel) noexcept {
+  for (Id i = 0; i < 5; ++i)
+    if (presenter_inline_class(i) == channel)
+      return i;
+  return none;
+}
 
 // Source, block and archive IDs come from the same Project, including
 // PresenterResourceReference. No filename matching or cross-source fallback.
@@ -110,6 +128,74 @@ public:
   // Direct shader definitions containing the argument. Repetitions in a
   // single shader are visible in arguments(), with distinct slot IDs.
   std::span<const Id> owners(Id argument) const noexcept;
+};
+
+// Direct child of a shader argument with a structured value (class 68).
+// Keep the signed zone as saved. No UTC conversion or daylight-saving guess.
+struct PresenterTimeDate {
+  int32_t year = 0, zone = 0;
+  uint32_t month = 0, day = 0, hour = 0, minute = 0, second = 0;
+  bool valid() const noexcept;
+};
+std::optional<PresenterTimeDate> presenter_time_date(const LightWorksObject &);
+
+enum class PresenterChannelStatus {
+  absent, direct, nested, skipped, incomplete, conflicting
+};
+struct PresenterMaterialChannel {
+  PresenterChannelStatus status = PresenterChannelStatus::absent;
+  Id slot = none;   // material child, including an Entity or Shader reference
+  Id entity = none; // nested entity definition, if any
+  Id shader = none; // resolved Shader definition for either representation
+};
+// All IDs are local to this LightWorksArchive. A material's channel array
+// follows colour, reflectance, transparency, displacement, texture space.
+struct PresenterArchiveEntity {
+  Id object = none, item = none, payload = none;
+  std::optional<std::string_view> name, class_name;
+  std::optional<uint32_t> flags, id, user_spec, version;
+  std::optional<uint32_t> material_flags, texture_flags, light_flags,
+      light_usage, style_flags;
+  std::optional<double> scale;
+  std::optional<bool> user_image;
+  std::array<PresenterMaterialChannel, 5> channels{};
+  bool incomplete = false, conflicting = false;
+  // The raw name never changes. Only a known packed default has a display alias.
+  std::optional<std::string_view> display_name() const noexcept;
+  bool packed_texture_name = false;
+  const PresenterMaterialChannel *channel(PresenterShaderClass c) const & noexcept {
+    const auto i = static_cast<uint32_t>(c) -
+                   static_cast<uint32_t>(PresenterShaderClass::colour);
+    return material_flags && i < channels.size() ? &channels[i] : nullptr;
+  }
+  const PresenterMaterialChannel *channel(PresenterShaderClass) const && = delete;
+  // Bit 28 explicitly disables material units scaling. A clear bit leaves
+  // the setting unspecified in this record.
+  bool disables_units_scale() const noexcept {
+    return material_flags && (*material_flags & 0x10000000u);
+  }
+};
+
+// Borrows one immutable archive. Child lists preserve wire slots, including
+// nulls and references. Query a reference to inspect its definition's children.
+class PresenterArchiveIndex {
+  struct Impl;
+  std::shared_ptr<const Impl> impl_;
+
+public:
+  explicit PresenterArchiveIndex(const LightWorksArchive &,
+                                 uint64_t max_objects = 1000000);
+  PresenterArchiveIndex(const LightWorksArchive &&, uint64_t = 0) = delete;
+  const PresenterShaderIndex &shaders() const noexcept;
+  std::span<const PresenterArchiveEntity> entities() const noexcept;
+  const PresenterArchiveEntity *entity(Id slot) const noexcept;
+  // Nearest enclosing entity of the physical slot, excluding the slot itself.
+  const PresenterArchiveEntity *owner(Id slot) const noexcept;
+  Id definition(Id slot) const noexcept;
+  std::span<const Id> children(Id slot) const noexcept;
+  std::span<const Id> images(Id entity) const noexcept;
+  // Shader slots on this payload or its ShaderDesc, excluding nested entities.
+  std::span<const Id> shader_slots(Id entity) const noexcept;
 };
 
 struct PresenterStudioCandidate {

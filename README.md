@@ -2404,11 +2404,11 @@ void inspect_images(const nwd::Project& project) {
 
 - `block == nwd::none` 表示模型内属性。用 `record_graph(model, file.record)` 和 `file.record.object` 读取源对象。索引枚举结构树直接挂接的属性，保留重复槽位、共享节点的多条路径和多次工程引用。没有直接挂接的记录仍在资源表中。
 - 对旧版产品块，`block`、`owner_kind`、`entity` 和 `binding_records` 标明原始位置。材质和纹理绑定可交给 `PresenterBindingIndex::find`。背景、灯光、前景和渲染样式可以没有节点绑定。
-- 候选只关联同一源模型、同一工程出现位置、同一节点的材质绑定和同名着色器参数。路径比较区分分隔符统一后相同、内嵌资源末级文件名相符、路径不同和信息不足。候选可能为空或有多条。同名不能证明文件内容相同，候选不会覆盖内联记录的路径、状态或字节。
+- 候选要求源模型、工程出现位置、节点、材质通道、着色器名和参数名均相符。路径比较区分分隔符统一后相同、内嵌资源末级文件名相符、路径不同和信息不足。候选可能为空或有多条。同名不能证明文件内容相同，候选不会覆盖内联记录的路径、状态或字节。
 
 - For model attributes, `block == nwd::none`. Use `record_graph(model, file.record)` and `file.record.object` to recover the source object. The index visits direct attachments and keeps repeated slots, shared node paths and project occurrences distinct. Unattached records remain in the resource table.
 - For older product blocks, inspect `block`, `owner_kind`, `entity` and `binding_records`. Pass material and texture binding IDs to `PresenterBindingIndex::find`. Backgrounds, lights, foregrounds and render styles can have no node binding.
-- Candidates require a node-scoped material binding on the same source model, occurrence and node, plus matching shader and argument names. Path evidence distinguishes equal paths after slash normalization, a matching embedded leaf, differing paths and unavailable data. There may be zero or multiple candidates. Matching names do not establish byte identity. The inline path, status and bytes stay unchanged.
+- Candidates require a node-scoped material binding on the same source model, occurrence and node, plus a matching material channel, shader name and argument name. Path evidence distinguishes equal paths after slash normalization, a matching embedded leaf, differing paths and unavailable data. There may be zero or multiple candidates. Matching names do not establish byte identity. The inline path, status and bytes stay unchanged.
 
 #### 归档与外部纹理 / Archives and external textures
 
@@ -2534,6 +2534,40 @@ void inspect_texture(const nwd::PresenterTextureIndex &textures,
 `fragment` 逐实例区分保存的投影、自带 UV 和局部自动轴向映射。可用 `presenter_vertex_properties(model, geometry)` 读取法线、颜色和 UV 的位掩码及已知位。`parameters` 按需分别返回产品绑定与类型 98 的内联参数，保留源单位及方向。检查 `incomplete`、`conflict` 与可选字段。映射编号 4 的语义尚未确认。这里的映射与 NWF SceneSet 的 `TextureMapping` 分开处理。
 
 `fragment` distinguishes saved projections, vertex UVs and local automatic axes per instance. Use `presenter_vertex_properties(model, geometry)` for the normal, colour and UV mask and its known bits. On demand, `parameters` returns binding and inline type 98 arguments separately, in their original units and directions. Inspect `incomplete`, `conflict` and each optional field. Mapping 4 remains unidentified. NWF SceneSet `TextureMapping` uses a separate enumeration.
+
+**查询归档实体和材质通道 / Inspecting archive entities and material channels**
+
+用 `PresenterArchiveIndex` 查询一个 LightWorks 归档中的材质、纹理空间、灯光和其他实体。索引借用归档，查询期间需保持归档存活且不变。以下示例列出可解析材质的显示名及颜色通道的参数名。
+
+Use `PresenterArchiveIndex` to inspect materials, texture spaces, lights and other entities in one LightWorks archive. Keep the borrowed archive alive and unchanged. This example prints material display names and the names of colour shader arguments.
+
+```cpp
+#include <nwd/presenter.hpp>
+#include <iostream>
+
+void print_materials(const nwd::Project &project, nwd::Id source,
+                     nwd::Id block, nwd::Id archive_id) {
+    auto archive = nwd::presenter_archive(project, source, block, archive_id);
+    if (!archive) return;
+    nwd::PresenterArchiveIndex index(*archive);
+    for (const auto &entity : index.entities()) {
+        if (!entity.material_flags || entity.incomplete || entity.conflicting) continue;
+        std::cout << entity.display_name().value_or("") << '\n';
+        auto c = entity.channel(nwd::PresenterShaderClass::colour);
+        if (!c || c->shader == nwd::none) continue;
+        for (const auto &arg : index.shaders().arguments(c->shader))
+            std::cout << "  " << arg.name.value_or("") << '\n';
+    }
+}
+```
+
+- `children(slot)` 保留直接子槽的顺序、空值和引用。`definition(slot)` 返回归档内定义编号或 `nwd::none`。`owner(slot)` 按存储位置查找外层实体。`name` 保留原文，`display_name()` 只对已识别的异常默认纹理空间名提供别名。
+- 通过 `channel` 区分直接着色器、嵌套实体、跳过、缺失、信息不全和冲突。内联材质与归档中的通道顺序不同，用 `presenter_inline_class` 和 `presenter_inline_slot` 转换。位 28 置位表示禁用材质单位缩放，未置位不能单独确定是否启用。
+- `images(entity.object)` 返回预览图槽。解析其定义后可调用 `decode_lightworks_image`。日期时间参数的值保存在参数的子对象中，对类型 68 调用 `presenter_time_date`，用 `valid()` 检查范围。保留原始时区字段。
+
+- `children(slot)` preserves direct child order, nulls and references. `definition(slot)` returns an archive-local definition ID or `nwd::none`. `owner(slot)` follows physical containment. The raw `name` is preserved. `display_name()` supplies an alias only for a recognized malformed default texture space name.
+- Check the channel status for direct shaders, nested entities, skipped or absent channels, incomplete data and conflicts. Inline and archive channel orders differ. Convert with `presenter_inline_class` and `presenter_inline_slot`. Material flag bit 28 explicitly disables units scaling when set. A clear bit leaves the setting unspecified.
+- `images(entity.object)` returns preview slots. Resolve each definition before calling `decode_lightworks_image`. For a date/time argument, use `presenter_time_date` on its class 68 child and check `valid()`. The signed zone is preserved as stored.
 
 `PresenterData::selectors_decoded` 只表示外层记录和选择表已读完。内部归档可能仍为部分解析。检查 `ProductBlock::status`、`LightWorksArchive::complete` 和目标状态，分别判断记录、归档和关联是否完整。
 
