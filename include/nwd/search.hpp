@@ -175,9 +175,9 @@ struct ZoneEvaluation {
 };
 struct SelectionSearchOptions {
   NodeSearchOptions query; // schemas and source_version come from each Scene
-  // Opt into property-tree scopes with scalar and schema fields. Labels
-  // and internal attribute visibility use the same policy as
-  // PropertyLocatorIndex.
+  // Opt into property-tree scopes. Model indexes share the entry and byte
+  // limits across the search. Repeated placements reuse their source index.
+  // Cross-model collisions prevent evaluation of the affected scope.
   std::optional<PropertyIndexOptions> property_tree;
   SelectionMemberLimits limits;
   uint64_t max_override_records = 10000000;
@@ -199,6 +199,8 @@ struct PropertyScopeDiagnostic {
   SavedItemLocation source;
   Id part = none, node = none, model = none;
   PropertyLocatorStatus status = PropertyLocatorStatus::missing;
+  // A local miss can coexist with a resolved scope on another source.
+  PropertyLocatorStatus combined = PropertyLocatorStatus::missing;
 };
 struct SelectionSearchStats {
   std::vector<PropertyScopeDiagnostic> property_scopes;

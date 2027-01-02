@@ -98,7 +98,7 @@ std::optional<std::string> value_key(const ObjectGraph &g, const Value &v) {
 } // namespace
 struct PropertyLocatorIndex::Impl {
   struct Values {
-    bool ambiguous = false;
+    bool ambiguous = false, local_reference = false;
     std::string key;
     std::vector<PropertyReference> records;
   };
@@ -113,6 +113,7 @@ struct PropertyLocatorIndex::Impl {
     std::map<Name, PropertyGroup> properties;
     bool incomplete_names = false;
   };
+  uint64_t entries = 0, bytes = 0;
   std::map<Key, std::vector<Id>> owners;
   std::map<Name, Category> categories;
 };
@@ -228,7 +229,7 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
       return property;
     };
     auto add = [&](Impl::PropertyGroup &property, std::optional<std::string> label,
-                   std::optional<std::string> key) {
+                   std::optional<std::string> key, bool local = false) {
       const auto source = property.records.back();
       if (!label) {
         property.incomplete_labels = true;
@@ -248,6 +249,7 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
       else if (value->second.key != *key)
         value->second.ambiguous = true;
       charge();
+      value->second.local_reference |= local;
       value->second.records.push_back(source);
     };
     if (a.type == 98) {
@@ -348,50 +350,159 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
         continue;
       }
       auto key = label ? value_key(g, p.value) : std::nullopt;
-      add(property, std::move(label), std::move(key));
+      add(property, std::move(label), std::move(key), p.value.tag == 8);
     }
   }
+  out->entries = options.max_entries - remaining;
+  out->bytes = options.max_label_bytes - remaining_bytes;
   impl_ = std::move(out);
+}
+uint64_t PropertyLocatorIndex::entry_count() const noexcept {
+  return impl_->entries;
+}
+uint64_t PropertyLocatorIndex::label_bytes() const noexcept {
+  return impl_->bytes;
+}
+struct PropertyLocatorIndex::Match {
+  PropertyLocatorResult result;
+  // Even when the leaf is absent, a matching prefix may collide with a
+  // different category or property of the same display name in another model.
+  const Name *category = nullptr, *property = nullptr;
+  const Impl::Values *value = nullptr;
+};
+PropertyLocatorIndex::Match
+PropertyLocatorIndex::lookup(const SelectionLocatorPath &path,
+                             PropertyLocatorKeys keys) const {
+  using Status = PropertyLocatorStatus;
+  Match match;
+  auto finish = [&](Status status, std::span<const PropertyReference> rows = {}) {
+    match.result = {status, rows};
+    return match;
+  };
+  if (path.root != "lcop_property_tree")
+    return finish(Status::unsupported_root);
+  if (path.parts.size() > 3 || (keys.category && path.parts.empty()) ||
+      (keys.property && path.parts.size() < 2))
+    return finish(Status::unsupported_path);
+  if (path.parts.empty())
+    return finish(Status::tree_root);
+
+  auto find = [&](const auto &table, const std::string &display,
+                  std::optional<std::string_view> internal) {
+    if (internal) {
+      auto key = generated_name(display, *internal);
+      auto named = table.find(key);
+      if (display.empty()) {
+        // A null display and an allocated empty display are distinct names.
+        key.second[0] = 1;
+        auto unnamed = table.find(key);
+        if (named == table.end())
+          return unnamed;
+        if (unnamed != table.end())
+          match.result.status = Status::ambiguous;
+      }
+      return named;
+    }
+    auto it = table.lower_bound({display, {}});
+    if (it == table.end() || it->first.first != display)
+      return table.end();
+    auto next = std::next(it);
+    if (next != table.end() && next->first.first == display)
+      match.result.status = Status::ambiguous;
+    return it;
+  };
+  auto category = find(impl_->categories, path.parts[0], keys.category);
+  if (category == impl_->categories.end() ||
+      match.result.status == Status::ambiguous)
+    return match;
+  match.category = &category->first;
+  if (path.parts.size() == 1)
+    return finish(Status::resolved, category->second.records);
+  if (category->second.incomplete_names)
+    return finish(Status::display_context_required);
+  const auto &properties = category->second.properties;
+  auto property = find(properties, path.parts[1], keys.property);
+  if (property == properties.end() || match.result.status == Status::ambiguous)
+    return match;
+  match.property = &property->first;
+  if (path.parts.size() == 2)
+    return finish(Status::resolved, property->second.records);
+  if (property->second.unsupported_values)
+    return finish(Status::unsupported_value);
+  if (property->second.incomplete_labels)
+    return finish(Status::display_context_required);
+  auto value = property->second.values.find(path.parts[2]);
+  if (value == property->second.values.end())
+    return match;
+  if (value->second.ambiguous)
+    return finish(Status::ambiguous);
+  match.value = &value->second;
+  return finish(Status::resolved, value->second.records);
 }
 PropertyLocatorResult
 PropertyLocatorIndex::resolve(const SelectionLocatorPath &path) const {
+  return lookup(path, {}).result;
+}
+PropertyLocatorResult
+PropertyLocatorIndex::resolve_named(const SelectionLocatorPath &path,
+                                    PropertyLocatorKeys keys) const {
+  return lookup(path, keys).result;
+}
+PropertyLocatorBatch PropertyLocatorIndex::resolve_across(
+    std::span<const PropertyLocatorIndex> indexes,
+    const SelectionLocatorPath &path, PropertyLocatorKeys keys) {
   using Status = PropertyLocatorStatus;
-  if (path.root != "lcop_property_tree")
-    return {Status::unsupported_root, {}};
-  if (path.parts.empty())
-    return {Status::tree_root, {}};
-  if (path.parts.size() > 3)
-    return {Status::unsupported_path, {}};
-  auto category = impl_->categories.lower_bound({path.parts[0], {}});
-  if (category == impl_->categories.end() ||
-      category->first.first != path.parts[0])
-    return {};
-  auto next = std::next(category);
-  if (next != impl_->categories.end() && next->first.first == path.parts[0])
-    return {Status::ambiguous, {}};
-  if (path.parts.size() == 1)
-    return {Status::resolved, category->second.records};
-  if (category->second.incomplete_names)
-    return {Status::display_context_required, {}};
-  const auto &properties = category->second.properties;
-  auto property = properties.lower_bound({path.parts[1], {}});
-  if (property == properties.end() || property->first.first != path.parts[1])
-    return {};
-  auto after = std::next(property);
-  if (after != properties.end() && after->first.first == path.parts[1])
-    return {Status::ambiguous, {}};
-  if (path.parts.size() == 2)
-    return {Status::resolved, property->second.records};
-  if (property->second.unsupported_values)
-    return {Status::unsupported_value, {}};
-  if (property->second.incomplete_labels)
-    return {Status::display_context_required, {}};
-  auto value = property->second.values.find(path.parts[2]);
-  if (value == property->second.values.end())
-    return {};
-  if (value->second.ambiguous)
-    return {Status::ambiguous, {}};
-  return {Status::resolved, value->second.records};
+  PropertyLocatorBatch out;
+  out.sources.reserve(indexes.size());
+  const Name *category = nullptr, *property = nullptr;
+  const Impl::Values *value = nullptr, *local = nullptr;
+  bool collision = false, unsupported = false, incomplete = false;
+  auto compare = [&](const Name *&first, const Name *current) {
+    if (first && current && *first != *current)
+      collision = true;
+    if (!first)
+      first = current;
+  };
+  for (const auto &index : indexes) {
+    auto hit = index.lookup(path, keys);
+    out.sources.push_back(hit.result);
+    compare(category, hit.category);
+    compare(property, hit.property);
+    if (hit.value && hit.value->local_reference) {
+      // A formatter can label raw graph-local references. Their numeric
+      // positions do not identify the same value in independent indexes.
+      if (local && local != hit.value)
+        unsupported = true;
+      local = hit.value;
+    } else if (hit.value) {
+      if (value && value != hit.value && value->key != hit.value->key)
+        collision = true;
+      value = hit.value;
+    }
+    switch (hit.result.status) {
+    case Status::missing:
+      break;
+    case Status::ambiguous:
+      collision = true;
+      break;
+    case Status::display_context_required:
+      incomplete = true;
+      break;
+    case Status::unsupported_value:
+      unsupported = true;
+      break;
+    default:
+      out.status = hit.result.status;
+      break;
+    }
+  }
+  if (collision)
+    out.status = Status::ambiguous;
+  else if (unsupported || (local && value))
+    out.status = Status::unsupported_value;
+  else if (incomplete)
+    out.status = Status::display_context_required;
+  return out;
 }
 std::span<const Id> PropertyLocatorIndex::owners(Reference attribute) const {
   auto found = impl_->owners.find({attribute.graph, attribute.object});

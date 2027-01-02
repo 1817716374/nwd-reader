@@ -621,48 +621,66 @@ struct MembershipReader {
     if (report.unknown)
       incomplete();
   }
-  const Model *property_source(const Roots &roots) const {
-    const Model *result = nullptr;
-    for (auto &[where, selected] : roots) {
+  uint64_t property_entries = 0, property_bytes = 0;
+  struct PropertySources {
+    std::vector<PropertyLocatorIndex> indexes;
+    std::map<Occurrence, size_t> slots;
+  };
+  bool property_sources(const Roots &roots, PropertySources &sources) {
+    if (roots.empty())
+      return false;
+    work(roots.size());
+    std::map<const Model *, size_t> unique;
+    for (const auto &[where, selected] : roots) {
       auto *scene = context.target(where.first);
       if (!scene || where.second >= scene->models.size())
-        return nullptr;
-      auto *m = &scene->models[where.second];
-      if ((result && result != m) || m->paths.empty() ||
-          m->missing_partition() ||
-          (m->paged_metadata && !m->paged_metadata->properties_complete()))
-        return nullptr;
-      result = m;
+        return false;
+      const auto &m = scene->models[where.second];
+      if (m.paths.empty() || m.missing_partition() ||
+          (m.paged_metadata && !m.paged_metadata->properties_complete()))
+        return false;
+      auto [slot, first] = unique.try_emplace(&m, sources.indexes.size());
+      sources.slots.emplace(where, slot->second);
+      if (!first)
+        continue;
+      auto index = properties.find(&m);
+      if (index == properties.end()) {
+        work(m.paths.size());
+        auto options = *search->property_tree;
+        require(options.max_entries >= property_entries &&
+                    options.max_label_bytes >= property_bytes,
+                "selection property index limit");
+        options.max_entries -= property_entries;
+        options.max_label_bytes -= property_bytes;
+        if (options.scalars)
+          options.scalars->source_version = scene->version;
+        if (options.schema) {
+          options.schema->source_version = scene->version;
+          options.schema->schemas = scene->schemas;
+        }
+        index = properties.try_emplace(&m, m, std::move(options)).first;
+        property_entries += index->second.entry_count();
+        property_bytes += index->second.label_bytes();
+      }
+      sources.indexes.push_back(index->second);
     }
-    return result;
+    return true;
+  }
+  PropertyLocatorBatch property_scope(const PropertySources &sources,
+                                      SavedItemLocation source, Id part,
+                                      const SelectionLocatorPath &path) {
+    work(sources.slots.size());
+    auto batch = PropertyLocatorIndex::resolve_across(sources.indexes, path);
+    for (const auto &[where, slot] : sources.slots) {
+      record(stats.property_scopes.size());
+      stats.property_scopes.push_back({source, part, where.first, where.second,
+                                      batch.sources[slot].status, batch.status});
+    }
+    return batch;
   }
   template <class Emit>
-  bool property_paths(const Model &m, SavedItemLocation source,
-                      Occurrence where, Id part,
-                      const SelectionLocatorPath &path, Emit emit) {
-    auto index = properties.find(&m);
-    if (index == properties.end()) {
-      work(m.paths.size());
-      const auto &options = *search->property_tree;
-      if (options.scalars || options.schema) {
-        auto local = options;
-        const auto &scene = *context.target(where.first);
-        if (local.scalars)
-          local.scalars->source_version = scene.version;
-        if (local.schema) {
-          local.schema->source_version = scene.version;
-          local.schema->schemas = scene.schemas;
-        }
-        index = properties.try_emplace(&m, m, std::move(local)).first;
-      } else
-        index = properties.try_emplace(&m, m, options).first;
-    }
-    auto found = index->second.resolve(path);
-    record(stats.property_scopes.size());
-    stats.property_scopes.push_back(
-        {source, part, where.first, where.second, found.status});
-    if (found.status != PropertyLocatorStatus::resolved)
-      return false;
+  void property_paths(const PropertyLocatorIndex &index,
+                      const PropertyLocatorResult &found, Emit emit) {
     work(found.records.size());
     // All leaves of one attribute are contiguous in the index. Expand a
     // shared owner's paths once even if many vector elements match.
@@ -672,12 +690,11 @@ struct MembershipReader {
           row.attribute.object == previous.object)
         continue;
       previous = row.attribute;
-      auto owners = index->second.owners(row.attribute);
+      auto owners = index.owners(row.attribute);
       work(owners.size());
       for (auto id : owners)
         emit(id);
     }
-    return true;
   }
   // Plain FindSelection records (Animator, Clash and TimeLiner) use the
   // locator as the actual selection. A search instead treats it as a scope.
@@ -690,8 +707,8 @@ struct MembershipReader {
     }
     require(locator.paths.size() < none, "selection locator size");
     Roots roots;
-    const Model *property_model = nullptr;
-    bool initialized = false;
+    PropertySources sources;
+    bool initialized = false, ready = false;
     for (Id i = 0; i < locator.paths.size(); ++i) {
       auto &part = locator.paths[i];
       work(1 + part.parts.size());
@@ -702,15 +719,21 @@ struct MembershipReader {
             SelectionMembership scope;
             collect_roots(scope, saved, source, false, roots);
             if (scope.complete())
-              property_model = property_source(roots);
+              ready = property_sources(roots, sources);
           }
         }
-        if (!property_model) {
+        if (!ready) {
+          issue(out, Issue::search_scope, source, i);
+          continue;
+        }
+        auto batch = property_scope(sources, source, i, part);
+        if (batch.status != PropertyLocatorStatus::resolved) {
           issue(out, Issue::search_scope, source, i);
           continue;
         }
         Id slot = 0;
-        for (auto &[where, unused] : roots) {
+        for (const auto &[where, index] : sources.slots) {
+          const auto &model = context.target(where.first)->models[where.second];
           std::set<Id> seen;
           auto emit = [&](Id path) {
             if (!seen.insert(path).second)
@@ -725,12 +748,9 @@ struct MembershipReader {
             m.node = where.first;
             m.model = where.second;
             m.path = path;
-            m.object = path_reference(*property_model, path);
+            m.object = path_reference(model, path);
           };
-          if (!property_paths(*property_model, source, where, i, part, emit)) {
-            issue(out, Issue::search_scope, source, i);
-            break;
-          }
+          property_paths(sources.indexes[index], batch.sources[index], emit);
         }
         continue;
       }
@@ -799,13 +819,21 @@ struct MembershipReader {
     }
     if (all || !property_parts.empty())
       collect_roots(out, saved, source, all, roots);
-    const Model *property_model = nullptr;
+    PropertySources sources;
+    std::vector<PropertyLocatorBatch> batches;
     if (!property_parts.empty()) {
       if (!out.complete())
         return;
-      property_model = property_source(roots);
-      if (!property_model)
+      if (!property_sources(roots, sources))
         return issue(out, Issue::search_scope, source);
+      // Validate all prefixes and typed values before emitting any search
+      // hit. A later model can invalidate an apparently unique local match.
+      for (Id i : property_parts) {
+        auto batch = property_scope(sources, source, i, locator.paths[i]);
+        if (batch.status != PropertyLocatorStatus::resolved)
+          return issue(out, Issue::search_scope, source, i);
+        batches.push_back(std::move(batch));
+      }
     }
     for (auto &[where, selected] : roots) {
       const auto [node, model] = where;
@@ -816,21 +844,26 @@ struct MembershipReader {
         issue(out, Issue::search_scope, source);
         continue;
       }
-      if (property_model) {
-        const auto &m = *property_model;
+      if (!batches.empty()) {
+        const auto &m = scene->models[model];
+        const auto index = sources.slots.at(where);
+        if (selected.empty() &&
+            std::none_of(batches.begin(), batches.end(), [&](const auto &batch) {
+              return !batch.sources[index].records.empty();
+            }))
+          continue;
         work(m.paths.size());
         std::vector<bool> seen(m.paths.size());
         for (auto id : selected)
           seen.at(id) = true;
-        for (Id i : property_parts) {
+        for (const auto &batch : batches) {
           auto add = [&](Id id) {
             if (!seen.at(id)) {
               selected.push_back(id);
               seen[id] = true;
             }
           };
-          if (!property_paths(m, source, where, i, locator.paths[i], add))
-            return issue(out, Issue::search_scope, source);
+          property_paths(sources.indexes[index], batch.sources[index], add);
         }
       }
       auto options = search->query;

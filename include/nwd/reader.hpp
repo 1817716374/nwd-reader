@@ -6005,15 +6005,37 @@ struct PropertyLocatorResult {
   // Borrowed from the index; records retain source graph/property identities.
   std::span<const PropertyReference> records;
 };
+// Optional exact internal names in addition to the locator display labels.
+// An empty string matches an allocated empty name, never a null field.
+struct PropertyLocatorKeys {
+  std::optional<std::string_view> category, property;
+};
+struct PropertyLocatorBatch {
+  PropertyLocatorStatus status = PropertyLocatorStatus::missing;
+  // Parallel to input indexes. Local hits are candidates only unless the
+  // combined status is resolved. Missing sources contribute no records.
+  std::vector<PropertyLocatorResult> sources;
+};
 // Index direct property vectors and optionally generated attribute fields.
 // No application plugins are invoked.
 class PropertyLocatorIndex {
   struct Impl;
   std::shared_ptr<const Impl> impl_;
+  struct Match;
+  Match lookup(const SelectionLocatorPath &, PropertyLocatorKeys) const;
 
 public:
   explicit PropertyLocatorIndex(const Model &, PropertyIndexOptions = {});
   PropertyLocatorResult resolve(const SelectionLocatorPath &) const;
+  PropertyLocatorResult resolve_named(const SelectionLocatorPath &,
+                                      PropertyLocatorKeys) const;
+  // Compare names at every prefix and typed values across independently
+  // indexed models. Keep all indexes alive while using their record spans.
+  static PropertyLocatorBatch
+  resolve_across(std::span<const PropertyLocatorIndex>,
+                 const SelectionLocatorPath &, PropertyLocatorKeys = {});
+  uint64_t entry_count() const noexcept;
+  uint64_t label_bytes() const noexcept;
   std::span<const Id> owners(Reference attribute) const;
 };
 struct ProjectFileReference {

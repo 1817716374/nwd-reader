@@ -1909,8 +1909,8 @@ nwd::SelectionSearchResult find_saved(const nwd::Project& project,
 - Read paths from `result.membership.members`. A computed `search_hit` has `link == nwd::none`. Use `node` to distinguish placements. Mode 1 tests selected paths, mode 2 visits descendants excluding every explicitly selected path, and mode 3 includes both. `prune_below_match` skips descendants after a hit. NWF searches operate on source model paths under the owning project.
 - 先检查 `membership.complete()` 和 `issues`。缺失引用、范围歧义和循环引用都可能使结果不完整。读入时零条件搜索的结果为空，来源见 `stats.empty_searches`。`stats.diagnostics` 按原因和条件记录首个不确定路径及次数。`uncertain` 统计无法判断的路径，`dependent` 统计受祖先剪枝影响而未返回的命中。范围错误可能在检查路径前发生。
 - Check `membership.complete()` and `issues` even for an empty result. Missing references, ambiguous scopes and cycles can leave a result incomplete. Searches with no conditions have an empty result on load. Inspect `stats.empty_searches` for their sources. `stats.diagnostics` groups uncertain evaluations by reason and condition with a sample path and count. `uncertain` counts undecidable evaluations. `dependent` counts hits withheld because an ancestor might prune them. Scope errors can occur before any path is tested.
-- `stored_fields_only` 读取 84、86 的直接属性和 184 的架构字段。较宽的 `serialized_properties` 视图遇到无法解释的类别时可返回上下文缺失。可选的 `property_tree` 只按单一源模型的 84、86 属性定位范围，查看 `stats.property_scopes` 获取定位状态。`configure` 可为每个放置提供名称、文件身份和单位等上下文。`source_overrides` 只读取源场景状态，未合成 NWF 覆盖和运行时插件属性。
-- `stored_fields_only` reads direct properties on types 84 and 86 and schema fields on type 184. The broader `serialized_properties` view can report missing context for unknown categories. Optional `property_tree` scopes use types 84 and 86 from a single source model. See `stats.property_scopes` for resolution status. Supply names, file identity and units per placement via `configure`. `source_overrides` uses saved source state only. NWF overlays and live plugin properties are outside this view.
+- `stored_fields_only` 读取 84、86 的直接属性和 184 的架构字段。较宽的 `serialized_properties` 视图遇到无法解释的类别时可返回上下文缺失。可选的 `property_tree` 按源模型的直接属性联合定位，查看 `stats.property_scopes` 获取定位状态。`configure` 可为每个放置提供名称、文件身份和单位等上下文。`source_overrides` 只读取源场景状态，未合成 NWF 覆盖和运行时插件属性。
+- `stored_fields_only` reads direct properties on types 84 and 86 and schema fields on type 184. The broader `serialized_properties` view can report missing context for unknown categories. Optional `property_tree` scopes use direct attributes across source models. See `stats.property_scopes` for resolution status. Supply names, file identity and units per placement via `configure`. `source_overrides` uses saved source state only. NWF overlays and live plugin properties are outside this view.
 - 任务使用 `search_timeliner_members(project, owner, task_block, options)`，按 `membership.task_groups` 查找 `membership.groups`。仅需判断一个路径时可复用 `NodeQuery::match`，按需提供该路径的 GUID 和 `NodeOverrideIndex` 结果。查询和索引借用的源数据必须保持有效且不变。
 - For tasks, call `search_timeliner_members(project, owner, task_block, options)` and follow `membership.task_groups` into `membership.groups`. For individual paths, reuse `NodeQuery::match` with the GUID and override results for that exact path when needed. Keep borrowed data alive and unchanged while using queries and indexes.
 
@@ -4286,6 +4286,34 @@ nwd::PropertyLocatorIndex index(model, options);
 - Keep the result and graph alive while using `text()`. Keys are `LcOaNat64AttributeValue` and `LcOaTextAttributeText`. Use `number` for the raw bits regardless of signed decimal or uppercase hexadecimal display.
 - In node queries, `stored_fields_only` excludes generated fields. Modern name matching supplies known internal category names only when an explicit class is absent. Supply localized labels via `standard_display_names`. Check for `name_context` or `property_context` when names are unavailable or missing format settings can change a match.
 - The property tree indexes scalars only for explicit categories and configured field labels. With `SelectionSearchOptions::property_tree`, each model uses its owning scene's version. Generated fields set `PropertyReference::property` to `none`. Read `scalar` to identify the field and `attribute` to locate its source.
+
+## 多模型属性树 / Property trees across models
+
+`PropertyLocatorIndex::resolve_named` 在显示路径之外核对调用方提供的类别、属性内部名。`resolve_across` 联合查询多个索引，按输入顺序返回各源的候选记录。先检查整体状态，再使用源记录。即使某个模型缺少末级值，它的同名类别或属性仍可能与其他模型冲突。仅有显示文字时，库不会推测内部名。
+
+Use `resolve_named` to check known category and property internal names alongside the display path. `resolve_across` returns candidates in input order. Check the combined status before using them. A category or property can conflict across sources even if one source lacks the requested value. Display labels alone do not select an internal name.
+
+```cpp
+#include <nwd/reader.hpp>
+
+void inspect_fields(std::span<const nwd::PropertyLocatorIndex> indexes,
+                    const nwd::SelectionLocatorPath& path,
+                    nwd::PropertyLocatorKeys keys) {
+    auto group = nwd::PropertyLocatorIndex::resolve_across(indexes, path, keys);
+    if (group.status != nwd::PropertyLocatorStatus::resolved) return;
+    for (std::size_t i = 0; i < indexes.size(); ++i) {
+        for (const auto& field : group.sources[i].records) {
+            auto paths = indexes[i].owners(field.attribute);
+            // Keep the source index and model identity with these path IDs.
+            (void)paths;
+        }
+    }
+}
+```
+
+索引需要在使用结果期间保持存活。查询保存的选择时，`property_tree` 在一次调用内按模型复用索引，共用条目数和标签字节数预算。重复放置仍返回不同项目节点。检查 `stats.property_scopes` 的 `status` 和 `combined`，分别了解单个放置和整条定位路径的状态。缺失引用或不完整属性页会使范围无法确认。
+
+Keep the indexes alive while using their results. For saved selections, `property_tree` reuses model indexes within a call and shares entry and label byte limits across them. Repeated placements retain distinct project nodes. In `stats.property_scopes`, `status` describes a placement and `combined` describes the locator across all sources. Missing references or incomplete property pages can leave the scope unresolved.
 
 ## 纹理映射与名称值 / Texture mapping and name values
 
