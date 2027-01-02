@@ -1,5 +1,6 @@
 #include "geometry_stream.hpp"
 #include <nwd/presenter_materials.hpp>
+#include <algorithm>
 #include <map>
 #include <tuple>
 #include <type_traits>
@@ -534,6 +535,11 @@ PresenterMaterialLibrary::inline_uses(Id resource) const noexcept {
 
 PresenterAttributeLayers PresenterMaterialLibrary::layers(Id source, Id model,
                                                           uint64_t work) const {
+  return build_layers(source, model, work);
+}
+PresenterAttributeLayers
+PresenterMaterialLibrary::build_layers(Id source, Id model,
+                                       uint64_t &work) const {
   const auto &p = impl_->project;
   detail::require(source < p.sources.size() && p.sources[source].scene &&
                       model < p.sources[source].scene->models.size(),
@@ -573,6 +579,206 @@ PresenterAttributeLayers PresenterMaterialLibrary::layers(Id source, Id model,
       out.layers.push_back({i, slot, state.layer, it->second});
       state.layer = static_cast<Id>(out.layers.size() - 1);
     }
+  }
+  return out;
+}
+
+namespace {
+struct ModelPlacements {
+  Id source, model;
+  const Model &m;
+  PresenterAttributeLayers attrs;
+  struct Range {
+    Id first = 0, direct = 0, total = 0;
+  };
+  std::vector<Range> ranges;
+  std::vector<Id> order;
+
+  ModelPlacements(const Model &input, const ProjectNode &n,
+                  PresenterAttributeLayers layers, uint64_t &work)
+      : source(n.source), model(n.model), m(input), attrs(std::move(layers)) {
+    using detail::require;
+    require(m.instances.size() < none, "Presenter placement instance count");
+    charge(work, m.instances.size());
+    const auto count = m.paths.size();
+    if (!count)
+      return; // A cache can store fragment path IDs without a tree.
+    ranges.resize(count);
+    std::vector<Id> first(count, none), next(count, none);
+    // Parent-before-child is sufficient. Sibling subtrees may interleave
+    // in Model::paths. Compute subtree sizes without recursion.
+    Id bound = 0;
+    for (auto &i : m.instances) {
+      if (i.path == none)
+        continue;
+      require(i.path < count, "Presenter placement instance path");
+      ++ranges[i.path].direct;
+      ++bound;
+    }
+    for (size_t i = count; i-- > 0;) {
+      auto &r = ranges[i];
+      r.total += r.direct;
+      if (i) {
+        Id up = m.paths[i].parent; // validated by layers()
+        ranges[up].total += r.total;
+        next[i] = first[up];
+        first[up] = static_cast<Id>(i);
+      }
+    }
+    for (size_t index = 0; index < count; ++index) {
+      auto &r = ranges[index];
+      Id begin = r.first + r.direct;
+      for (Id child = first[index]; child != none; child = next[child]) {
+        ranges[child].first = begin;
+        begin += ranges[child].total;
+      }
+      first[index] = r.first;
+    }
+    order.resize(bound);
+    for (Id id = 0; id < m.instances.size(); ++id)
+      if (Id path = m.instances[id].path; path != none)
+        order[first[path]++] = id;
+  }
+};
+
+const ProjectNode &placement_node(const Project &p, Id node) {
+  detail::require(node < p.nodes.size(), "Presenter placement node");
+  auto &n = p.nodes[node];
+  detail::require(n.source < p.sources.size() && p.sources[n.source].scene &&
+                      !p.sources[n.source].nwf &&
+                      n.model < p.sources[n.source].scene->models.size(),
+                  "Presenter placement model");
+  return n;
+}
+PresenterFragmentAppearance appearance_slots(const Project &p,
+                                             ProjectAppearance slot) {
+  PresenterFragmentAppearance out{slot};
+  if (slot.appearance != none) {
+    const auto &arena = appearance_arena(p, slot);
+    detail::require(slot.appearance < arena.appearances.size(),
+                    "Presenter placement appearance");
+    auto &a = arena.appearances[slot.appearance];
+    out.material = a.material;
+    out.asset = a.asset;
+  }
+  return out;
+}
+} // namespace
+
+struct PresenterMaterialPlacements::Impl {
+  const Project &project;
+  PresenterMaterialLibrary library;
+  PresenterMaterialIndex dictionary;
+  Id node;
+  std::shared_ptr<const ModelPlacements> table;
+  std::vector<PresenterMaterialMatch> matches;
+  std::vector<Id> saved;
+  std::vector<PresenterMaterialPlacement> rows;
+  Impl(const Project &p, const PresenterMaterialLibrary &lib,
+       const PresenterMaterialIndex &idx, Id id, uint64_t work,
+       std::shared_ptr<const ModelPlacements> shared = {})
+      : project(p), library(lib), dictionary(idx), node(id),
+        table(std::move(shared)) {
+    const auto &n = placement_node(p, node);
+    const auto &m = p.sources[n.source].scene->models[n.model];
+    if (!table) {
+      auto attrs = library.build_layers(n.source, n.model, work);
+      table = std::make_shared<ModelPlacements>(m, n, std::move(attrs), work);
+    }
+    detail::require(n.source == table->source && n.model == table->model,
+                    "Presenter placement source mismatch");
+    charge(work, m.paths.size());
+    charge(work, table->attrs.layers.size());
+    matches = dictionary.paths(node, m.paths.size());
+    saved.resize(matches.size(), none);
+    for (Id i = 0; i < matches.size(); ++i) {
+      const auto &match = matches[i];
+      if (!match.assignment)
+        continue;
+      auto d = library.saved(*match.assignment);
+      detail::require(d != nullptr, "Presenter placement definition");
+      saved[i] = static_cast<Id>(d - library.definitions().data());
+      auto r = table->ranges[i];
+      rows.push_back({saved[i], i, none, r.first, r.direct});
+    }
+    for (Id i = 0; i < table->attrs.layers.size(); ++i) {
+      auto &l = table->attrs.layers[i];
+      auto r = table->ranges[l.path];
+      rows.push_back({l.definition, l.path, i, r.first, r.total});
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) {
+      return std::tie(a.definition, a.path, a.layer) <
+             std::tie(b.definition, b.path, b.layer);
+    });
+  }
+};
+
+PresenterMaterialPlacements::PresenterMaterialPlacements(
+    std::shared_ptr<const Impl> impl)
+    : impl_(std::move(impl)) {}
+PresenterMaterialPlacements::PresenterMaterialPlacements(
+    const PresenterMaterialLibrary &lib, const PresenterMaterialIndex &idx,
+    Id node, uint64_t work) {
+  const auto &p = lib.impl_->project;
+  detail::require(&p == &idx.project(), "Presenter placement project mismatch");
+  impl_ = std::make_shared<Impl>(p, lib, idx, node, work);
+}
+PresenterMaterialPlacements
+PresenterMaterialPlacements::rebind(Id node, uint64_t work) const {
+  return PresenterMaterialPlacements(
+      std::make_shared<Impl>(impl_->project, impl_->library, impl_->dictionary,
+                             node, work, impl_->table));
+}
+Id PresenterMaterialPlacements::node() const noexcept { return impl_->node; }
+const PresenterAttributeLayers &
+PresenterMaterialPlacements::attributes() const & noexcept {
+  return impl_->table->attrs;
+}
+std::span<const Id>
+PresenterMaterialPlacements::instance_order() const noexcept {
+  return impl_->table->order;
+}
+std::span<const PresenterMaterialPlacement>
+PresenterMaterialPlacements::uses(Id definition) const noexcept {
+  const auto &rows = impl_->rows;
+  auto first = std::lower_bound(
+      rows.begin(), rows.end(), definition,
+      [](const auto &row, Id id) { return row.definition < id; });
+  auto end = std::upper_bound(
+      first, rows.end(), definition,
+      [](Id id, const auto &row) { return id < row.definition; });
+  return {first, end};
+}
+PresenterFragmentMaterial PresenterMaterialPlacements::fragment(Id id) const {
+  auto &t = *impl_->table;
+  const auto &m = t.m;
+  detail::require(id < m.instances.size(), "Presenter placement instance");
+  const auto &i = m.instances[id];
+  PresenterFragmentMaterial out;
+  out.node = impl_->node;
+  out.instance = id;
+  out.path = i.path;
+  out.geometry_reference = i.geometry_reference;
+  if (i.geometry_reference != none) {
+    detail::require(i.geometry_reference < m.geometry_references.size(),
+                    "Presenter placement geometry reference");
+    out.geometry = m.geometry_references[i.geometry_reference].geometry;
+    detail::require(out.geometry == none || out.geometry < m.geometries.size(),
+                    "Presenter placement geometry");
+  }
+  const auto &p = impl_->project;
+  out.base = appearance_slots(p, {t.source, t.model, i.appearance});
+  out.loaded = p.nodes[out.node].appearance_owner == none
+                   ? out.base
+                   : appearance_slots(p, loaded_appearance(p, out.node, id));
+  out.path_bound = i.path < m.paths.size();
+  if (out.path_bound) {
+    out.match = impl_->matches[i.path];
+    out.definition = impl_->saved[i.path];
+    out.attributes = t.attrs.paths[i.path];
+  } else {
+    out.match.status = PresenterMaterialStatus::incomplete;
+    out.attributes.incomplete = true;
   }
   return out;
 }

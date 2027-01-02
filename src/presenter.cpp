@@ -2608,6 +2608,9 @@ PresenterMaterialIndex::PresenterMaterialIndex(const Project &project,
                                                uint64_t rows, uint64_t candidates,
                                                uint64_t files)
     : impl_(std::make_shared<Impl>(project, rows, candidates, files)) {}
+const Project &PresenterMaterialIndex::project() const noexcept {
+  return impl_->project;
+}
 const PresenterBindingIndex &PresenterMaterialIndex::bindings() const noexcept {
   return impl_->bindings;
 }

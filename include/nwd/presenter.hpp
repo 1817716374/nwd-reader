@@ -456,6 +456,8 @@ struct PresenterMaterialFiles {
 // Build once, then share across readers. Results borrow the index.
 class PresenterMaterialIndex {
   friend class PresenterTextureIndex;
+  friend class PresenterMaterialPlacements;
+  const Project &project() const noexcept;
   struct Impl;
   std::shared_ptr<const Impl> impl_;
 

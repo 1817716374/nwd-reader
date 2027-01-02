@@ -2558,6 +2558,41 @@ void list_bump_maps(const nwd::Project &project, nwd::Id model_node) {
 
 For inline attributes start at `paths[path].layer` and follow `layers[id].previous` until `nwd::none`. Each layer's `definition` indexes the library. Repeated attachments stay separate from user material bindings and appearance overrides. Use `inline_resource` with `project.inline_presenter_resources` for legacy and inline arguments. Iterate `arguments` for repeated names. A resource index identifies a reference even if the file is missing. Keep the unchanged project and library alive while using returned pointers.
 
+**从贴图定位几何片段 / From images to geometry fragments**
+
+为工程中的一个模型节点构建 `PresenterMaterialPlacements`。以下示例从归档图片引用查到使用它的参数、材质和实例。查内联图片时改用 `library.inline_uses(resource)`。同一片段可能通过不同参数或属性槽多次出现。
+
+Build `PresenterMaterialPlacements` for a model node in the project. The example follows an archived image reference through its arguments and materials to individual instances. Use `library.inline_uses(resource)` for inline image references. Distinct arguments and attachment slots can lead to the same instance.
+
+```cpp
+#include <nwd/presenter_materials.hpp>
+#include <iostream>
+
+void image_fragments(const nwd::PresenterMaterialLibrary &library,
+                     const nwd::PresenterMaterialIndex &bindings,
+                     nwd::Id model_node, nwd::Id resource) {
+  nwd::PresenterMaterialPlacements at(library, bindings, model_node);
+  for (const auto &file : library.uses(resource)) {
+    for (const auto &row : at.uses(file.definition)) {
+      for (auto id : at.instance_order().subspan(row.first, row.count)) {
+        auto hit = at.fragment(id);
+        std::cout << hit.node << ' ' << id << ' ' << hit.path << ' '
+                  << hit.geometry << ' ' << file.argument << '\n';
+      }
+    }
+  }
+}
+```
+
+- `fragment(id)` 保留原始路径、几何引用和几何编号。`base` 和 `loaded` 分别给出模型原始外观及应用 NWF 永久覆盖后的外观。材质和资产编号仅在 `appearance_arena(project, value.slot)` 内有效。保存的字典匹配见 `match`，类型 97 的附着链从 `attributes.layer` 开始。各来源独立返回，不判定最终显示优先级。
+- `fragment(id)` retains the original path, geometry reference and geometry ID. `base` and `loaded` give the model appearance before and after permanent NWF overrides. Material and asset IDs are local to `appearance_arena(project, value.slot)`. Check `match` for the saved dictionary result and `attributes.layer` for the type 97 chain. These fields describe separate sources without establishing rendering priority.
+- `row.layer == nwd::none` 表示字典命中，区间只含该路径的直接片段。属性行覆盖整个子树，可能互相重叠。没有可用路径的实例仍可单独查询，此时 `path_bound` 为假，反向区间中不含该实例。
+- When `row.layer == nwd::none`, the range contains direct fragments on the matching dictionary path. Attribute ranges cover subtrees and may overlap. Unbound instances remain queryable with `path_bound == false` and are absent from reverse ranges.
+
+索引须来自同一份不变的工程。相同来源和模型的其他引用可用 `at.rebind(other_node)` 复用属性链和片段顺序。保留索引以使用返回的区间及匹配指针。
+
+Both indices must refer to the same immutable project. Use `at.rebind(other_node)` to share attribute layers and fragment ordering across occurrences of the same source and model. Keep the placement index alive for returned spans and assignment pointers.
+
 **纹理空间和顶点通道 / Texture space and vertex channels**
 
 `PresenterTextureIndex` 可直接从工程构建，也可以复用 `PresenterMaterialIndex` 的绑定表。按 2013 版规则，`resolve(node, path)` 只查当前共享节点的纹理空间，路径键仍可用 `exact` 查看。没有显式映射时，读取该节点首次出现的路径子树。每个片段都有 UV 时推断为 `explicit_uv`，有片段明确缺少 UV 时推断为 `box`。空子树也会得到前者，需检查 `fragments`。旧版关联不完整或缺少必要的几何信息时检查 `status`。

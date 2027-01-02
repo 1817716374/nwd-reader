@@ -109,6 +109,8 @@ struct PresenterMaterialFileUse {
 // and raw values from the project. All returned pointers also borrow the index.
 // Saved dictionary assignments and inline type 97 layers stay independent.
 class PresenterMaterialLibrary {
+  friend class PresenterMaterialPlacements;
+  PresenterAttributeLayers build_layers(Id, Id, uint64_t &) const;
   struct Impl;
   std::shared_ptr<const Impl> impl_;
 
@@ -134,5 +136,54 @@ public:
   // One linked layer per attachment. Shared paths keep distinct occurrences.
   PresenterAttributeLayers layers(Id source, Id model,
                                   uint64_t max_work = 20000000) const;
+};
+
+// A dictionary row covers only its winning path. An attribute row covers
+// its entire subtree, including descendants with additional type 97 layers.
+// Ranges are in depth-first order, then in original instance order per path.
+struct PresenterMaterialPlacement {
+  Id definition = none; // PresenterMaterialLibrary::definitions()
+  Id path = none;       // affected path (dictionary) or attachment (attribute)
+  Id layer = none;      // none for dictionary, otherwise attributes().layers
+  Id first = 0, count = 0; // instance_order()
+};
+struct PresenterFragmentAppearance {
+  ProjectAppearance slot;
+  Id material = none, asset = none; // local to appearance_arena(project, slot)
+};
+struct PresenterFragmentMaterial {
+  Id node = none, instance = none, path = none;
+  Id geometry_reference = none, geometry = none;
+  bool path_bound = false; // path retains the original instance field
+  PresenterFragmentAppearance base, loaded;
+  PresenterMaterialMatch match;
+  Id definition = none; // saved dictionary, including stubs
+  PresenterAttributePath attributes;
+};
+
+// One model occurrence. Keeps shared ownership of both input indices, which
+// must borrow the same immutable Project. Spans and match pointers borrow
+// this index. No ranking between different material systems is implied.
+class PresenterMaterialPlacements {
+  struct Impl;
+  std::shared_ptr<const Impl> impl_;
+  explicit PresenterMaterialPlacements(std::shared_ptr<const Impl>);
+
+public:
+  PresenterMaterialPlacements(const PresenterMaterialLibrary &,
+                              const PresenterMaterialIndex &, Id node,
+                              uint64_t max_work = 100000000);
+  // Another occurrence of the same source/model. Shares attribute layers
+  // and fragment order, recomputes the occurrence-specific dictionary.
+  PresenterMaterialPlacements rebind(Id node,
+                                     uint64_t max_work = 100000000) const;
+  Id node() const noexcept;
+  const PresenterAttributeLayers &attributes() const & noexcept;
+  const PresenterAttributeLayers &attributes() const && = delete;
+  // Only bound instances. fragment() also accepts unbound instances.
+  std::span<const Id> instance_order() const noexcept;
+  std::span<const PresenterMaterialPlacement>
+  uses(Id definition) const noexcept;
+  PresenterFragmentMaterial fragment(Id instance) const;
 };
 } // namespace nwd
