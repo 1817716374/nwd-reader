@@ -3046,6 +3046,29 @@ Use `world_matrix()` alone for a world matrix. For intermediate spaces, build on
 
 `fragment_display` decodes primitive types, force-render, hide-render, ignore-clip (version 78 onward), the modification mask and unassigned bits from `instance.bits`. `passes_primitive_filter` checks the hide bit and enabled primitive types only. The force-render bit is reported independently. Visibility also depends on the hierarchy, view and overrides.
 
+#### 导入报告与分区候选 / Import reports and partition candidates
+
+```cpp
+#include <nwd/import_report.hpp>
+
+std::vector<std::string> unloaded_links(const nwd::Scene &scene, nwd::Id block) {
+    nwd::ImportReport report(scene, block);
+    std::vector<std::string> paths;
+    for (const auto &line : report.lines())
+        if (line.kind == nwd::ImportLineKind::unloaded)
+            paths.emplace_back(line.label);
+    return paths;
+}
+```
+
+启用 `Options::products`，传入已解码的 `LcOpNwdStats` 目录下标。也可直接用 `SceneStatistics` 解析文本。保留源对象，报告中的字符串视图引用原文。每行带字节范围、所属文件标题行号和识别出的字段。已支持部分中英日文导入器输出，包括处理与忽略计数、XRef、Revit 链接状态、组件版本和 RVM 图元分类。未识别的行保留为 `other`。计数来自保存的导入报告，不能用于推断当前场景实例数。
+
+Enable `Options::products` and pass the directory index of a decoded `LcOpNwdStats` block, or construct a text-only report from `SceneStatistics`. Keep the source alive for borrowed strings. Each line retains its byte range, file heading index and recognized fields. Supported English, Chinese and Japanese patterns include processed and ignored counts, XRefs, Revit link status, module versions and RVM primitive counts. Unrecognized lines remain `other`. Import counts can differ from current scene instance counts.
+
+`report.candidates(line)` 在所属模型中逐字比较报告文件名与分区名称、源路径或源文件名，保留全部匹配及其路径出现。结果仅供核对，不会修改工程引用或访问报告里的路径。
+
+`report.candidates(line)` returns all exact matches against partition names, source paths or source basenames in the owning model, keeping each occurrence. These are candidates only. The reader neither changes project links nor opens paths from the report.
+
 #### 按编号读取几何 / Reading geometry by ID
 
 ```cpp

@@ -1422,6 +1422,11 @@ bool supported(std::string_view kind) {
 void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
             std::span<const SchemaDefinition> schemas, const Options &options,
             bool implicit_node_map) {
+  if (kind == "LcOpNwdStats") {
+    // Independent single-string chunk, including legacy readers.
+    b.value.emplace<SceneStatistics>().text = r.string();
+    return;
+  }
   if (kind == "LcOpThumb:png") {
     b.value = read_product_thumbnail(r);
     return;
@@ -1885,8 +1890,6 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
     for (auto &link : v.links)
       link.tagged_connection =
           decode_database_connection(link.encoded_connection);
-  } else if (kind == "LcOpNwdStats") {
-    b.value.emplace<SceneStatistics>().text = r.string();
   } else if (kind == "LcOpGuidStore") {
     read_guid_store(b.value.emplace<GuidStore>(), r, options);
   } else if (kind == "LcOpGridElement") {
