@@ -201,6 +201,8 @@ struct PropertyScopeDiagnostic {
   PropertyLocatorStatus status = PropertyLocatorStatus::missing;
   // A local miss can coexist with a resolved scope on another source.
   PropertyLocatorStatus combined = PropertyLocatorStatus::missing;
+  // Counts in one placement and across all placements for counted values.
+  std::optional<uint64_t> occurrences, combined_occurrences;
 };
 struct SelectionSearchStats {
   std::vector<PropertyScopeDiagnostic> property_scopes;

@@ -624,6 +624,7 @@ struct MembershipReader {
   uint64_t property_entries = 0, property_bytes = 0;
   struct PropertySources {
     std::vector<PropertyLocatorIndex> indexes;
+    std::vector<uint64_t> placements;
     std::map<Occurrence, size_t> slots;
   };
   bool property_sources(const Roots &roots, PropertySources &sources) {
@@ -641,8 +642,11 @@ struct MembershipReader {
         return false;
       auto [slot, first] = unique.try_emplace(&m, sources.indexes.size());
       sources.slots.emplace(where, slot->second);
-      if (!first)
+      if (!first) {
+        ++sources.placements[slot->second];
         continue;
+      }
+      sources.placements.push_back(1);
       auto index = properties.find(&m);
       if (index == properties.end()) {
         work(m.paths.size());
@@ -670,11 +674,14 @@ struct MembershipReader {
                                       SavedItemLocation source, Id part,
                                       const SelectionLocatorPath &path) {
     work(sources.slots.size());
-    auto batch = PropertyLocatorIndex::resolve_across(sources.indexes, path);
+    auto batch = PropertyLocatorIndex::resolve_weighted(
+        sources.indexes, sources.placements, path);
     for (const auto &[where, slot] : sources.slots) {
       record(stats.property_scopes.size());
-      stats.property_scopes.push_back({source, part, where.first, where.second,
-                                      batch.sources[slot].status, batch.status});
+      const auto &local = batch.sources[slot];
+      stats.property_scopes.push_back(
+          {source, part, where.first, where.second, local.status, batch.status,
+           local.occurrences, batch.occurrences});
     }
     return batch;
   }

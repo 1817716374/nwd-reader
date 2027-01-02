@@ -4287,6 +4287,37 @@ nwd::PropertyLocatorIndex index(model, options);
 - In node queries, `stored_fields_only` excludes generated fields. Modern name matching supplies known internal category names only when an explicit class is absent. Supply localized labels via `standard_display_names`. Check for `name_context` or `property_context` when names are unavailable or missing format settings can change a match.
 - The property tree indexes scalars only for explicit categories and configured field labels. With `SelectionSearchOptions::property_tree`, each model uses its owning scene's version. Generated fields set `PropertyReference::property` to `none`. Read `scalar` to identify the field and `attribute` to locate its source.
 
+## 属性值计数 / Counted property values
+
+当定位路径的末级使用 `值 [次数]` 格式时，显式启用 `counted_values`。默认按原文匹配，保留值本身的方括号。每条路径按挂接顺序取每个完整类别名的首个已索引属性，再统计其中所有匹配字段。共享属性的多个路径和项目中的重复放置分别计入。选择成员仍按放置和路径去重。
+
+Enable `counted_values` for value locators ending in ` [count]`. The default treats brackets as literal text. On each path the first indexed attribute for each exact category supplies all matching fields. Shared paths and repeated project placements contribute separately. Selection membership deduplicates paths within each placement and locator.
+
+```cpp
+#include <nwd/search.hpp>
+
+void check_count(const nwd::Model& model) {
+    nwd::PropertyIndexOptions options;
+    options.integer_values = true;
+    options.name_values = true;
+    options.counted_values = true;
+    nwd::PropertyLocatorIndex index(model, options);
+    auto result = index.resolve({"lcop_property_tree", {"Parts", "Size", "12 [35]"}});
+    if (result.status == nwd::PropertyLocatorStatus::count_mismatch) {
+        auto actual = result.occurrences.value();
+        (void)actual;
+    }
+}
+```
+
+`integer_values` 启用 32/64 位有符号和无符号整数的十进制标签。计数模式将数值相等的整数放在同一组，原始类型仍可从源记录读取。自定义格式化回调只返回基础标签。跨模型查询可用 `resolve_weighted` 传入每个索引的放置次数，按整体状态判断结果。使用 `SelectionSearchOptions::property_tree` 时库自动计算放置次数，`stats.property_scopes` 提供单次放置和联合计数。
+
+`integer_values` enables decimal labels for signed and unsigned 32/64-bit integers. Counted mode groups equal integers across storage widths while preserving source tags. Custom formatters supply only the base label. For multiple models pass placement counts to `resolve_weighted` and check the combined status. Saved selections using `SelectionSearchOptions::property_tree` derive weights automatically and report local and combined counts in `stats.property_scopes`.
+
+只在已知显示格式时使用。计数限于选定的直接属性。运行时插件、名称别名、浮点容差和本地化可能改变应用中的分组或计数。
+
+Use this mode only for a known display format. Counts cover the indexed direct attributes. Runtime plugins, aliases, floating-point tolerances and localization can change the application's grouping or totals.
+
 ## 多模型属性树 / Property trees across models
 
 `PropertyLocatorIndex::resolve_named` 在显示路径之外核对调用方提供的类别、属性内部名。`resolve_across` 联合查询多个索引，按输入顺序返回各源的候选记录。先检查整体状态，再使用源记录。即使某个模型缺少末级值，它的同名类别或属性仍可能与其他模型冲突。仅有显示文字时，库不会推测内部名。

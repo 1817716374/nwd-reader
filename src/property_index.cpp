@@ -2,20 +2,25 @@
 #include <nwd/attributes.hpp>
 #include <nwd/presenter.hpp>
 #include "schema_property.hpp"
+#include <charconv>
 #include <cmath>
+#include <limits>
 #include <map>
+#include <set>
 namespace nwd {
 namespace {
 using Name = std::pair<std::string, std::string>;
 using Key = std::pair<Id, Id>;
-Name property_name(const ObjectGraph &g, Id id) {
-  const auto value = metadata_name(g, id);
+Name encode_name(const MetadataName &value) {
   // Preserve null vs allocated empty for fields with no native fallback.
   std::string internal(
       1, static_cast<char>((value.display ? 0 : 1) | (value.internal ? 0 : 2)));
   if (value.internal)
     internal.append(*value.internal);
   return {std::string(value.display.value_or("")), std::move(internal)};
+}
+Name property_name(const ObjectGraph &g, Id id) {
+  return encode_name(metadata_name(g, id));
 }
 Name generated_name(std::string display, std::string_view internal) {
   return {std::move(display), std::string(1, '\0').append(internal)};
@@ -33,10 +38,30 @@ std::string string_label(std::string_view s) {
   }
   return out;
 }
-std::optional<std::string> legacy_label(const ObjectGraph &g, const Value &v) {
-  if (v.tag != 4)
+bool integer_tag(uint32_t tag) { return tag == 2 || (tag >= 14 && tag <= 16); }
+std::string decimal(const Value &v) {
+  return v.tag == 14 || v.tag == 16 ? std::to_string(v.unsigned_integer())
+                                     : std::to_string(v.integer);
+}
+// Parse only the final canonical suffix. Brackets inside the value remain
+// literal. Native displays the counter as a signed decimal int.
+std::optional<uint32_t> split_count(std::string_view &label) {
+  if (!label.ends_with(']'))
     return {};
-  return string_label(resolve_string(g, v.string));
+  const auto start = label.rfind(" [");
+  if (start == label.npos)
+    return {};
+  const auto digits = label.substr(start + 2, label.size() - start - 3);
+  if (digits.empty() || digits.front() == '0')
+    return {};
+  uint32_t count = 0;
+  const auto end = digits.data() + digits.size();
+  const auto parsed = std::from_chars(digits.data(), end, count);
+  if (parsed.ec != std::errc{} || parsed.ptr != end ||
+      count > uint32_t(std::numeric_limits<int32_t>::max()))
+    return {};
+  label = label.substr(0, start);
+  return count;
 }
 // A display collision must not merge distinct typed source values.
 std::string string_key(uint32_t tag, bool is_null, std::string_view text) {
@@ -56,7 +81,12 @@ std::string name_key(const Name &name) {
   key.append(name.second);
   return key;
 }
-std::optional<std::string> value_key(const ObjectGraph &g, const Value &v) {
+std::optional<std::string> value_key(const ObjectGraph &g, const Value &v,
+                                     bool counted) {
+  // The modern value cache compares integer magnitudes across signedness
+  // and width. Preserve the original tags in the source records.
+  if (counted && integer_tag(v.tag))
+    return string_key(2, false, decimal(v));
   if (v.tag == 4 || v.tag == 9)
     return string_key(v.tag, v.string == none, resolve_string(g, v.string));
   std::string key;
@@ -99,6 +129,7 @@ std::optional<std::string> value_key(const ObjectGraph &g, const Value &v) {
 struct PropertyLocatorIndex::Impl {
   struct Values {
     bool ambiguous = false, local_reference = false;
+    uint64_t occurrences = 0;
     std::string key;
     std::vector<PropertyReference> records;
   };
@@ -113,6 +144,7 @@ struct PropertyLocatorIndex::Impl {
     std::map<Name, PropertyGroup> properties;
     bool incomplete_names = false;
   };
+  bool counted = false;
   uint64_t entries = 0, bytes = 0;
   std::map<Key, std::vector<Id>> owners;
   std::map<Name, Category> categories;
@@ -120,6 +152,7 @@ struct PropertyLocatorIndex::Impl {
 PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
                                            PropertyIndexOptions options) {
   auto out = std::make_shared<Impl>();
+  out->counted = options.counted_values;
   const auto &schema = options.schema;
   std::string_view default_category;
   if (schema) {
@@ -157,11 +190,26 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
     detail::require(remaining > 0, "property index resource limit");
     --remaining;
   };
+  auto category_of = [&](const ObjectGraph &g, const Object &a) {
+    if (a.class_name != none)
+      return metadata_name(g, a.class_name);
+    MetadataName name;
+    if (a.type == 98) {
+      name.display = *mapping->default_category_display;
+      name.internal = mapping_category;
+    } else {
+      name.display = *schema->default_category_display;
+      name.internal = default_category;
+    }
+    return name;
+  };
   detail::require(m.paths.size() < none, "property index path limit");
   for (Id path = 0; path < m.paths.size(); ++path) {
     if (path == 0 && m.missing_partition() && m.hierarchy_root_alias == none)
       continue;
     const auto &node = path_object(m, path);
+    using Text = std::optional<std::string_view>;
+    std::set<std::pair<Text, Text>> seen;
     for (Reference ref : node.attributes) {
       if (ref.object == none)
         continue;
@@ -195,6 +243,14 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
           (attribute.type != 184 || default_category.empty()) &&
           (attribute.type != 98 || mapping_category.empty()))
         continue;
+      // The value cache fetches one attribute for each category in node
+      // order, then visits every matching property in its vector.
+      if (out->counted && node.attributes.size() > 1) {
+        // Borrow source strings for this path, including explicit nulls.
+        auto name = category_of(m.graphs[ref.graph], attribute);
+        if (!seen.emplace(name.display, name.internal).second)
+          continue;
+      }
       auto &owners = out->owners[{ref.graph, ref.object}];
       if (owners.empty() || owners.back() != path) {
         charge();
@@ -206,14 +262,7 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
     Reference ref{id.first, id.second};
     const auto &g = m.graphs[ref.graph];
     const auto &a = g.objects[ref.object];
-    auto category_name = [&] {
-      if (a.class_name != none)
-        return property_name(g, a.class_name);
-      if (a.type == 98)
-        return generated_name(*mapping->default_category_display,
-                              mapping_category);
-      return generated_name(*schema->default_category_display, default_category);
-    }();
+    auto category_name = encode_name(category_of(g, a));
     if (out->categories.find(category_name) == out->categories.end())
       charge_name(category_name);
     auto &category = out->categories[std::move(category_name)];
@@ -249,6 +298,13 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
       else if (value->second.key != *key)
         value->second.ambiguous = true;
       charge();
+      if (out->counted) {
+        auto &count = value->second.occurrences;
+        detail::require(paths.size() <=
+                            std::numeric_limits<uint64_t>::max() - count,
+                        "property occurrence overflow");
+        count += paths.size();
+      }
       value->second.local_reference |= local;
       value->second.records.push_back(source);
     };
@@ -293,11 +349,14 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
               label = schema->format_value(m, source, p);
             else if (p.tag == 4)
               label = string_label(p.text.value_or(""));
+            else if (options.integer_values && integer_tag(p.tag))
+              label = decimal(detail::schema_numeric_value(p));
             if (label) {
               if (p.tag == 4)
                 typed = string_key(4, !p.text, p.text.value_or(""));
               else
-                typed = value_key(g, detail::schema_numeric_value(p));
+                typed = value_key(g, detail::schema_numeric_value(p),
+                                  out->counted);
             }
             add(property, std::move(label), std::move(typed));
             return true;
@@ -329,8 +388,13 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
         continue;
       PropertyReference source{ref, i};
       auto &property = group(source, property_name(g, p.name));
-      auto label = options.format_value ? options.format_value(m, source)
-                                        : legacy_label(g, p.value);
+      std::optional<std::string> label;
+      if (options.format_value)
+        label = options.format_value(m, source);
+      else if (p.value.tag == 4)
+        label = string_label(resolve_string(g, p.value.string));
+      else if (options.integer_values && integer_tag(p.value.tag))
+        label = decimal(p.value);
       if (p.value.tag == 8 && options.name_values) {
         const auto target = p.value.reference;
         std::optional<std::string> typed;
@@ -349,7 +413,7 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
         add(property, std::move(label), std::move(typed));
         continue;
       }
-      auto key = label ? value_key(g, p.value) : std::nullopt;
+      auto key = label ? value_key(g, p.value, out->counted) : std::nullopt;
       add(property, std::move(label), std::move(key), p.value.tag == 8);
     }
   }
@@ -369,6 +433,7 @@ struct PropertyLocatorIndex::Match {
   // different category or property of the same display name in another model.
   const Name *category = nullptr, *property = nullptr;
   const Impl::Values *value = nullptr;
+  std::optional<uint32_t> expected;
 };
 PropertyLocatorIndex::Match
 PropertyLocatorIndex::lookup(const SelectionLocatorPath &path,
@@ -376,7 +441,8 @@ PropertyLocatorIndex::lookup(const SelectionLocatorPath &path,
   using Status = PropertyLocatorStatus;
   Match match;
   auto finish = [&](Status status, std::span<const PropertyReference> rows = {}) {
-    match.result = {status, rows};
+    match.result.status = status;
+    match.result.records = rows;
     return match;
   };
   if (path.root != "lcop_property_tree")
@@ -431,28 +497,51 @@ PropertyLocatorIndex::lookup(const SelectionLocatorPath &path,
     return finish(Status::unsupported_value);
   if (property->second.incomplete_labels)
     return finish(Status::display_context_required);
-  auto value = property->second.values.find(path.parts[2]);
+  std::string_view label = path.parts[2];
+  if (impl_->counted) {
+    match.expected = split_count(label);
+    if (!match.expected)
+      return match;
+  }
+  auto value = property->second.values.find(label);
   if (value == property->second.values.end())
     return match;
   if (value->second.ambiguous)
     return finish(Status::ambiguous);
   match.value = &value->second;
+  if (impl_->counted)
+    match.result.occurrences = value->second.occurrences;
   return finish(Status::resolved, value->second.records);
 }
 PropertyLocatorResult
 PropertyLocatorIndex::resolve(const SelectionLocatorPath &path) const {
-  return lookup(path, {}).result;
+  return resolve_named(path, {});
 }
 PropertyLocatorResult
 PropertyLocatorIndex::resolve_named(const SelectionLocatorPath &path,
                                     PropertyLocatorKeys keys) const {
-  return lookup(path, keys).result;
+  auto hit = lookup(path, keys);
+  if (hit.result.occurrences && hit.result.occurrences != hit.expected) {
+    hit.result.status = PropertyLocatorStatus::count_mismatch;
+    hit.result.records = {};
+  }
+  return hit.result;
 }
 PropertyLocatorBatch PropertyLocatorIndex::resolve_across(
     std::span<const PropertyLocatorIndex> indexes,
     const SelectionLocatorPath &path, PropertyLocatorKeys keys) {
+  return resolve_weighted(indexes, {}, path, keys);
+}
+PropertyLocatorBatch PropertyLocatorIndex::resolve_weighted(
+    std::span<const PropertyLocatorIndex> indexes,
+    std::span<const uint64_t> placements, const SelectionLocatorPath &path,
+    PropertyLocatorKeys keys) {
   using Status = PropertyLocatorStatus;
+  detail::require(placements.empty() || placements.size() == indexes.size(),
+                  "property placement count size");
   PropertyLocatorBatch out;
+  std::optional<uint32_t> expected;
+  uint64_t total = 0;
   out.sources.reserve(indexes.size());
   const Name *category = nullptr, *property = nullptr;
   const Impl::Values *value = nullptr, *local = nullptr;
@@ -464,7 +553,20 @@ PropertyLocatorBatch PropertyLocatorIndex::resolve_across(
       first = current;
   };
   for (const auto &index : indexes) {
+    detail::require(index.impl_->counted == indexes.front().impl_->counted,
+                    "inconsistent property count modes");
+    const uint64_t weight =
+        placements.empty() ? 1 : placements[out.sources.size()];
+    detail::require(weight != 0, "empty property placement");
     auto hit = index.lookup(path, keys);
+    if (hit.result.occurrences) {
+      expected = hit.expected;
+      const auto count = *hit.result.occurrences;
+      detail::require(count <= (std::numeric_limits<uint64_t>::max() - total) /
+                                   weight,
+                      "property occurrence overflow");
+      total += weight * count;
+    }
     out.sources.push_back(hit.result);
     compare(category, hit.category);
     compare(property, hit.property);
@@ -502,6 +604,11 @@ PropertyLocatorBatch PropertyLocatorIndex::resolve_across(
     out.status = Status::unsupported_value;
   else if (incomplete)
     out.status = Status::display_context_required;
+  else if (expected) {
+    out.occurrences = total;
+    if (total != *expected)
+      out.status = Status::count_mismatch;
+  }
   return out;
 }
 std::span<const Id> PropertyLocatorIndex::owners(Reference attribute) const {

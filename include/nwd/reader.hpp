@@ -5989,6 +5989,13 @@ struct PropertyIndexOptions {
   // Use tag-8 name displays as labels, preserving both name components for
   // identity across pages. An explicit formatter still controls the label.
   bool name_values = false;
+  // Decimal labels for signed/unsigned 32/64-bit integer fields. Custom
+  // formatters still supply the entire base label when configured.
+  bool integer_values = false;
+  // Use only the first indexed attribute of each exact category per path.
+  // Require the modern " [n]" suffix on value locators and verify the total
+  // across placements. No application plugins or tolerance merging.
+  bool counted_values = false;
 };
 enum class PropertyLocatorStatus {
   resolved,
@@ -5998,12 +6005,15 @@ enum class PropertyLocatorStatus {
   unsupported_root,
   display_context_required,
   unsupported_path,
-  unsupported_value
+  unsupported_value,
+  count_mismatch
 };
 struct PropertyLocatorResult {
   PropertyLocatorStatus status = PropertyLocatorStatus::missing;
   // Borrowed from the index; records retain source graph/property identities.
   std::span<const PropertyReference> records;
+  // For a counted value, sum of owner path counts over matching fields.
+  std::optional<uint64_t> occurrences;
 };
 // Optional exact internal names in addition to the locator display labels.
 // An empty string matches an allocated empty name, never a null field.
@@ -6015,6 +6025,9 @@ struct PropertyLocatorBatch {
   // Parallel to input indexes. Local hits are candidates only unless the
   // combined status is resolved. Missing sources contribute no records.
   std::vector<PropertyLocatorResult> sources;
+  // Weighted total before checking the suffix. Local statuses refer to the
+  // base label, only the batch status validates the combined count.
+  std::optional<uint64_t> occurrences;
 };
 // Index direct property vectors and optionally generated attribute fields.
 // No application plugins are invoked.
@@ -6034,6 +6047,11 @@ public:
   static PropertyLocatorBatch
   resolve_across(std::span<const PropertyLocatorIndex>,
                  const SelectionLocatorPath &, PropertyLocatorKeys = {});
+  // One positive placement count per index. Does not duplicate source rows.
+  static PropertyLocatorBatch
+  resolve_weighted(std::span<const PropertyLocatorIndex>,
+                   std::span<const uint64_t> placements,
+                   const SelectionLocatorPath &, PropertyLocatorKeys = {});
   uint64_t entry_count() const noexcept;
   uint64_t label_bytes() const noexcept;
   std::span<const Id> owners(Reference attribute) const;
