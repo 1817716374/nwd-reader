@@ -53,9 +53,8 @@ inline AuxiliaryTransform read_auxiliary_transform_fields(Cursor &r) {
   for (unsigned i = 0; i < n; ++i)
     saved.values[i] = r.f64();
   if (saved.type == 0) {
-    auto flag = r.u32();
-    require(flag <= 1, "invalid auxiliary transform orientation");
-    saved.orientation = flag != 0;
+    saved.orientation_word = r.u32();
+    saved.orientation = saved.orientation_word != 0;
   }
   return saved;
 }

@@ -3023,7 +3023,8 @@ struct AuxiliaryTransform {
   uint32_t type =
       0; // 0 affine + orientation, 1 translation, 2 translation + XYZW
   std::array<double, 12> values{}; // native order, unused entries zero
-  bool orientation = false;        // serialized only for type 0
+  bool orientation = false;        // type 0 reverses the orientation when true
+  uint32_t orientation_word = 0;   // original Boolean word, type 0 only
 };
 enum class GeometryShapePath { object, ordinal, link };
 struct GeometryShapeObject {

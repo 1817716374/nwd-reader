@@ -12,6 +12,7 @@
 #include "dwfx_cache.hpp"
 #include "matrix4.hpp"
 #include <nwd/fragment_sources.hpp>
+#include <nwd/fragment_frames.hpp>
 #include "nwd/rcs_spatial.hpp"
 #include "cloud_paths.hpp"
 #include "rfa_paths.hpp"
@@ -80,7 +81,8 @@ Matrix affine(std::span<const double> a) {
     require(std::isfinite(v), "nonfinite base affine");
   return out;
 }
-const Object *base_attribute(const Model &m, Id path = 0) {
+const Object *base_attribute(const Model &m, Id path = 0,
+                             Reference *source = nullptr) {
   for (auto ref : path_object(m, path).attributes) {
     if (ref.object == none) {
       detail::require(!m.paged_metadata || ref.graph < 2 ||
@@ -91,8 +93,11 @@ const Object *base_attribute(const Model &m, Id path = 0) {
       continue;
     }
     const auto &o = resolve_object(m, ref);
-    if (o.type >= 38 && o.type <= 41)
+    if (o.type >= 38 && o.type <= 41) {
+      if (source)
+        *source = ref;
       return &o;
+    }
   }
   return nullptr;
 }
@@ -5102,6 +5107,167 @@ std::optional<Matrix> detail::rfa_file_frame(const Model &m, Id path) {
     return {};
   return multiply(attribute_matrix(base_attribute(m)), attribute_matrix(file));
 }
+namespace {
+void check_fragment_matrix(const Matrix &m) {
+  for (double v : m)
+    detail::require(std::isfinite(v), "nonfinite fragment matrix");
+}
+FragmentMatrix compose_frames(const FragmentMatrix &outer,
+                              const FragmentMatrix &inner) {
+  auto matrix = multiply(outer.matrix, inner.matrix);
+  check_fragment_matrix(matrix);
+  return {matrix, outer.reverses != inner.reverses};
+}
+FragmentMatrix inverse_frame(const FragmentMatrix &f) {
+  return {inverse(f.matrix), f.reverses};
+}
+FragmentMatrix auxiliary_frame(const AuxiliaryTransform &a) {
+  if (a.type == 0)
+    return {affine(a.values), a.orientation};
+  detail::require(a.type == 1 || a.type == 2, "unknown auxiliary transform");
+  Transform t;
+  t.type = a.type == 1 ? 14 : 15;
+  std::copy_n(a.values.begin(), a.type == 1 ? 3 : 7, t.values.begin());
+  auto matrix = detail::run_matrix(t);
+  check_fragment_matrix(matrix);
+  return {matrix, false};
+}
+} // namespace
+
+FragmentFrameIndex::FragmentFrameIndex(const Model &m, uint64_t max_paths,
+                                       uint64_t max_frames)
+    : model_(&m) {
+  detail::require(m.paths.size() <= max_paths && m.paths.size() < none,
+                  "fragment path count limit");
+  paths_.resize(m.paths.size());
+  frames_.push_back({identity(), false});
+  for (Id id = 0; id < paths_.size(); ++id) {
+    const Id parent = m.paths[id].parent;
+    detail::require(id ? parent < id : parent == none,
+                    "invalid fragment path ancestry");
+    auto &entry = paths_[id];
+    const Id inherited = id ? paths_[parent].frame : 0;
+    // A hierarchy alias cannot supply the missing partition's transform.
+    if (!id && m.missing_partition())
+      continue;
+    FragmentMatrix full;
+    try {
+      const auto *o = base_attribute(m, id, &entry.attribute);
+      if (inherited == none)
+        continue;
+      if (!o || o->type == 38) {
+        entry.frame = inherited;
+        continue;
+      }
+      if (o->type == 39 && o->integers.empty())
+        continue;
+      const bool reverses = o->type == 39 && o->integers.front() != 0;
+      full = compose_frames(frames_[inherited], {attribute_matrix(o), reverses});
+    } catch (const Error &) {
+      // An unavailable attribute page or invalid frame affects this branch
+      // only. Direct geometry, run and explicit auxiliary queries still work.
+      continue;
+    }
+    detail::require(frames_.size() - 1 < max_frames && frames_.size() < none,
+                    "fragment frame count limit");
+    entry.frame = static_cast<Id>(frames_.size());
+    frames_.push_back(full);
+  }
+}
+Reference FragmentFrameIndex::attribute(Id path) const {
+  detail::require(path < paths_.size(), "fragment path outside hierarchy");
+  return paths_[path].attribute;
+}
+const FragmentMatrix &FragmentFrameIndex::path_matrix(Id path) const {
+  detail::require(path < paths_.size() && paths_[path].frame != none,
+                  "fragment path frame unavailable");
+  return frames_[paths_[path].frame];
+}
+FragmentMatrix FragmentFrameIndex::between(Id instance, FragmentSpace from,
+                                            FragmentSpace to) const {
+  using S = FragmentSpace;
+  const auto &m = *model_;
+  detail::require(instance < m.instances.size(), "fragment instance outside model");
+  detail::require(from <= S::world && to <= S::world,
+                  "unknown fragment coordinate space");
+  if (from > to)
+    return inverse_frame(between(instance, to, from));
+  const FragmentMatrix unit{identity(), false};
+  if (from == to || from == S::model)
+    return unit;
+  const auto &item = m.instances[instance];
+  const auto flags = fragment_flags(m, item);
+  auto run = [&] {
+    auto matrix = world_matrix(m, item);
+    check_fragment_matrix(matrix);
+    return FragmentMatrix{matrix, flags.transform_reverses()};
+  };
+  // Both destinations use the stored run directly from geometry. Other
+  // shortcuts remove just the origin, even with no path attributes.
+  const bool final = to >= S::model;
+  if (final && from == S::geometry)
+    return run();
+  auto origin = [&] {
+    detail::require(item.geometry_reference < m.geometry_references.size(),
+                    "missing fragment geometry reference");
+    auto out = unit;
+    const auto &v = m.geometry_references[item.geometry_reference].origin;
+    std::copy(v.begin(), v.end(), out.matrix.begin() + 12);
+    check_fragment_matrix(out.matrix);
+    return out;
+  };
+  auto displaced = [&] {
+    const auto t = run();
+    const auto &a = t.matrix;
+    detail::require(a[3] == 0 && a[7] == 0 && a[11] == 0 && a[15] == 1,
+                    "projective fragment decomposition");
+    auto g = origin();
+    for (unsigned i = 12; i < 15; ++i)
+      g.matrix[i] = -g.matrix[i];
+    return compose_frames(t, g);
+  };
+  if (final && (from == S::origin ||
+                (from == S::fragment && !flags.fragment_internal()) ||
+                (from == S::item && !flags.has_internal_frame())))
+    return displaced();
+  if (final && from == S::item)
+    return path_matrix(item.path);
+
+  // In column notation I * F = inverse(P) * T * inverse(G). When both
+  // internal flags are present F is stored explicitly, so only I needs
+  // its inverse. Do not treat the serialized bit 29 as a live override.
+  auto internal = [&] {
+    return compose_frames(inverse_frame(path_matrix(item.path)), displaced());
+  };
+  auto aux = [&] {
+    detail::require(item.auxiliary_transform < m.auxiliary_transforms.size(),
+                    "missing explicit fragment frame");
+    return auxiliary_frame(m.auxiliary_transforms[item.auxiliary_transform]);
+  };
+  auto out = from == S::geometry ? origin() : unit;
+  if (to == S::origin)
+    return out;
+  if (from < S::fragment && to == S::item && flags.has_auxiliary_transform()) {
+    // The two auxiliary factors cancel. Check invertibility without
+    // multiplying a possibly ill-conditioned matrix back into its inverse.
+    (void)inverse_frame(aux());
+    return compose_frames(internal(), out);
+  }
+  if (from < S::fragment && flags.fragment_internal()) {
+    const auto f = flags.item_internal() ? aux() : internal();
+    out = compose_frames(f, out);
+  }
+  if (to == S::fragment)
+    return out;
+  if (flags.item_internal()) {
+    auto i = internal();
+    if (flags.fragment_internal())
+      i = compose_frames(i, inverse_frame(aux()));
+    out = compose_frames(i, out);
+  }
+  return final ? compose_frames(path_matrix(item.path), out) : out;
+}
+
 Matrix fragment_partition_placement(const Model &target, Id partition,
                                     const Model &source, uint64_t max_paths) {
   detail::require(

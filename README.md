@@ -3014,6 +3014,38 @@ For the first two cases, `material_attribute` and `entity_attribute` reference t
 
 Before format version 34, each node override block owns a path map. `NodeOverrides.embedded_map->links[i]` is the original local ID for path override i. With `read_products()` alone, `paths[i].path_link` stays `nwd::none`. For NWD/NWC, enable product reading and check `associations_verified` after `read_scene()` before using non-null model paths. For NWF, set `ProjectOptions.reader.products = true` and use `resolved` entries in `Project.product_bindings` for the relevant occurrence and block. Equal IDs in different maps can identify different components.
 
+### 片段坐标与显示字段 / Fragment frames and display fields
+
+```cpp
+#include <nwd/fragment_frames.hpp>
+#include <nwd/fragment_display.hpp>
+
+void read_fragments(const nwd::Model &model) {
+    using S = nwd::FragmentSpace;
+    const nwd::FragmentFrameIndex frames(model);
+    for (nwd::Id id = 0; id < model.instances.size(); ++id) {
+        const auto &instance = model.instances[id];
+        const auto display = nwd::fragment_display(model, instance);
+        const auto world = frames.between(id, S::geometry, S::world);
+        // Pass the matrix, orientation and saved display fields to the importer.
+        (void)world;
+        (void)display;
+    }
+}
+```
+
+只取实例世界矩阵时可直接使用 `world_matrix()`。需要拆分内部变换时，每个模型建一次索引，保持源模型存活且不变。按实例编号调用 `between`，依次可选 `geometry`（几何坐标）、`origin`（加原点后）、`fragment`（片段内部变换后）、`item`（构件内部变换后）、`model` 和 `world`。源文件中最后两者相同。矩阵按列存放，使用列向量和源单位。NWF 引用的米制坐标请用 `project_world_matrix()`。
+
+Use `world_matrix()` alone for a world matrix. For intermediate spaces, build one index per model and keep the model alive and unchanged. Pass an instance ID to `between`. The sequence is `geometry`, `origin` (after adding the origin), `fragment` (after the fragment-internal transform), `item` (after the item-internal transform), `model` and `world`. The last two coincide in the source file. Matrices are column-major, operate on column vectors and use source units. Use `project_world_matrix()` for NWF placement in metres.
+
+`path_matrix(path)` 组合根到当前路径的变换，`attribute(path)` 返回当前节点直接使用的变换引用。路径矩阵与几何原点相乘可能不同于保存的实例矩阵。导入时保留实例矩阵。`reverses` 组合文件中的方向标志，辅助仿射变换的原始布尔字保存在 `orientation_word`。需要的路径或辅助数据缺失、无法求逆或需要分解投影矩阵时，查询会抛出 `nwd::Error`。无结构树的缓存仍可直接查询几何到世界的变换。
+
+`path_matrix(path)` combines the root through the given occurrence. `attribute(path)` identifies the direct transform on that node. Multiplying the path matrix by the geometry origin can differ from the stored instance matrix. Preserve the instance matrix on import. `reverses` combines saved orientation flags. The auxiliary affine Boolean word is available as `orientation_word`. A missing required path or auxiliary record, a failed inversion or a required projective decomposition raises `nwd::Error`. Geometry-to-world queries also work on caches without a tree.
+
+`fragment_display` 从 `instance.bits` 读取图元类型、强制显示、隐藏、忽略裁剪（版本 78 起）、修改掩码和未解释位。`passes_primitive_filter` 只检查隐藏位和启用的图元类型。强制显示位独立返回。最终可见性还取决于层级、视图及覆盖设置。
+
+`fragment_display` decodes primitive types, force-render, hide-render, ignore-clip (version 78 onward), the modification mask and unassigned bits from `instance.bits`. `passes_primitive_filter` checks the hide bit and enabled primitive types only. The force-render bit is reported independently. Visibility also depends on the hierarchy, view and overrides.
+
 `fragment_flags(model, instance)` 按模型的片段版本解释实体、几何反向、变换反向、内部变换和外观索引等标志。`appearance_index()` 是打包字段，与 `instance.appearance` 的对象编号分开使用。没有显式变换时，`world_matrix()` 仅在版本 27 起且原点标志有效时使用几何原点。原始 `instance.flags` 和 `instance.bits` 均保留。
 
 `primitive_types(model, instance)` 区分面、线、点、捕捉点和文字。用 `index.primitives(model, path)` 可在不展开几何的情况下取得直接实例的图元总数 `count`、类型并集 `types` 和实体判断 `all_surfaces_solid`。重复实例分别计数，子路径不计入。只有存在含面的片段且每个这样的片段都带有效实体标志时，实体判断才为真。版本号指文件内部格式编号，10 以前默认为面，65 以前忽略实体位，96 起识别文字位。
