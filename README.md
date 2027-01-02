@@ -3046,6 +3046,46 @@ Use `world_matrix()` alone for a world matrix. For intermediate spaces, build on
 
 `fragment_display` decodes primitive types, force-render, hide-render, ignore-clip (version 78 onward), the modification mask and unassigned bits from `instance.bits`. `passes_primitive_filter` checks the hide bit and enabled primitive types only. The force-render bit is reported independently. Visibility also depends on the hierarchy, view and overrides.
 
+#### 路径更新与场景覆盖 / Path updates and scene overrides
+
+```cpp
+#include <nwd/fragment_updates.hpp>
+
+void inspect_updates(const nwd::Scene &scene, nwd::Id model_id) {
+    const auto &model = scene.models.at(model_id);
+    const nwd::FragmentUpdateIndex updates(model, nwd::MetadataRegistry::manage_2026);
+    const nwd::NodeOverrideIndex state(scene);
+    const auto masks = nwd::fragment_overrides(model, state, model_id);
+    for (nwd::Id i = 0; i < model.instances.size(); ++i) {
+        const auto &item = model.instances[i];
+        const auto saved = nwd::fragment_display(model, item);
+        const auto pending = nwd::fragment_modifications(saved);
+        if (item.path >= masks.size()) continue;
+        const auto &view = masks[item.path];
+        if (view.status == nwd::NodeOverrideStatus::resolved) {
+            const bool changed = view.hide_render() != saved.hide_render;
+            (void)changed;
+        }
+        if (pending.semantic_priority()) {
+            const auto precision = updates.precision(i);
+            (void)precision;
+        }
+    }
+}
+```
+
+读取场景时开启 `Options::products`。用 `fragment_overrides` 按路径合并场景或 `with_saved_overrides` 指定的视图状态。必须使用同一场景的模型和编号。仅在状态为 `resolved` 时读取隐藏、强制显示、忽略裁剪和忽略拾取位。未解析的父级状态会传给子级。NWF 外层覆盖另用 `ProjectOverrideIndex`。
+
+Enable `Options::products` when reading the scene. Pass the scene state or a view from `with_saved_overrides` to `fragment_overrides` with the same scene's model and ID. Read hide, force-render, ignore-clip and ignore-pick only for `resolved` paths. An unresolved ancestor propagates its status. Use `ProjectOverrideIndex` for outer NWF layers.
+
+`node_modifications(object)` 和 `fragment_modifications(display)` 解码修改类别，保留未解释位。材质位仅表示类别。`FragmentUpdateIndex` 从根到当前路径按出现次序累积全部变换及语义优先级属性，包括重复项。`path(path_id)` 提供原始覆盖位并集、属性计数和精度因子。运行时配置决定数值精度，与文件版本独立。`precision(i)` 遇到不安全的运算返回空值。
+
+`node_modifications(object)` and `fragment_modifications(display)` decode modification categories and retain unassigned bits. The material bit identifies a category only. `FragmentUpdateIndex` accumulates every transform and semantic priority in root-to-path order, including duplicates. `path(path_id)` reports the union of original overrides, attribute counts and the precision factor. The runtime profile selects arithmetic independently of stream version. Unsafe arithmetic gives an empty `precision(i)`.
+
+`run(i)` 提供路径与原点的组合矩阵、简化矩阵和候选类型（0 或 14 至 17）。版本 27 起，纯平移与几何原点完全相等时，`origin_fallback` 为真，`stored_type()` 返回 0，表示可省略显式变换。有内部变换时返回空值。路径缺失、引用无效或分解不可靠时可能抛出 `nwd::Error`。复算只用于诊断，导入时请使用保存的实例变换。
+
+`run(i)` reports the path and origin composition, its simplified matrix and a candidate type (0 or 14–17). From version 27, a pure translation exactly equal to the geometry origin sets `origin_fallback` and gives `stored_type() == 0` because the explicit transform can be omitted. Internal frames yield an empty result. Missing paths, invalid references or unreliable factorization can raise `nwd::Error`. Use these estimates for diagnostics and retain the saved instance placement on import.
+
 `fragment_flags(model, instance)` 按模型的片段版本解释实体、几何反向、变换反向、内部变换和外观索引等标志。`appearance_index()` 是打包字段，与 `instance.appearance` 的对象编号分开使用。没有显式变换时，`world_matrix()` 仅在版本 27 起且原点标志有效时使用几何原点。原始 `instance.flags` 和 `instance.bits` 均保留。
 
 `primitive_types(model, instance)` 区分面、线、点、捕捉点和文字。用 `index.primitives(model, path)` 可在不展开几何的情况下取得直接实例的图元总数 `count`、类型并集 `types` 和实体判断 `all_surfaces_solid`。重复实例分别计数，子路径不计入。只有存在含面的片段且每个这样的片段都带有效实体标志时，实体判断才为真。版本号指文件内部格式编号，10 以前默认为面，65 以前忽略实体位，96 起识别文字位。

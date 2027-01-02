@@ -12,7 +12,9 @@
 #include "dwfx_cache.hpp"
 #include "matrix4.hpp"
 #include <nwd/fragment_sources.hpp>
-#include <nwd/fragment_frames.hpp>
+#include <nwd/fragment_updates.hpp>
+#include <nwd/attributes.hpp>
+#include "transform_evaluation.hpp"
 #include "nwd/rcs_spatial.hpp"
 #include "cloud_paths.hpp"
 #include "rfa_paths.hpp"
@@ -81,15 +83,18 @@ Matrix affine(std::span<const double> a) {
     require(std::isfinite(v), "nonfinite base affine");
   return out;
 }
+void require_attribute_page(const Model &m, Reference ref) {
+  detail::require(!m.paged_metadata || ref.graph < 2 ||
+                      (ref.graph - 2 < m.paged_metadata->pages.size() &&
+                       m.paged_metadata->pages[ref.graph - 2].status ==
+                           PropertyPage::Status::decoded),
+                  "base transform needs an unavailable property page");
+}
 const Object *base_attribute(const Model &m, Id path = 0,
                              Reference *source = nullptr) {
   for (auto ref : path_object(m, path).attributes) {
     if (ref.object == none) {
-      detail::require(!m.paged_metadata || ref.graph < 2 ||
-                          (ref.graph - 2 < m.paged_metadata->pages.size() &&
-                           m.paged_metadata->pages[ref.graph - 2].status ==
-                               PropertyPage::Status::decoded),
-                      "base transform needs an unavailable property page");
+      require_attribute_page(m, ref);
       continue;
     }
     const auto &o = resolve_object(m, ref);
@@ -5133,6 +5138,8 @@ FragmentMatrix auxiliary_frame(const AuxiliaryTransform &a) {
   return {matrix, false};
 }
 } // namespace
+
+#include "fragment_updates.inc"
 
 FragmentFrameIndex::FragmentFrameIndex(const Model &m, uint64_t max_paths,
                                        uint64_t max_frames)
