@@ -163,6 +163,9 @@ struct PresenterArchiveEntity {
   // The raw name never changes. Only a known packed default has a display alias.
   std::optional<std::string_view> display_name() const noexcept;
   bool packed_texture_name = false;
+  // item and payload are definitions. Each slot belongs to its immediate
+  // parent definition, so a shared item has one physical payload slot.
+  Id item_slot = none, payload_slot = none;
   const PresenterMaterialChannel *channel(PresenterShaderClass c) const & noexcept {
     const auto i = static_cast<uint32_t>(c) -
                    static_cast<uint32_t>(PresenterShaderClass::colour);
@@ -199,6 +202,42 @@ struct PresenterLight {
 };
 PresenterLight presenter_legacy_light(const LegacyShader &);
 PresenterLight presenter_legacy_light(const LegacyShader &&) = delete;
+
+// One saved product block, before application-level display overrides.
+// Text borrows the immutable Project. IDs into the archive use its object table.
+struct PresenterSceneSettings {
+  enum class Storage { absent, stub, legacy, archive };
+  Storage storage = Storage::absent;
+  PresenterResourceOwnerKind kind = PresenterResourceOwnerKind::background;
+  Id source = none, block = none, model = none, archive = none;
+  Id entity = none, shader_slot = none, shader = none;
+  Id descriptor_slot = none;
+  std::optional<uint32_t> mode, saved_style, style_flags, shader_class;
+  std::optional<bool> enabled, auto_exposure, user_image;
+  std::optional<std::string_view> name, type_name;
+  std::optional<std::array<double, 3>> colour, top_colour, bottom_colour;
+  std::optional<bool> anti_aliasing, anti_alias_edges, anti_alias_reflections,
+      anti_alias_shadows;
+  std::optional<double> min_refraction_ray_contribution;
+  std::optional<uint32_t> texture_quality;
+  std::optional<uint32_t> environment_flags, resolution;
+  std::optional<double> size;
+  std::optional<std::array<double, 3>> centre;
+  // Legacy: argument index and Project::inline_presenter_resources.
+  // Archive: Arg definition and Project::presenter_resources.
+  std::optional<std::string_view> file_name;
+  Id file_argument = none, resource = none, inline_resource = none;
+  bool null_file = false;
+  bool incomplete = false, conflicting = false;
+  size_t other_arguments = 0;
+};
+// Accepts PresenterData (background), PresenterForeground,
+// PresenterEnvironment and RenderStyleData. A file need not be loaded.
+std::optional<PresenterSceneSettings>
+presenter_scene_settings(const Project &, Id source, Id block,
+                         uint64_t max_objects = 1000000);
+std::optional<PresenterSceneSettings>
+presenter_scene_settings(const Project &&, Id, Id, uint64_t = 0) = delete;
 
 struct PresenterTransform {
   Id object = none, payload = none, matrix_slot = none;
@@ -266,6 +305,22 @@ struct PresenterPrimitiveBatch {
 struct PresenterLink {
   Id slot = none, object = none;
 };
+// ShaderDesc owns one shader and may also assign entities to parameters.
+// The saved index is a prototype key, not a position in the argument list.
+struct PresenterShaderDescriptor {
+  Id slot = none, object = none;
+  std::optional<uint32_t> version;
+  PresenterLink shader;
+  bool incomplete = false, conflicting = false;
+};
+struct PresenterShaderEntityArgument {
+  Id slot = none, object = none;
+  std::optional<uint32_t> index;
+  std::optional<std::string_view> name; // takes precedence if both were saved
+  PresenterLink entity;
+  bool incomplete = false, conflicting = false;
+};
+
 struct PresenterPrimitiveReferences {
   Id object = none;
   std::span<const Id> slots; // Prim children, including repeated references
@@ -328,6 +383,9 @@ public:
   // Shader slots on this payload or its ShaderDesc, excluding nested entities.
   std::span<const Id> shader_slots(Id entity) const noexcept;
   // Queries are shallow and resolve a reference before reading its fields.
+  std::optional<PresenterShaderDescriptor> shader_descriptor(Id slot) const;
+  std::optional<PresenterShaderEntityArgument>
+  shader_entity_argument(Id slot) const;
   std::optional<PresenterLight> light(Id entity) const;
   std::optional<PresenterTransform> transform(Id slot) const;
   std::optional<PresenterPrimitive> primitive(Id slot) const;

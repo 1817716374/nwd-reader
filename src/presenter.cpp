@@ -313,6 +313,10 @@ struct PresenterArchiveIndex::Impl {
   };
   struct Attachments {
     std::vector<Id> images, shaders;
+    Id shared = none;
+    std::string_view expected;
+    bool item_incomplete = false, item_conflict = false;
+    bool body_incomplete = false, body_conflict = false;
   };
   const LightWorksArchive &archive;
   PresenterShaderIndex shaders;
@@ -370,11 +374,41 @@ struct PresenterArchiveIndex::Impl {
         slots[--nodes[parent].offset] = static_cast<Id>(i);
     }
     attached.resize(entities.size());
+    // Each Item or payload definition has one first user. Keep slot
+    // ownership independent of this cache, including on backward references.
+    detail::require(objects.size() < none - 2, "Presenter wrapper index limit");
+    std::vector<Id> first(objects.size(), none);
     for (Id i = 0; i < entities.size(); ++i)
-      read_entity(entities[i], attached[i]);
+      read_entity(i, first);
+    for (Id i = 0; i < entities.size(); ++i) {
+      auto &e = entities[i];
+      if (e.payload == none || objects[e.payload].type != material_type)
+        continue;
+      auto &body = attached[first[e.payload]];
+      if (first[e.payload] == i) {
+        auto data = e;
+        data.incomplete = body.body_incomplete || !archive.complete;
+        data.conflicting = body.body_conflict;
+        read_channels(data);
+        body.body_incomplete = data.incomplete;
+        body.body_conflict = data.conflicting;
+        e.channels = data.channels;
+      } else
+        e.channels = entities[first[e.payload]].channels;
+      e.incomplete |= body.body_incomplete;
+      e.conflicting |= body.body_conflict;
+    }
+    // A malformed outer name or item affects this entity only.
     for (auto &e : entities)
-      if (e.payload != none && objects[e.payload].type == material_type)
-        read_channels(e);
+      if (e.payload != none && objects[e.payload].type == material_type &&
+          (e.incomplete || e.conflicting))
+        for (auto &c : e.channels)
+          if (c.status == PresenterChannelStatus::absent)
+            c.status = PresenterChannelStatus::incomplete;
+  }
+  const Attachments &links_for(Id id) const noexcept {
+    Id shared = attached[id].shared;
+    return attached[shared == none ? id : shared];
   }
   Id single_child(Id parent, Id type, PresenterArchiveEntity &e) const {
     Id result = none;
@@ -385,39 +419,94 @@ struct PresenterArchiveIndex::Impl {
         e.conflicting = true;
         return none;
       }
-      // Item and payload sharing are separate from Entity references.
-      // Do not multiply potentially large child ranges via shared wrappers.
-      if (definition(slot) != slot) {
+      if (definition(slot) == none)
         e.incomplete = true;
-        return none;
-      }
       result = slot;
     }
     if (result == none)
       e.incomplete = true;
     return result;
   }
-  void read_entity(PresenterArchiveEntity &e, Attachments &links) const {
+  void read_entity(Id id, std::vector<Id> &first) {
+    auto &e = entities[id];
+    auto &links = attached[id];
     const auto &objects = archive.objects;
     e.incomplete = !archive.complete;
     e.name = string_field(objects[e.object], 1, "name", e.conflicting);
-    e.item = single_child(e.object, item_type, e);
+    e.item_slot = single_child(e.object, item_type, e);
+    e.item = definition(e.item_slot);
     if (e.item == none)
       return;
-    const auto &item = objects[e.item];
-    e.class_name = string_field(item, 1, "class_name", e.conflicting);
-    ArchiveFields header{item, e.conflicting};
-    e.flags = header.word(2, "flags", 39);
-    e.id = header.word(3, "id", 2);
-    e.user_spec = header.word(4, "user_spec", 2);
-    e.version = header.word(5, "version", 2);
-    e.payload = single_child(e.item, none, e);
+    Id &item_user = first[e.item];
+    if (item_user == none) {
+      item_user = id;
+      const auto &item = objects[e.item];
+      e.class_name = string_field(item, 1, "class_name", links.item_conflict);
+      ArchiveFields header{item, links.item_conflict};
+      e.flags = header.word(2, "flags", 39);
+      e.id = header.word(3, "id", 2);
+      e.user_spec = header.word(4, "user_spec", 2);
+      e.version = header.word(5, "version", 2);
+      PresenterArchiveEntity check;
+      e.payload_slot = single_child(e.item, none, check);
+      links.item_conflict |= check.conflicting;
+      links.item_incomplete = check.incomplete;
+    } else {
+      const auto &prior = entities[item_user];
+      e.class_name = prior.class_name;
+      e.flags = prior.flags;
+      e.id = prior.id;
+      e.user_spec = prior.user_spec;
+      e.version = prior.version;
+      e.payload_slot = prior.payload_slot;
+    }
+    e.conflicting |= attached[item_user].item_conflict;
+    e.incomplete |= attached[item_user].item_incomplete;
+    e.payload = definition(e.payload_slot);
     if (e.payload == none)
       return;
+    if (objects[e.payload].type == item_type ||
+        objects[e.payload].type == desc_type) {
+      e.conflicting = true;
+      e.payload = none;
+      return;
+    }
+    Id &user = first[e.payload];
+    if (user == none) {
+      user = id;
+      read_payload(e, links, first);
+    } else {
+      links.shared = user;
+      const auto &prior = entities[user];
+      e.scale = prior.scale;
+      e.material_flags = prior.material_flags;
+      e.texture_flags = prior.texture_flags;
+      e.light_flags = prior.light_flags;
+      e.light_usage = prior.light_usage;
+      e.style_flags = prior.style_flags;
+      e.user_image = prior.user_image;
+    }
+    const auto &body = attached[user];
+    e.incomplete |= body.body_incomplete || !e.class_name;
+    e.conflicting |= body.body_conflict ||
+                     (e.class_name && !body.expected.empty() &&
+                      *e.class_name != body.expected);
+    // A narrow literal was passed as UTF-16 to the entity constructor.
+    // Only recognize the exact UTF-8 signature and matching payload.
+    constexpr std::string_view packed =
+        "\xe6\x95\x94\xe7\x91\xb8\xe7\x89\xb5\xe2\x81\xa5\xe7\x81\x93\xe6\x8d\xa1\x65";
+    e.packed_texture_name = !e.incomplete && !e.conflicting &&
+                            objects[e.payload].type == 1507347 && e.name == packed &&
+                            archive.engine_version == 0x08030000 &&
+                            archive.encoding == 1;
+  }
+  void read_payload(PresenterArchiveEntity &e, Attachments &links,
+                    std::vector<Id> &first) const {
+    const auto &objects = archive.objects;
     const auto &payload = objects[e.payload];
-    ArchiveFields fields{payload, e.conflicting};
+    ArchiveFields fields{payload, links.body_conflict};
     Id image_field = none;
-    std::string_view expected;
+    auto &expected = links.expected;
     switch (payload.type) {
     case material_type:
       expected = "material";
@@ -449,17 +538,20 @@ struct PresenterArchiveIndex::Impl {
       e.style_flags = fields.word(1, "style_flags", 39);
       image_field = 2;
       break;
+    case 1507355:
+      expected = "environment";
+      break;
     default:
-      e.incomplete = true;
+      links.body_incomplete = true;
     }
-    if (image_field != none)
-      if (auto flag = fields.word(image_field, "user_image", 6))
-        e.user_image = *flag != 0;
-    if (!e.class_name)
-      e.incomplete = true;
-    else if (!expected.empty() && *e.class_name != expected)
-      e.conflicting = true;
-
+    if (image_field != none) {
+      if (auto flag = fields.word(image_field, "user_image", 6)) {
+        if (*flag <= 1)
+          e.user_image = *flag != 0;
+        else
+          links.body_conflict = true;
+      }
+    }
     for (Id slot : children(e.payload)) {
       switch (objects[slot].type) {
       case 18:
@@ -469,24 +561,38 @@ struct PresenterArchiveIndex::Impl {
         links.shaders.push_back(slot);
         break;
       case desc_type:
-        if (definition(slot) != slot) {
-          e.incomplete = true;
+        if (objects[slot].flags || definition(slot) == none) {
+          links.body_incomplete = true;
           break;
         }
-        for (Id child : children(slot))
-          if (objects[child].type == 64)
-            links.shaders.push_back(child);
+        // A ShaderDesc wraps one Shader and optional ShaderEntityArg
+        // records. Cache the slot, including missing or conflicting cases,
+        // so a shared descriptor never multiplies the work or storage.
+        {
+          Id &cached = first[definition(slot)];
+          constexpr Id missing = none - 1, conflict = none - 2;
+          if (cached == none) {
+            cached = missing;
+            for (Id child : children(slot)) {
+              if (objects[child].type != 64 || objects[child].flags)
+                continue;
+              if (cached != missing) {
+                cached = conflict;
+                break;
+              }
+              cached = child;
+            }
+          }
+          if (cached == conflict)
+            links.body_conflict = true;
+          else if (cached == missing || definition(cached) == none)
+            links.body_incomplete = true;
+          else
+            links.shaders.push_back(cached);
+        }
         break;
       }
     }
-    // A narrow literal was passed as UTF-16 to the entity constructor.
-    // Only recognize the exact UTF-8 signature and matching payload.
-    constexpr std::string_view packed =
-        "\xe6\x95\x94\xe7\x91\xb8\xe7\x89\xb5\xe2\x81\xa5\xe7\x81\x93\xe6\x8d\xa1\x65";
-    e.packed_texture_name = !e.incomplete && !e.conflicting &&
-                            payload.type == 1507347 && e.name == packed &&
-                            archive.engine_version == 0x08030000 &&
-                            archive.encoding == 1;
   }
   void read_channels(PresenterArchiveEntity &e) const {
     using S = PresenterChannelStatus;
@@ -531,8 +637,8 @@ struct PresenterArchiveIndex::Impl {
           if (child.payload != none && !child.incomplete && !child.conflicting &&
               (archive.objects[child.payload].type == 1507346 ||
                archive.objects[child.payload].type == 1507347) &&
-              attached[id].shaders.size() == 1)
-            shader_slot = attached[id].shaders.front();
+              links_for(id).shaders.size() == 1)
+            shader_slot = links_for(id).shaders.front();
         }
       } else if (type != 64)
         continue;
@@ -612,13 +718,66 @@ std::span<const Id> PresenterArchiveIndex::images(Id slot) const noexcept {
   Id id = impl_->entity_id(slot);
   if (id == none)
     return {};
-  return impl_->attached[id].images;
+  return impl_->links_for(id).images;
 }
 std::span<const Id> PresenterArchiveIndex::shader_slots(Id slot) const noexcept {
   Id id = impl_->entity_id(slot);
   if (id == none)
     return {};
-  return impl_->attached[id].shaders;
+  return impl_->links_for(id).shaders;
+}
+
+namespace {
+template <class Result>
+void descriptor_child(const PresenterArchiveIndex &index,
+                      const LightWorksArchive &archive, Result &out,
+                      PresenterLink &child, Id type) {
+  out.incomplete |= !archive.complete;
+  for (Id slot : index.children(out.object)) {
+    const auto &o = archive.objects[slot];
+    if (o.type != type || o.flags)
+      continue;
+    if (child.slot != none) {
+      out.conflicting = true;
+      child.object = none;
+      return;
+    }
+    child = {slot, index.definition(slot)};
+  }
+  out.incomplete |= child.object == none;
+}
+} // namespace
+
+std::optional<PresenterShaderDescriptor>
+PresenterArchiveIndex::shader_descriptor(Id slot) const {
+  const auto &a = impl_->archive;
+  Id id = definition(slot);
+  if (id == none || a.objects[id].type != 1507429)
+    return {};
+  PresenterShaderDescriptor out;
+  out.slot = slot;
+  out.object = id;
+  ArchiveFields fields{a.objects[id], out.conflicting};
+  out.version = fields.word(1, "shader_version", 5);
+  descriptor_child(*this, a, out, out.shader, 64);
+  return out;
+}
+
+std::optional<PresenterShaderEntityArgument>
+PresenterArchiveIndex::shader_entity_argument(Id slot) const {
+  const auto &a = impl_->archive;
+  Id id = definition(slot);
+  if (id == none || a.objects[id].type != 1507430)
+    return {};
+  PresenterShaderEntityArgument out;
+  out.slot = slot;
+  out.object = id;
+  ArchiveFields fields{a.objects[id], out.conflicting};
+  out.index = fields.word(1, "arg_index", 2);
+  out.name = string_field(a.objects[id], 2, "arg_name", out.conflicting);
+  out.incomplete = !out.name && (!out.index || *out.index > 0xffff);
+  descriptor_child(*this, a, out, out.entity, 1507338);
+  return out;
 }
 
 std::string_view presenter_property_name(uint32_t code) noexcept {
@@ -753,9 +912,39 @@ std::string_view presenter_property_name(uint32_t code) noexcept {
 }
 
 namespace {
-struct LightArguments {
-  PresenterLight &out;
+struct SavedArgument {
+  uint32_t type;
+  const LightWorksValue *value;
+
+  std::optional<uint32_t> word(uint32_t wanted) const {
+    if (type == wanted && value)
+      if (auto p = std::get_if<uint32_t>(value))
+        return *p;
+    return {};
+  }
+  std::optional<bool> boolean() const {
+    if (auto v = word(6); v && *v <= 1)
+      return *v != 0;
+    return {};
+  }
+  std::optional<double> number() const {
+    if (type == 3 && value)
+      if (auto p = std::get_if<double>(value))
+        return *p;
+    return {};
+  }
+  std::optional<std::array<double, 3>> triple(uint32_t wanted) const {
+    if (type == wanted && value)
+      if (auto v = std::get_if<std::vector<double>>(value); v && v->size() == 3)
+        return std::array<double, 3>{(*v)[0], (*v)[1], (*v)[2]};
+    return {};
+  }
+};
+
+template <class Result> struct NamedArguments {
+  Result &out;
   uint32_t seen = 0;
+  explicit NamedArguments(Result &result) : out(result) {}
 
   template <class T>
   void read(unsigned i, std::optional<T> &dest, std::optional<T> value) {
@@ -770,55 +959,37 @@ struct LightArguments {
     if (!dest)
       out.incomplete = true;
   }
+};
 
+struct LightArguments : NamedArguments<PresenterLight> {
+  using NamedArguments::NamedArguments;
   void add(std::string_view name, uint32_t type, const LightWorksValue *value,
            std::optional<PresenterTimeDate> time = {}) {
-    auto word = [&](uint32_t wanted) -> std::optional<uint32_t> {
-      if (type == wanted && value)
-        if (auto p = std::get_if<uint32_t>(value))
-          return *p;
-      return {};
-    };
-    auto number = [&]() -> std::optional<double> {
-      if (type == 3 && value)
-        if (auto p = std::get_if<double>(value))
-          return *p;
-      return {};
-    };
-    auto triple = [&](uint32_t wanted) -> std::optional<std::array<double, 3>> {
-      if (type == wanted && value)
-        if (auto v = std::get_if<std::vector<double>>(value); v && v->size() == 3)
-          return std::array<double, 3>{(*v)[0], (*v)[1], (*v)[2]};
-      return {};
-    };
+    SavedArgument arg{type, value};
     if (name == "location")
-      read(0, out.location, triple(9));
+      read(0, out.location, arg.triple(9));
     else if (name == "to")
-      read(1, out.to, triple(9));
+      read(1, out.to, arg.triple(9));
     else if (name == "colour")
-      read(2, out.colour, triple(7));
+      read(2, out.colour, arg.triple(7));
     else if (name == "intensity")
-      read(3, out.intensity, number());
+      read(3, out.intensity, arg.number());
     else if (name == "cone angle")
-      read(4, out.cone_angle, number());
+      read(4, out.cone_angle, arg.number());
     else if (name == "altitude")
-      read(5, out.altitude, number());
+      read(5, out.altitude, arg.number());
     else if (name == "azimuth")
-      read(6, out.azimuth, number());
+      read(6, out.azimuth, arg.number());
     else if (name == "latitude")
-      read(7, out.latitude, number());
+      read(7, out.latitude, arg.number());
     else if (name == "longitude")
-      read(8, out.longitude, number());
+      read(8, out.longitude, arg.number());
     else if (name == "mode")
-      read(9, out.mode, word(39));
+      read(9, out.mode, arg.word(39));
     else if (name == "shadow type")
-      read(10, out.shadow_type, word(5));
+      read(10, out.shadow_type, arg.word(5));
     else if (name == "shadows") {
-      auto v = word(6);
-      std::optional<bool> enabled;
-      if (v && *v <= 1)
-        enabled = *v != 0;
-      read(11, out.shadows, enabled);
+      read(11, out.shadows, arg.boolean());
     } else if (name == "time") {
       read(12, out.time, time);
       if (time && !time->valid())
@@ -910,6 +1081,277 @@ std::optional<PresenterLight> PresenterArchiveIndex::light(Id id) const {
     }
     args.add(*arg.name, v ? v->type : 0, v ? &v->value : nullptr, time);
   }
+  return out;
+}
+
+namespace {
+struct SceneArguments : NamedArguments<PresenterSceneSettings> {
+  using NamedArguments::NamedArguments;
+
+  void add(std::string_view name, Id id, SavedArgument v, bool null = false) {
+    if (name == "file name") {
+      if (seen & 1) {
+        out.conflicting = true;
+        out.file_argument = none;
+        out.file_name.reset();
+        out.null_file = false;
+        return;
+      }
+      seen |= 1;
+      out.file_argument = id;
+      out.null_file = null;
+      if (v.type == 10 && v.value)
+        if (auto p = std::get_if<std::string>(v.value))
+          out.file_name = *p;
+      if (!out.file_name)
+        out.incomplete = true;
+    } else if (out.kind == PresenterResourceOwnerKind::render_style) {
+      if (name == "anti aliasing")
+        read(1, out.anti_aliasing, v.boolean());
+      else if (name == "anti alias edges")
+        read(2, out.anti_alias_edges, v.boolean());
+      else if (name == "anti alias reflections")
+        read(3, out.anti_alias_reflections, v.boolean());
+      else if (name == "anti alias shadows")
+        read(4, out.anti_alias_shadows, v.boolean());
+      else if (name == "texture quality")
+        read(5, out.texture_quality, v.word(5));
+      else if (name == "min refraction ray contribution")
+        read(6, out.min_refraction_ray_contribution, v.number());
+      else
+        ++out.other_arguments;
+    } else if (name == "colour")
+      read(7, out.colour, v.triple(7));
+    else if (name == "top colour")
+      read(8, out.top_colour, v.triple(7));
+    else if (name == "bottom colour")
+      read(9, out.bottom_colour, v.triple(7));
+    else
+      ++out.other_arguments;
+  }
+};
+
+void scene_archive(PresenterSceneSettings &out, const LightWorksArchive &a,
+                   uint64_t max_objects) {
+  using K = PresenterResourceOwnerKind;
+  using C = PresenterShaderClass;
+  PresenterArchiveIndex index(a, max_objects);
+  const PresenterArchiveEntity *root = nullptr;
+  for (const auto &e : index.entities()) {
+    if (index.owner(e.object))
+      continue;
+    if (root) {
+      out.conflicting = true;
+      return;
+    }
+    root = &e;
+  }
+  if (!root || root->payload == none) {
+    out.incomplete = true;
+    out.conflicting |= root && root->conflicting;
+    return;
+  }
+  out.incomplete |= root->incomplete;
+  out.conflicting |= root->conflicting;
+  out.entity = root->object;
+  out.name = root->name;
+  out.user_image = root->user_image;
+  const auto &body = a.objects[root->payload];
+  Id payload = 1507349;
+  std::optional<C> expected = C::background;
+  if (out.kind == K::foreground) {
+    payload = 1507348;
+    expected = C::foreground;
+  } else if (out.kind == K::render_style) {
+    payload = 1507352;
+    expected = C::interface_shader;
+  } else if (out.kind == K::environment) {
+    payload = 1507355;
+    expected.reset();
+  }
+  if (body.type != payload || out.conflicting) {
+    out.conflicting = true;
+    return;
+  }
+  out.style_flags = root->style_flags;
+  if (out.kind == K::environment) {
+    ArchiveFields fields{body, out.conflicting};
+    out.environment_flags = fields.word(1, "envmp_flags", 39);
+    out.size = fields.scalar(3, "size");
+    out.resolution = fields.word(4, "resolution", 2);
+    if (auto f = unique_field(body, 2, "centre", out.conflicting)) {
+      out.centre = SavedArgument{f->type, &f->value}.triple(9);
+      out.conflicting |= !out.centre;
+    }
+  }
+  auto slots = index.shader_slots(root->object);
+  if (slots.size() != 1) {
+    out.incomplete = true;
+    out.conflicting |= !slots.empty();
+    return;
+  }
+  for (Id slot : index.children(root->payload)) {
+    if (a.objects[slot].type != 1507429 || a.objects[slot].flags)
+      continue;
+    if (out.descriptor_slot != none) {
+      out.conflicting = true;
+      return;
+    }
+    out.descriptor_slot = slot;
+  }
+  out.shader_slot = slots.front();
+  if (out.descriptor_slot != none) {
+    auto desc = index.shader_descriptor(out.descriptor_slot);
+    if (!desc || desc->incomplete || desc->conflicting ||
+        desc->shader.slot != out.shader_slot) {
+      out.incomplete = true;
+      out.conflicting |= desc && (desc->conflicting ||
+                                  desc->shader.slot != out.shader_slot);
+      return;
+    }
+  }
+  auto shader = index.shaders().shader(out.shader_slot);
+  if (!shader || !shader->class_code || shader->conflicting_fields) {
+    out.incomplete = true;
+    out.conflicting |= shader && shader->conflicting_fields;
+    return;
+  }
+  out.shader = shader->object;
+  out.shader_class = shader->class_code;
+  out.type_name = shader->type_name;
+  out.incomplete |= !out.type_name;
+  if (expected && *out.shader_class != static_cast<uint32_t>(*expected)) {
+    out.conflicting = true;
+    return;
+  }
+  SceneArguments args(out);
+  for (const auto &arg : index.shaders().arguments(out.shader)) {
+    out.conflicting |= arg.conflicting_fields;
+    if (!arg.name) {
+      out.incomplete = true;
+      continue;
+    }
+    const auto *f = arg.conflicting_fields ? nullptr : arg.value;
+    args.add(*arg.name, arg.object, {f ? f->type : 0, f ? &f->value : nullptr});
+  }
+}
+
+// Resource identity is source/block/role plus the physical argument. Never
+// fall back to a filename match, even within the same project.
+void scene_file(PresenterSceneSettings &out, const Project &project) {
+  if (!out.file_name || out.file_argument == none || out.conflicting)
+    return;
+  auto bind = [&](Id &id, size_t i) {
+    if (id != none || i >= none) {
+      out.conflicting = true;
+      id = none;
+      return false;
+    }
+    id = static_cast<Id>(i);
+    return true;
+  };
+  auto matches = [&](const auto &r) {
+    return r.source == out.source && r.block == out.block &&
+           r.owner_kind == out.kind && r.entity == none && r.model == out.model &&
+           r.raw_path == *out.file_name;
+  };
+  if (out.storage == PresenterSceneSettings::Storage::legacy) {
+    for (size_t i = 0; i < project.inline_presenter_resources.size(); ++i) {
+      const auto &r = project.inline_presenter_resources[i];
+      if (r.argument == out.file_argument && r.slot == none && matches(r) &&
+          r.null_path == out.null_file && r.shader_name == out.type_name &&
+          !bind(out.inline_resource, i))
+        break;
+    }
+  } else {
+    for (size_t i = 0; i < project.presenter_resources.size(); ++i) {
+      const auto &r = project.presenter_resources[i];
+      if (r.object == out.file_argument && r.archive == out.archive &&
+          r.object_type == 67 && r.name_field == 1 && r.value_field == 4 &&
+          r.property_name == "file name" && matches(r) && !bind(out.resource, i))
+        break;
+    }
+  }
+}
+} // namespace
+
+std::optional<PresenterSceneSettings>
+presenter_scene_settings(const Project &project, Id source, Id block,
+                         uint64_t max_objects) {
+  using K = PresenterResourceOwnerKind;
+  using Storage = PresenterSceneSettings::Storage;
+  if (source >= project.sources.size())
+    return {};
+  const auto &products = project.sources[source].products;
+  if (!products || block >= products->blocks.size())
+    return {};
+  const auto &b = products->blocks[block];
+  if (b.status != ProductStatus::decoded && b.status != ProductStatus::partial)
+    return {};
+  PresenterSceneSettings out;
+  out.source = source;
+  out.block = block;
+  out.incomplete = b.status == ProductStatus::partial;
+  const LegacyShader *legacy = nullptr;
+  auto record = [&](const PresenterEntity &e) {
+    if (e.mode_saved)
+      out.mode = e.mode;
+    out.archive = e.archive;
+    if (e.legacy_shader)
+      legacy = &*e.legacy_shader;
+  };
+  if (auto p = std::get_if<PresenterData>(&b.value)) {
+    out.model = p->model;
+    out.enabled = p->enabled;
+    if (p->legacy_version == 1)
+      return out;
+    record(p->background);
+  } else if (auto f = std::get_if<PresenterForeground>(&b.value)) {
+    out.kind = K::foreground;
+    record(f->foreground);
+  } else if (auto s = std::get_if<RenderStyleData>(&b.value)) {
+    out.kind = K::render_style;
+    out.saved_style = s->saved_style;
+    out.auto_exposure = s->auto_exposure;
+    if (s->entity)
+      out.archive = 0;
+    if (s->legacy_shader)
+      legacy = &*s->legacy_shader;
+  } else if (std::holds_alternative<PresenterEnvironment>(b.value)) {
+    out.kind = K::environment;
+    out.archive = 0;
+  } else
+    return {};
+
+  if (out.mode == 2 || out.saved_style == 2) {
+    out.storage = Storage::stub;
+    out.conflicting = legacy || out.archive != none;
+    return out;
+  }
+  if (legacy && out.archive != none) {
+    out.conflicting = true;
+    return out;
+  }
+  if (legacy) {
+    out.storage = Storage::legacy;
+    out.type_name = legacy->name;
+    detail::require(legacy->arguments.size() <= max_objects &&
+                        legacy->arguments.size() < none,
+                    "Presenter scene argument limit");
+    SceneArguments args(out);
+    for (Id i = 0; i < legacy->arguments.size(); ++i) {
+      const auto &arg = legacy->arguments[i];
+      args.add(arg.name, i, {arg.type, &arg.value}, arg.null_string);
+    }
+  } else if (out.archive != none) {
+    out.storage = Storage::archive;
+    if (auto a = presenter_archive(project, source, block, out.archive))
+      scene_archive(out, *a, max_objects);
+    else
+      out.incomplete = true;
+  } else
+    out.incomplete = true;
+  scene_file(out, project);
   return out;
 }
 

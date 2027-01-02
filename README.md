@@ -2611,6 +2611,40 @@ void print_lights(const nwd::PresenterLights &block) {
 - 对图元的直接子槽调用 `index.primitive_batch(slot)` 可查询顶点、面和边。`elements` 按出现顺序保留槽位。`arrays` 按属性号及分量数提供 `reals` 或 `words` 视图。例如 `0x401` 是三分量世界坐标，`0x40a` 是双分量纹理坐标。单对象写法可以没有批量列。遇到未支持的布局或列不匹配时不返回推测的属性列。
 - Call `index.primitive_batch(slot)` on a direct child slot of a primitive to inspect vertices, polygons or edges. `elements` preserves occurrence order. Each entry in `arrays` identifies a property code, component count and a borrowed `reals` or `words` view. For example, `0x401` holds three world coordinates and `0x40a` holds two texture coordinates. Individual objects may omit batch arrays. Unsupported layouts or mismatched columns leave the array list empty.
 
+**Presenter 场景设置 / Presenter scene settings**
+
+加载时启用 `ProjectOptions::reader.products`。用源编号和产品块编号查询该块保存的背景、前景、环境或渲染样式。颜色保留原始分量，抗锯齿、纹理质量和自动曝光等选项仅在文件提供时有值。调用期间及使用返回的字符串时，需保持工程存活且不变。
+
+Enable `reader.products` in `ProjectOptions`. Query a source and product block for its saved background, foreground, environment or render style. Colours keep their original components. Options such as anti-aliasing, texture quality and auto exposure are populated only when saved. Keep the project alive and unchanged while using the returned text.
+
+```cpp
+#include <nwd/presenter.hpp>
+#include <iostream>
+
+void inspect_scene(const nwd::Project &project, nwd::Id source, nwd::Id block) {
+  auto s = nwd::presenter_scene_settings(project, source, block);
+  if (!s || s->conflicting || s->incomplete)
+    return;
+  if (s->top_colour && s->bottom_colour)
+    std::cout << "Gradient red components " << s->top_colour->at(0)
+              << " / " << s->bottom_colour->at(0) << '\n';
+  if (s->auto_exposure)
+    std::cout << "Auto exposure " << *s->auto_exposure << '\n';
+  if (s->resource != nwd::none) {
+    const auto &image = project.presenter_resources.at(s->resource);
+    std::cout << image.raw_path << " " << image.status << '\n';
+  }
+}
+```
+
+`storage` 区分缺省、存根、旧式着色器和归档。旧式记录的 `inline_resource` 指向 `Project::inline_presenter_resources`。归档记录的 `resource` 指向 `Project::presenter_resources`。资源即使缺失也可能有索引，请检查 `status`。要读取文件字节需启用 `load_textures`。前景、环境和共享包装层尚缺原生文件验证。
+
+`storage` distinguishes absent, stub, legacy and archive records. Use `inline_resource` with `Project::inline_presenter_resources` for legacy shaders and `resource` with `Project::presenter_resources` for archives. Check the resource status even when an index exists. Enable `load_textures` to request file bytes. Foreground, environment and shared wrappers still need validation against native files.
+
+`PresenterArchiveEntity::item_slot` 和 `payload_slot` 记录各层的实际槽位，`item` 和 `payload` 指向共享定义。用 `shader_descriptor()` 查着色器，遍历该描述的 `children()`，用 `shader_entity_argument()` 读取关联实体的参数名、编号和目标。参数编号不能直接用作参数数组下标。
+
+`item_slot` and `payload_slot` retain physical occurrences under their respective parents. `item` and `payload` identify shared definitions. Call `shader_descriptor()` to inspect a shader, then pass its child slots from `children()` to `shader_entity_argument()` for entity bindings. A saved parameter index belongs to the shader prototype and cannot be used as an array offset.
+
 **Presenter 图元拓扑 / Presenter primitive topology**
 
 在同一份 LightWorks 归档内，用 `element(slot)` 查询图元属性、面、边或顶点。下例按面属性 `0x202` 读取顶点环，逐次输出引用槽位和顶点定义 ID。即使多个槽位指向同一顶点，也应保留它们在环中的顺序。裁剪后的环使用 `0x203`。请保持归档和索引存活，`find()` 返回的指针还依赖所属的元素对象。
