@@ -2347,6 +2347,36 @@ File definitions take precedence. `LightWorksArchive::definitions` adds built-in
 
 ### Presenter 纹理与着色参数 / Presenter textures and shader arguments
 
+#### 内联材质和纹理空间 / Inline materials and texture spaces
+
+对节点属性引用调用 `presenter_attribute(model.graphs.at(ref.graph), ref.object)`。类型 97 的 `material` 保留五个槽位，缺失项为空指针。类型 98 的 `mapping` 与公共标志 `flags` 分开返回，平面、圆柱、球面映射还带有 `texture` 着色器。底层类型 98 的 `Object::flags` 保留映射编号，`integers[0]` 保存公共标志。Presenter 的显式坐标编号为 5，编号 4 保留为 `unknown_4`。不要将其强转为 NWF 的 `TextureMapping`。
+
+Call `presenter_attribute(model.graphs.at(ref.graph), ref.object)` for a node attribute. Type 97 keeps five material slots with null pointers for absent shaders. Type 98 returns the mapping separately from the common flags. Plane, cylinder and sphere mappings carry a texture shader. The underlying type 98 object stores the mapping in `Object::flags` and the common flags in `integers[0]`. Presenter uses 5 for explicit coordinates and retains 4 as `unknown_4`. Its codes differ from NWF `TextureMapping`.
+
+```cpp
+#include <nwd/presenter.hpp>
+
+const auto& graph = model.graphs.at(ref.graph);
+if (auto attr = nwd::presenter_attribute(graph, ref.object)) {
+    auto inspect = [&](const nwd::Shader* shader) {
+        if (!shader) return;
+        for (const auto& arg : shader->arguments) {
+            auto tag = arg.value.tag;
+            auto value = nwd::inline_shader_value(graph, arg);
+            // Consume the original tag and the typed value together.
+        }
+    };
+    for (auto shader : attr->material) inspect(shader);
+    inspect(attr->texture);
+}
+```
+
+`inline_shader_value(legacyArgument)` 也适用于旧版 `LegacyShaderArgument`。保留标签以区分枚举、无符号整数和各类三分量值。视图依赖源对象的生命周期。用 `NodeQuery` 搜索映射时，启用 `serialized_properties`，用 `presenter_mapping_property` 标识字段。枚举值比较需要通过 `standard_display_names` 为 `presenter_mapping_key(mapping)` 提供本地化标签。命中来源为 `ScalarField::presenter_mapping`。
+
+For a legacy argument, use `inline_shader_value(legacyArgument)`. Keep the tag to distinguish enums, unsigned integers and different three-component values. Keep source objects alive while using the views. To query a mapping, enable `serialized_properties` in `NodeQuery` and use `presenter_mapping_property` as the field key. For enum equality, supply the localized label for `presenter_mapping_key(mapping)` in `standard_display_names`. Hits use `ScalarField::presenter_mapping`.
+
+#### 归档与外部纹理 / Archives and external textures
+
 使用 [Presenter 接口](include/nwd/presenter.hpp) 时，在 `load_project` 前设置 `options.reader.products = true`。资源文件缺失时仍可查询已保存的参数。按来源、块和归档编号取回归档，再用参数对象编号查询所属着色器。同一文件可同时用于颜色和凹凸贴图。保留每次引用的 `binding_records`，分别检查 `class_name()`、`type_name` 和 `arguments()`。遇到未登记类别时，可读取原始 `class_code`。字段冲突见 `conflicting_fields`。
 
 For the [Presenter API](include/nwd/presenter.hpp), set `options.reader.products = true` before calling `load_project`. Saved arguments remain available when the texture file is missing. Select the archive by source, block and archive ID, then look up the shader owners of the argument object. A file can supply both colour and bump inputs. Keep each reference’s `binding_records` and inspect `class_name()`, `type_name` and `arguments()` separately. Unknown classes retain their numeric `class_code`. Check `conflicting_fields` for ambiguous fields.

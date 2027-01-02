@@ -3,6 +3,7 @@
 #include "guid_text.hpp"
 #include "group_class.hpp"
 #include <nwd/attributes.hpp>
+#include <nwd/presenter.hpp>
 #include <unordered_set>
 namespace nwd {
 using detail::require;
@@ -92,6 +93,7 @@ static constexpr std::string_view item_names[]{
     "LcOpItemPropCreator",    "LcOaUnit"};
 constexpr unsigned nat64_name = std::size(item_names) + 1;
 constexpr unsigned text_name = nat64_name + 1;
+constexpr unsigned mapping_name = text_name + 1;
 } // namespace
 std::optional<NodeIcon> node_icon(const Model &model, Id path,
                                   uint32_t version) {
@@ -147,8 +149,8 @@ struct NodeQuery::Impl {
   std::vector<Condition> conditions;
 
   bool needs_guid = false, needs_state = false;
-  std::unique_ptr<ObjectGraph> icons;
-  std::array<Name, text_name + 1> standards;
+  std::unique_ptr<ObjectGraph> icons, mappings;
+  std::array<Name, mapping_name + 1> standards;
   // Only the modern name profile supplies type-specific default categories.
   std::vector<Name> defaults;
   enum class NameUse { item_category, category, property };
@@ -571,7 +573,7 @@ struct NodeQuery::Impl {
       return schema(c, model, *attribute);
     const bool numeric = a.type == 64 || a.type == 66 || a.type == 67;
     const bool text = a.type == 74 || a.type == 76;
-    if (!numeric && !text && a.type != 84 && a.type != 86)
+    if (!numeric && !text && a.type != 98 && a.type != 84 && a.type != 86)
       return result(Status::property_context);
     if (a.type == 76 && a.class_name != none &&
         options.source_version.value_or(0) < 5 &&
@@ -584,6 +586,27 @@ struct NodeQuery::Impl {
     if (synthetic == Status::match && a.name != none) {
       auto r = existing_string(c, a.name, g, model.graphs);
       r.source = PropertyReference{*attribute, none};
+      return finish_property(c, r);
+    }
+    if (a.type == 98) {
+      const auto hit = standard(*c.property, mapping_name, flags,
+                                NameUse::property);
+      if (hit != Status::match)
+        return finish_property(c, result(hit));
+      Value v;
+      v.tag = 8;
+      NodeMatchResult r;
+      if (c.source.value.tag == 8 && (*op == SearchOperator::equals ||
+                                      *op == SearchOperator::not_equals)) {
+        const auto attr = presenter_attribute(g, attribute->object);
+        const auto slot = static_cast<Id>(*attr->mapping);
+        if (!mappings || mappings->objects[slot].strings.empty())
+          return result(Status::name_context);
+        v.reference = {0, slot};
+        r = value(c, v, *mappings, std::span(mappings.get(), 1));
+      } else
+        r = value(c, v, g, model.graphs);
+      r.source = PropertyReference{*attribute, none, ScalarField::presenter_mapping};
       return finish_property(c, r);
     }
     if (numeric || text) {
@@ -674,12 +697,35 @@ NodeQuery::NodeQuery(const ObjectGraph &graph,
     }
     return out->normalize(n);
   };
+  auto enum_labels = [&](Id size, auto key_at) {
+    std::unique_ptr<ObjectGraph> graph;
+    for (Id j = 0; j < size; ++j) {
+      auto key = key_at(j);
+      auto label = labels.find(key);
+      if (label == labels.end())
+        continue;
+      if (!graph) {
+        graph = std::make_unique<ObjectGraph>();
+        graph->objects.resize(size);
+      }
+      auto n = static_cast<Id>(graph->strings.size());
+      graph->strings.emplace_back(label->second);
+      graph->strings.emplace_back(key);
+      graph->objects[j].type = 52;
+      graph->objects[j].strings = {n, n + 1};
+    }
+    return graph;
+  };
   out->standards[0] = standard("LcOaNode");
   for (unsigned i = 1; i < nat64_name; ++i)
     out->standards[i] = standard(item_names[i - 1]);
   if (out->options.serialized_properties && !out->options.stored_fields_only) {
     out->standards[nat64_name] = standard("LcOaNat64AttributeValue");
     out->standards[text_name] = standard("LcOaTextAttributeText");
+    out->standards[mapping_name] = standard(presenter_mapping_property);
+    out->mappings = enum_labels(6, [](Id i) {
+      return presenter_mapping_key(static_cast<PresenterMapping>(i));
+    });
     if (out->options.name_profile == NodeNameProfile::modern_2026) {
       out->defaults.resize(201);
       for (Id i = 0; i < out->defaults.size(); ++i) {
@@ -718,22 +764,10 @@ NodeQuery::NodeQuery(const ObjectGraph &graph,
         }
         if (hit == Status::match) {
           v.item = i;
-          if (i == 5 && !out->icons) {
-            out->icons = std::make_unique<ObjectGraph>();
-            auto &g = *out->icons;
-            g.objects.resize(9);
-            for (Id j = 0; j < 9; ++j) {
-              auto key = node_icon_key(static_cast<NodeIcon>(j));
-              auto label = labels.find(key);
-              if (label == labels.end())
-                continue;
-              auto n = static_cast<Id>(g.strings.size());
-              g.strings.emplace_back(label->second);
-              g.strings.emplace_back(key);
-              g.objects[j].type = 52;
-              g.objects[j].strings = {n, n + 1};
-            }
-          }
+          if (i == 5 && !out->icons)
+            out->icons = enum_labels(9, [](Id j) {
+              return node_icon_key(static_cast<NodeIcon>(j));
+            });
           out->needs_guid |= i == 4;
           out->needs_state |= i == 6 || i == 7;
           break;

@@ -4,6 +4,97 @@
 #include <tuple>
 
 namespace nwd {
+std::string_view presenter_mapping_key(PresenterMapping mapping) noexcept {
+  static constexpr std::string_view keys[]{
+      "LcOaPresenterTextureSpaceMappingEnum:0",
+      "LcOaPresenterTextureSpaceMappingEnum:1",
+      "LcOaPresenterTextureSpaceMappingEnum:2",
+      "LcOaPresenterTextureSpaceMappingEnum:3",
+      "LcOaPresenterTextureSpaceMappingEnum:4",
+      "LcOaPresenterTextureSpaceMappingEnum:5"};
+  const auto id = static_cast<uint32_t>(mapping);
+  return id < std::size(keys) ? keys[id] : std::string_view{};
+}
+
+std::optional<PresenterAttribute> presenter_attribute(const ObjectGraph &g,
+                                                       Id owner) {
+  using detail::require;
+  require(owner < g.objects.size(), "Presenter attribute owner");
+  const auto &o = g.objects[owner];
+  if (o.type != 97 && o.type != 98)
+    return {};
+  PresenterAttribute view;
+  view.owner = owner;
+  if (o.type == 97) {
+    view.flags = o.flags;
+    for (const auto &s : o.shaders) {
+      require(s.slot < view.material.size() && !view.material[s.slot],
+              "invalid Presenter material shader slot");
+      view.material[s.slot] = &s;
+    }
+  } else {
+    require(o.integers.size() == 1 && o.flags <= 5,
+            "invalid Presenter texture space");
+    view.flags = o.integers.front();
+    view.mapping = static_cast<PresenterMapping>(o.flags);
+    const bool shader = o.flags >= 1 && o.flags <= 3;
+    require(o.shaders.size() == (shader ? 1u : 0u),
+            "invalid Presenter texture space shader");
+    if (shader)
+      view.texture = &o.shaders.front();
+  }
+  return view;
+}
+
+namespace {
+InlineShaderValue shader_word(uint32_t tag, uint32_t word) {
+  switch (tag) {
+  case 1:
+    return std::bit_cast<int32_t>(word);
+  case 2:
+  case 5:
+    return word;
+  case 6:
+    return word != 0;
+  default:
+    throw Error("invalid Presenter shader word type");
+  }
+}
+} // namespace
+
+InlineShaderValue inline_shader_value(const ObjectGraph &g,
+                                      const ShaderArgument &a) {
+  const auto &v = a.value;
+  switch (v.tag) {
+  case 3:
+    return v.number[0];
+  case 7:
+  case 8:
+  case 9:
+    return v.number;
+  case 10:
+    if (v.string == none)
+      return {};
+    return resolve_string(g, v.string);
+  default:
+    return shader_word(v.tag, static_cast<uint32_t>(v.integer));
+  }
+}
+InlineShaderValue inline_shader_value(const LegacyShaderArgument &a) {
+  if (a.type == 3) {
+    if (auto v = std::get_if<double>(&a.value))
+      return *v;
+  } else if (a.type >= 7 && a.type <= 9) {
+    if (auto v = std::get_if<std::vector<double>>(&a.value); v && v->size() == 3)
+      return std::array<double, 3>{(*v)[0], (*v)[1], (*v)[2]};
+  } else if (a.type == 10) {
+    if (auto v = std::get_if<std::string>(&a.value))
+      return std::string_view(*v);
+  } else if (auto v = std::get_if<uint32_t>(&a.value))
+    return shader_word(a.type, *v);
+  throw Error("inconsistent legacy Presenter argument");
+}
+
 std::string_view presenter_shader_class_name(uint32_t code) noexcept {
   static constexpr std::string_view names[] = {
       "colour",          "reflectance", "transparency", "displacement",

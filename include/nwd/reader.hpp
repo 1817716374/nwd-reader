@@ -5888,7 +5888,7 @@ public:
   SelectionLocatorResult resolve(std::string_view owner_chunk,
                                  const SelectionLocator &) const;
 };
-enum class ScalarField : uint8_t { none, nat64_value, text };
+enum class ScalarField : uint8_t { none, nat64_value, text, presenter_mapping };
 struct PropertyReference {
   Reference attribute; // source Model.graphs attribute object
   Id property = none;  // Object.properties index, or none for non-vector fields

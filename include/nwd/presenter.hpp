@@ -2,6 +2,39 @@
 #include <nwd/reader.hpp>
 
 namespace nwd {
+// These codes belong to Presenter, not TextureMapping in NWF scene sets.
+enum class PresenterMapping : uint32_t {
+  box, plane, cylinder, sphere, unknown_4, explicit_uv
+};
+inline constexpr std::string_view presenter_mapping_property =
+    "LcOaPresenterTextureSpaceMapping";
+std::string_view presenter_mapping_key(PresenterMapping mapping) noexcept;
+
+// Borrowed view of an inline material (97) or texture space (98).
+// Texture space shaders have their own slot and are not material shaders.
+struct PresenterAttribute {
+  Id owner = none;
+  uint32_t flags = 0;
+  bool internal() const noexcept { return (flags & 0x20000u) != 0; }
+  std::array<const Shader *, 5> material{};
+  std::optional<PresenterMapping> mapping;
+  const Shader *texture = nullptr;
+};
+std::optional<PresenterAttribute> presenter_attribute(const ObjectGraph &, Id);
+std::optional<PresenterAttribute> presenter_attribute(const ObjectGraph &&,
+                                                      Id) = delete;
+
+// Tags 7, 8 and 9 retain their original code alongside the three components.
+// Strings borrow the source. A null graph string uses monostate.
+using InlineShaderValue =
+    std::variant<std::monostate, int32_t, uint32_t, double, bool,
+                 std::array<double, 3>, std::string_view>;
+InlineShaderValue inline_shader_value(const ObjectGraph &, const ShaderArgument &);
+InlineShaderValue inline_shader_value(const ObjectGraph &&,
+                                      const ShaderArgument &) = delete;
+InlineShaderValue inline_shader_value(const LegacyShaderArgument &);
+InlineShaderValue inline_shader_value(const LegacyShaderArgument &&) = delete;
+
 // LightWorks class codes. A shader's class describes its channel. The
 // type_name and argument name describe the specific operation and input.
 enum class PresenterShaderClass : uint32_t {

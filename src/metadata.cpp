@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "inline_shader.hpp"
 #include <nwd/attributes.hpp>
 #include <charconv>
 #include "xref_string.hpp"
@@ -256,32 +257,7 @@ class GraphReader {
     for (uint32_t j = 0; j < n; ++j) {
       ShaderArgument a;
       a.name = str();
-      auto &v = a.value;
-      v.tag = r.u32();
-      switch (v.tag) {
-      case 1:
-        v.integer = r.read<int32_t>();
-        break;
-      case 2:
-      case 5:
-      case 6:
-        v.integer = r.u32();
-        break;
-      case 3:
-        v.number[0] = r.read<double>();
-        break;
-      case 7:
-      case 8:
-      case 9:
-        for (auto &x : v.number)
-          x = r.read<double>();
-        break;
-      case 10:
-        v.string = str();
-        break;
-      default:
-        r.fail("unsupported shader argument " + std::to_string(v.tag));
-      }
+      a.value = inline_shader_value(r, [&] { return str(); });
       s.arguments.push_back(std::move(a));
     }
     return s;
@@ -1577,10 +1553,10 @@ public:
       break;
     case 97:
       common(o);
+      require(version < 41 || !(o.flags & 0x10000),
+              "invalid Presenter material property-vector flag");
       for (uint32_t j = 0; j < 5; ++j) {
-        auto has = r.u32();
-        require(has <= 1, "shader present flag");
-        if (has) {
+        if (r.u32() != 0) {
           auto s = shader();
           s.slot = j;
           o.shaders.push_back(std::move(s));
@@ -1589,6 +1565,10 @@ public:
       break;
     case 98:
       common(o);
+      require(version < 41 || !(o.flags & 0x10000),
+              "invalid Presenter texture property-vector flag");
+      // Keep the existing mapping in flags and retain the common header.
+      o.integers.push_back(o.flags);
       o.flags = r.u32();
       require(o.flags <= 5, "texture space enum");
       if (o.flags >= 1 && o.flags <= 3)

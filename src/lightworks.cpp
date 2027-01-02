@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "inline_shader.hpp"
 #include "blowfish.hpp"
 #define CBC 0
 #define CTR 0
@@ -538,32 +539,17 @@ LegacyShader shader(Cursor &r, Budget &budget) {
   for (auto n = count(r, budget); n; --n) {
     auto &a = out.arguments.emplace_back();
     a.name = r.string();
-    a.type = r.u32();
-    switch (a.type) {
-    case 1:
-    case 2:
-    case 5:
-    case 6:
-      a.value = r.u32();
-      break;
-    case 3:
-      a.value = r.read<double>();
-      break;
-    case 7:
-    case 8:
-    case 9: {
-      std::vector<double> v;
-      for (unsigned i = 0; i < 3; ++i)
-        v.push_back(r.read<double>());
-      a.value = std::move(v);
-      break;
-    }
-    case 10:
+    const auto v = inline_shader_value(r, [&] {
       a.value = r.string();
-      break;
-    default:
-      throw UnsupportedLayout("Presenter legacy shader argument type");
-    }
+      return none;
+    });
+    a.type = v.tag;
+    if (v.tag == 3)
+      a.value = v.number[0];
+    else if (v.tag >= 7 && v.tag <= 9)
+      a.value = std::vector<double>(v.number.begin(), v.number.end());
+    else if (v.tag != 10)
+      a.value = static_cast<uint32_t>(v.integer);
   }
   return out;
 }
