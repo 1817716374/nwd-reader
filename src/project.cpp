@@ -3679,9 +3679,15 @@ class Loader {
                   ? studio_cache.request(studio, model(node), path)
                   : nullptr;
           studio_keys.push_back(key);
+          const bool empty_group =
+              !local && out.sources[source_id].version == 72 &&
+              p.fragment_checksums.empty() &&
+              indices.at(node)->children(path).empty() &&
+              indices.at(node)->instances(path).empty() &&
+              studio_archive::empty_group(studio, path, p, paths[p.parent]);
           out.studio_bindings.push_back({owner, static_cast<Id>(i), node, path,
                                          p.fragment_checksums.empty(), false,
-                                         {}, false});
+                                         {}, false, empty_group});
           continue;
         }
         if (found.size() == 1)
@@ -3701,7 +3707,8 @@ class Loader {
                              *b.replayed_checksum ==
                                  paths[b.link].fragment_checksums.front();
         }
-        b.accepted = b.checksum_match || options.accept_studio_bounds;
+        b.accepted = b.checksum_match || b.empty_group_match ||
+                     options.accept_studio_bounds;
         if (b.accepted)
           mapping[b.link].emplace_back(b.node, b.path);
         else

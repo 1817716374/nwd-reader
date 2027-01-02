@@ -571,6 +571,33 @@ inline std::optional<uint32_t> replay(const StudioMesh &mesh,
   return sink.sum;
 }
 
+// A 3DS material group can be present even when it owns no triangles.
+// Require the original group, not a projection emptied by face filtering.
+// The caller already checked the unique hierarchical path and direct box.
+inline bool empty_group(const StudioData &data, Id path,
+                        const NwfPath &key, const NwfPath &parent) {
+  if (!key.terminal || key.flags != (1 | 2 | 4 | 16 | 64 | 256) ||
+      key.type != 22 || key.class_name != "Mesh" || key.sibling < 0 ||
+      !key.fragment_checksums.empty() || !key.bounds_bit16 ||
+      *key.bounds_bit16 != std::array<double, 6>{1, 1, 1, 0, 0, 0} ||
+      parent.type != 53 || parent.class_name != "Mesh Set" ||
+      !(parent.flags & 4))
+    return false;
+  const auto *shape = data.shape_at(path);
+  if (!shape || shape->instance != none ||
+      shape->part != static_cast<Id>(key.sibling))
+    return false;
+  const auto &mesh = data.meshes.at(data.nodes.at(shape->node).mesh);
+  if (mesh.parts.size() < 2 || mesh.name != parent.name)
+    return false;
+  const auto &part = mesh.parts.at(shape->part);
+  return part.geometry == none && part.faces.empty() &&
+         part.strip_faces.empty() && part.palette_vertices.empty() &&
+         part.material < data.materials.size() && !key.name.empty() &&
+         key.name == part.material_name &&
+         key.name == data.materials[part.material].name;
+}
+
 class Cache {
   struct Task {
     const StudioMesh *mesh;

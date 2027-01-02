@@ -6124,11 +6124,14 @@ struct StudioBinding {
   Id owner = none, link = none; // NWF occurrence and its PathMap ID
   Id node = none, path = none;  // model occurrence and Model.paths ID
   bool empty_mesh = false;
-  bool accepted = false; // checksum match or explicit bounds fallback
+  bool accepted = false; // checksum, verified empty group or bounds opt-in
   // Single-fragment v72 archive reconstructed from source mesh data.
   // Absence means unsupported. A differing value does not prove a change.
   std::optional<uint32_t> replayed_checksum;
   bool checksum_match = false;
+  // A terminal zero-length sequence and the empty box match a named
+  // source material group with no faces. No checksum is synthesized.
+  bool empty_group_match = false;
 };
 struct DwfxSheet; // nwd/dwfx.hpp
 struct DwfxSelector {
