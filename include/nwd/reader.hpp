@@ -6017,6 +6017,29 @@ public:
   std::optional<std::string_view> display(std::string_view key) const;
   std::optional<std::string_view> linear_unit(uint32_t unit) const;
 };
+// Explicit application preferences for decimal property-tree values.
+// Unit IDs follow the scene unit fields. Supply the units of the input values.
+struct PropertyDecimalOptions {
+  uint32_t world_units, display_units;
+  uint32_t decimal_places;
+  uint32_t world_angles = 1, display_angles = 0; // 0 degrees, 1 radians
+  char decimal_separator = '.';
+  bool operator==(const PropertyDecimalOptions &) const = default;
+};
+// Reusable converter for numbers, lengths, angles, areas, volumes and XYZ.
+// No count suffix. Returns nullopt for unsupported or nonfinite values.
+class PropertyDecimalFormat {
+  std::array<double, 4> scales_{};
+  std::optional<std::string> linear_, angular_;
+  double angle_scale_;
+  uint32_t places_;
+  char separator_;
+
+public:
+  explicit PropertyDecimalFormat(PropertyDecimalOptions,
+                                 const NameResources *resources = nullptr);
+  std::optional<std::string> label(const Value &) const;
+};
 struct PropertyIndexOptions {
   bool include_internal = false;
   uint64_t max_entries = 20000000;
@@ -6039,13 +6062,16 @@ struct PropertyIndexOptions {
   bool integer_values = false;
   // Use only the first indexed attribute of each exact category per path.
   // Require the modern " [n]" suffix on value locators and verify the total
-  // across placements. No application plugins or tolerance merging.
+  // across placements. No application plugins are invoked.
   bool counted_values = false;
   // Built-in Boolean labels use LcOaDataBooleanTrue/False with Yes/No
   // fallbacks. Counted mode compares nonzero values as true.
   bool boolean_values = false;
   // Optional localized labels for stored names and Boolean values.
   std::optional<NameResources> resources;
+  // Decimal linear and angular formats. Counted scalar values use modern
+  // tolerances in first-owner order. Custom formatters retain exact grouping.
+  std::optional<PropertyDecimalOptions> decimals;
 };
 enum class PropertyLocatorStatus {
   resolved,
@@ -6078,6 +6104,10 @@ struct PropertyLocatorBatch {
   // Weighted total before checking the suffix. Local statuses refer to the
   // base label, only the batch status validates the combined count.
   std::optional<uint64_t> occurrences;
+  // Multi-model decimal groups can have different representatives from the
+  // local indexes. Keep the batch alive while consuming these record spans.
+  std::shared_ptr<const std::vector<std::vector<PropertyReference>>> regrouped;
+  uint64_t replayed_records = 0;
 };
 // Index direct property vectors and optionally generated attribute fields.
 // No application plugins are invoked.
@@ -6101,7 +6131,8 @@ public:
   static PropertyLocatorBatch
   resolve_weighted(std::span<const PropertyLocatorIndex>,
                    std::span<const uint64_t> placements,
-                   const SelectionLocatorPath &, PropertyLocatorKeys = {});
+                   const SelectionLocatorPath &, PropertyLocatorKeys = {},
+                   uint64_t max_replay_records = 20000000);
   uint64_t entry_count() const noexcept;
   uint64_t label_bytes() const noexcept;
   std::span<const Id> owners(Reference attribute) const;

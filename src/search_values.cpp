@@ -2,6 +2,8 @@
 #include "grid_project.hpp"
 #include "search_name_value.hpp"
 #include <cmath>
+#include <charconv>
+#include <algorithm>
 #include <limits>
 #include <nwd/attributes.hpp>
 #include <bit>
@@ -223,19 +225,124 @@ bool search_storage_type_equal(const Value &a, const Value &b) noexcept {
   return a.tag <= 16 && b.tag <= 16 &&
          (a.tag == b.tag || (floating(a.tag) && floating(b.tag)));
 }
-SearchNumericContext::SearchNumericContext(uint32_t world_units,
-                                           uint32_t display_units,
-                                           int32_t decimal_places) {
+namespace {
+double linear_ratio(uint32_t from, uint32_t to) {
   // Divide exact counts of 1e-10 m to avoid rounding the two unit lengths
   // before taking their ratio. All supported counts fit in 53 bits.
   auto count = [](uint32_t unit) {
     return std::round(detail::grid_unit_meters(unit) * 1e10);
   };
-  double scale = count(display_units) / count(world_units);
+  double scale = count(from) / count(to);
   // Three conversion pairs use the adjacent higher double at the boundary.
-  if ((display_units == 1 && (world_units == 5 || world_units == 10)) ||
-      (display_units == 3 && world_units == 6))
+  if ((from == 1 && (to == 5 || to == 10)) ||
+      (from == 3 && to == 6))
     scale = std::nextafter(scale, std::numeric_limits<double>::infinity());
+  return scale;
+}
+} // namespace
+PropertyDecimalFormat::PropertyDecimalFormat(PropertyDecimalOptions o,
+                                             const NameResources *names)
+    : places_(o.decimal_places), separator_(o.decimal_separator) {
+  detail::require(places_ <= 15 && (separator_ == '.' || separator_ == ',') &&
+                      o.world_angles < 2 && o.display_angles < 2,
+                  "invalid decimal property settings");
+  const double scale = linear_ratio(o.world_units, o.display_units);
+  for (size_t i = 0; i < scales_.size(); ++i)
+    scales_[i] = std::pow(scale, static_cast<double>(i));
+  angle_scale_ = o.world_angles == o.display_angles ? 1.0
+                 : o.display_angles == 0 ? 57.29577951308232
+                                         : 0.017453292519943295;
+  auto suffix = [&](std::string_view key, std::string_view fallback)
+      -> std::optional<std::string> {
+    if (names && names->raw(key)) {
+      if (auto value = names->display(key))
+        return std::string(*value);
+      return {};
+    }
+    return std::string(fallback);
+  };
+  static constexpr std::string_view keys[] = {
+      "LcOaUnitMetresAbbrev",      "LcOaUnitCentimetresAbbrev",
+      "LcOaUnitMillimetresAbbrev", "LcOaUnitFeetAbbrev",
+      "LcOaUnitInchesAbbrev",      "LcOaUnitYardsAbbrev",
+      "LcOaUnitKilometresAbbrev",  "LcOaUnitMilesAbbrev",
+      "LcOaUnitMicrometresAbbrev", "LcOaUnitMilsAbbrev",
+      "LcOaUnitMicroInchesAbbrev"};
+  static constexpr std::string_view units[] = {
+      "m", "cm", "mm", "ft", "in", "yd", "km", "mi", "um", "mil", "ui"};
+  linear_ = suffix(keys[o.display_units], units[o.display_units]);
+  angular_ = o.display_angles ? suffix("LcOaUnitRadiansAbbrev", "rad")
+                              : suffix("LcOaUnitDegreesAbbrev", "\xc2\xb0");
+  if (o.display_angles && angular_)
+    angular_->insert(0, " ");
+}
+std::optional<std::string> PropertyDecimalFormat::label(const Value &v) const {
+  if (!floating(v.tag) && v.tag != 12)
+    return {};
+  const bool angle = v.tag == 7, point = v.tag == 12;
+  const unsigned power = v.tag == 10 ? 2 : v.tag == 11 ? 3 :
+                         v.tag == 6 || point ? 1 : 0;
+  if ((angle && !angular_) || (power && !linear_))
+    return {};
+  const double scale = angle ? angle_scale_ : scales_[power];
+  std::string text;
+  if (point)
+    text += '(';
+  for (unsigned i = 0; i < (point ? 3u : 1u); ++i) {
+    double x = v.number[i] * scale;
+    if (!std::isfinite(x))
+      return {};
+    if (v.tag == 1 && std::abs(x) <= 1e-10)
+      x = 0;
+    if (i)
+      text += ", ";
+    // The decimal printer extends small nonzero magnitudes, then trims at
+    // most the original number of places. Angles use fixed precision.
+    unsigned precision = places_;
+    bool extended = false;
+    const double magnitude = std::abs(x);
+    if (!angle && magnitude > 1e-14 && places_ < 10) {
+      double limit = 1;
+      for (unsigned j = 0; j < places_; ++j)
+        limit *= 0.1;
+      while (precision < 20 - places_ && limit > magnitude) {
+        extended = true;
+        limit *= 0.1;
+        ++precision;
+      }
+      if (extended)
+        precision = precision - 1 + places_;
+    }
+    char buf[352];
+    auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), x,
+                                   std::chars_format::fixed, int(precision));
+    if (ec != std::errc{})
+      return {};
+    if (extended)
+      for (unsigned j = 0; j < places_ && end > buf && end[-1] == '0'; ++j)
+        --end;
+    if (separator_ != '.')
+      std::replace(buf, end, '.', separator_);
+    text.append(buf, end);
+    if (power) {
+      text += ' ';
+      text += *linear_;
+      if (power == 2)
+        text += "\xc2\xb2";
+      else if (power == 3)
+        text += "\xc2\xb3";
+    } else if (angle) {
+      text += *angular_;
+    }
+  }
+  if (point)
+    text += ')';
+  return text;
+}
+SearchNumericContext::SearchNumericContext(uint32_t world_units,
+                                           uint32_t display_units,
+                                           int32_t decimal_places) {
+  const double scale = linear_ratio(display_units, world_units);
   const double base = 0.5 / std::pow(10.0, static_cast<double>(decimal_places));
   for (size_t i = 0; i < tolerances_.size(); ++i) {
     double t = base * std::pow(scale, static_cast<double>(i));

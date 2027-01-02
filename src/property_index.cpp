@@ -2,6 +2,7 @@
 #include <nwd/attributes.hpp>
 #include <nwd/presenter.hpp>
 #include "schema_property.hpp"
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <limits>
@@ -124,15 +125,77 @@ std::optional<std::string> value_key(const ObjectGraph &g, const Value &v,
   }
   return key;
 }
+// Use an exact ordered map for representatives. The native comparison is
+// directional and not transitive, so it cannot be the map comparator.
+// Within a single floating tag two positive representatives at or above
+// tolerance are separated by more than tolerance. Below it compare is exact.
+struct DecimalRow {
+  double number;
+  PropertyReference source;
+  Id first, count;
+  uint32_t tag;
+  Value value() const {
+    Value v;
+    v.tag = tag;
+    v.number[0] = number;
+    return v;
+  }
+};
+template <class T>
+auto representative(std::map<double, T> &groups, const DecimalRow &row,
+                    const SearchNumericContext &context) {
+  auto it = groups.lower_bound(row.number);
+  const auto v = row.value();
+  auto other = v;
+  if (it != groups.begin()) {
+    const auto prev = std::prev(it);
+    other.number[0] = prev->first;
+    if (context.compare(other, v) == 0)
+      return std::pair{prev, false};
+  }
+  if (it != groups.end()) {
+    other.number[0] = it->first;
+    if (context.compare(v, other) == 0)
+      return std::pair{it, false};
+  }
+  return std::pair{groups.try_emplace(it, row.number), true};
+}
 } // namespace
 struct PropertyLocatorIndex::Impl {
+  std::optional<PropertyDecimalOptions> decimals;
+  std::optional<PropertyDecimalFormat> format;
+  std::optional<SearchNumericContext> numeric;
   struct Values {
     bool ambiguous = false, local_reference = false;
     uint64_t occurrences = 0;
     std::string key;
     std::vector<PropertyReference> records;
   };
+  struct Numbers {
+    std::vector<DecimalRow> rows;
+    std::map<std::pair<std::string, uint64_t>, Values> labels;
+
+    const Values *find(std::string_view text, uint64_t expected,
+                       uint64_t weight = 1) const {
+      std::string label(text);
+      const auto first = labels.lower_bound({label, 0});
+      if (first == labels.end() || first->first.first != text)
+        return nullptr;
+      auto next = std::next(first);
+      if (next == labels.end() || next->first.first != text)
+        return &first->second; // Keep the actual count for mismatch diagnostics.
+      if (expected % weight == 0) {
+        auto exact = labels.find({label, expected / weight});
+        if (exact != labels.end())
+          return &exact->second;
+      }
+      // Several different counts and no matching suffix.
+      static const Values conflict{true, false, 0, {}, {}};
+      return &conflict;
+    }
+  };
   struct PropertyGroup {
+    std::unique_ptr<Numbers> numbers;
     std::vector<PropertyReference> records;
     std::map<std::string, Values, std::less<>> values;
     bool incomplete_labels = false;
@@ -152,6 +215,13 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
                                            PropertyIndexOptions options) {
   auto out = std::make_shared<Impl>();
   out->counted = options.counted_values;
+  if (auto &o = options.decimals) {
+    out->decimals = o;
+    out->format.emplace(*o, options.resources ? &*options.resources : nullptr);
+    if (out->counted)
+      out->numeric.emplace(o->world_units, o->display_units,
+                           static_cast<int32_t>(o->decimal_places));
+  }
   auto resource = [&](std::string_view key) -> std::optional<std::string_view> {
     return options.resources ? options.resources->display(key) : std::nullopt;
   };
@@ -324,6 +394,25 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
       property.records.push_back(source);
       return property;
     };
+    auto queue_decimal = [&](Impl::PropertyGroup &property, const Value &v) {
+      if (!out->numeric || !out->numeric->tolerance(v.tag))
+        return false;
+      if (!std::isfinite(v.number[0])) {
+        property.unsupported_values = true;
+        return true;
+      }
+      // A mixed-dimension field can break the search tree's monotonicity.
+      // Do not infer a cross-unit representative from a tag alone.
+      if (!property.numbers)
+        property.numbers = std::make_unique<Impl::Numbers>();
+      auto &rows = property.numbers->rows;
+      if (!rows.empty() && rows.front().tag != v.tag)
+        property.unsupported_values = true;
+      charge();
+      rows.push_back({v.number[0], property.records.back(), paths.front(),
+                      static_cast<Id>(paths.size()), v.tag});
+      return true;
+    };
     auto add = [&](Impl::PropertyGroup &property, std::optional<std::string> label,
                    std::optional<std::string> key, bool local = false) {
       const auto source = property.records.back();
@@ -398,12 +487,16 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
             std::optional<std::string> label, typed;
             if (schema->format_value)
               label = schema->format_value(m, source, p);
+            else if (queue_decimal(property, detail::schema_numeric_value(p)))
+              return true;
             else if (p.tag == 4)
               label = string_label(p.text.value_or(""));
             else if (p.tag == 3)
               label = booleans[p.value().integer != 0];
             else if (options.integer_values && integer_tag(p.tag))
               label = decimal(detail::schema_numeric_value(p));
+            else if (out->format && p.tag != 12)
+              label = out->format->label(detail::schema_numeric_value(p));
             if (label) {
               if (p.tag == 4)
                 typed = string_key(4, !p.text, p.text.value_or(""));
@@ -450,12 +543,16 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
       std::optional<std::string> label;
       if (options.format_value)
         label = options.format_value(m, source);
+      else if (queue_decimal(property, p.value))
+        continue;
       else if (p.value.tag == 3)
         label = booleans[p.value.integer != 0];
       else if (p.value.tag == 4)
         label = string_label(resolve_string(g, p.value.string));
       else if (options.integer_values && integer_tag(p.value.tag))
         label = decimal(p.value);
+      else if (out->format)
+        label = out->format->label(p.value);
       if (p.value.tag == 8 && options.name_values) {
         const auto target = p.value.reference;
         std::optional<std::string> typed;
@@ -482,6 +579,44 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
       add(property, std::move(label), std::move(key), p.value.tag == 8);
     }
   }
+  if (out->numeric) {
+    for (auto &[category_key, category] : out->categories)
+      for (auto &[property_key, property] : category.properties) {
+        if (!property.numbers || property.unsupported_values)
+          continue;
+        auto &numbers = *property.numbers;
+        // Source graph IDs need not follow hierarchy traversal. Stable ties
+        // preserve vector order, and repeated owners only affect counts.
+        auto before = [](const DecimalRow &a, const DecimalRow &b) {
+          return a.first < b.first;
+        };
+        if (!std::is_sorted(numbers.rows.begin(), numbers.rows.end(), before))
+          std::stable_sort(numbers.rows.begin(), numbers.rows.end(), before);
+        std::map<double, Impl::Values> groups;
+        for (const auto &row : numbers.rows) {
+          auto [pos, fresh] = representative(groups, row, *out->numeric);
+          auto &value = pos->second;
+          if (fresh) {
+            auto label = out->format->label(row.value());
+            if (!label) {
+              property.incomplete_labels = true;
+              break;
+            }
+            charge_bytes(label->size());
+            value.key = std::move(*label);
+          }
+          value.occurrences += row.count;
+          value.records.push_back(row.source);
+        }
+        for (auto &[number, value] : groups) {
+          auto key = std::pair{std::move(value.key), value.occurrences};
+          auto [it, unique] =
+              numbers.labels.try_emplace(std::move(key), std::move(value));
+          if (!unique)
+            it->second.ambiguous = true;
+        }
+      }
+  }
   out->entries = options.max_entries - remaining;
   out->bytes = options.max_label_bytes - remaining_bytes;
   impl_ = std::move(out);
@@ -497,6 +632,7 @@ struct PropertyLocatorIndex::Match {
   // Even when the leaf is absent, a matching prefix may collide with a
   // different category or property of the same display name in another model.
   const Name *category = nullptr, *property = nullptr;
+  const Impl::Numbers *numbers = nullptr;
   const Impl::Values *value = nullptr;
   std::optional<uint32_t> expected;
 };
@@ -570,6 +706,7 @@ PropertyLocatorIndex::lookup(const SelectionLocatorPath &path,
     if (!match.expected)
       return match;
   }
+  match.numbers = property->second.numbers.get();
   auto value = property->second.values.find(label);
   if (value == property->second.values.end())
     return match;
@@ -588,6 +725,17 @@ PropertyLocatorResult
 PropertyLocatorIndex::resolve_named(const SelectionLocatorPath &path,
                                     PropertyLocatorKeys keys) const {
   auto hit = lookup(path, keys);
+  if (hit.numbers) {
+    auto label = std::string_view(path.parts[2]);
+    split_count(label);
+    if (auto value = hit.numbers->find(label, *hit.expected)) {
+      if (value->ambiguous ||
+          hit.result.status != PropertyLocatorStatus::missing)
+        return {PropertyLocatorStatus::ambiguous, {}, {}};
+      hit.result = {PropertyLocatorStatus::resolved, value->records,
+                    value->occurrences};
+    }
+  }
   if (hit.result.occurrences && hit.result.occurrences != hit.expected) {
     hit.result.status = PropertyLocatorStatus::count_mismatch;
     hit.result.records = {};
@@ -602,7 +750,7 @@ PropertyLocatorBatch PropertyLocatorIndex::resolve_across(
 PropertyLocatorBatch PropertyLocatorIndex::resolve_weighted(
     std::span<const PropertyLocatorIndex> indexes,
     std::span<const uint64_t> placements, const SelectionLocatorPath &path,
-    PropertyLocatorKeys keys) {
+    PropertyLocatorKeys keys, uint64_t max_replay_records) {
   using Status = PropertyLocatorStatus;
   detail::require(placements.empty() || placements.size() == indexes.size(),
                   "property placement count size");
@@ -613,6 +761,7 @@ PropertyLocatorBatch PropertyLocatorIndex::resolve_weighted(
   const Name *category = nullptr, *property = nullptr;
   const Impl::Values *value = nullptr, *local = nullptr;
   bool collision = false, unsupported = false, incomplete = false;
+  std::vector<std::pair<size_t, const Impl::Numbers *>> numeric;
   auto compare = [&](const Name *&first, const Name *current) {
     if (first && current && *first != *current)
       collision = true;
@@ -626,6 +775,8 @@ PropertyLocatorBatch PropertyLocatorIndex::resolve_weighted(
         placements.empty() ? 1 : placements[out.sources.size()];
     detail::require(weight != 0, "empty property placement");
     auto hit = index.lookup(path, keys);
+    if (hit.numbers)
+      numeric.emplace_back(out.sources.size(), hit.numbers);
     if (hit.result.occurrences) {
       expected = hit.expected;
       const auto count = *hit.result.occurrences;
@@ -663,6 +814,118 @@ PropertyLocatorBatch PropertyLocatorIndex::resolve_weighted(
     default:
       out.status = hit.result.status;
       break;
+    }
+  }
+  if (!numeric.empty() && !collision && !unsupported && !incomplete) {
+    auto label = std::string_view(path.parts[2]);
+    auto suffix = split_count(label);
+    const auto first = numeric.front().first;
+    const auto &base = *indexes[first].impl_;
+    const auto tag = numeric.front().second->rows.front().tag;
+    auto assign = [&](size_t slot, std::span<const PropertyReference> records,
+                      uint64_t count) {
+      auto &source = out.sources[slot];
+      if (source.status != Status::missing || value || local) {
+        collision = true;
+        return;
+      }
+      source = {Status::resolved, records, count};
+      out.status = Status::resolved;
+      expected = suffix;
+      const uint64_t weight = placements.empty() ? 1 : placements[slot];
+      detail::require(count <= (std::numeric_limits<uint64_t>::max() - total) /
+                                   weight,
+                      "property occurrence overflow");
+      total += weight * count;
+    };
+    if (numeric.size() == 1) {
+      const auto weight = placements.empty() ? 1 : placements[first];
+      if (auto found = numeric.front().second->find(label, *suffix, weight)) {
+        if (found->ambiguous)
+          collision = true;
+        else
+          assign(first, found->records, found->occurrences);
+      }
+    } else {
+      // A local group can split when an earlier model supplies a different
+      // representative. Replay the original rows, never the local totals.
+      // Group zero represents a different label. Store candidate rows
+      // sparsely so colliding labels never allocate a models x groups table.
+      std::map<double, size_t> groups;
+      std::vector<uint64_t> totals(1);
+      struct Candidate {
+        size_t slot, group;
+        const DecimalRow *row;
+      };
+      std::vector<Candidate> candidates;
+      for (const auto &[slot, numbers] : numeric) {
+        const auto &impl = *indexes[slot].impl_;
+        if (impl.decimals != base.decimals || numbers->rows.front().tag != tag) {
+          unsupported = true;
+          break;
+        }
+        detail::require(numbers->rows.size() <=
+                            max_replay_records - out.replayed_records,
+                        "property decimal replay limit");
+        out.replayed_records += numbers->rows.size();
+        const auto weight = placements.empty() ? 1 : placements[slot];
+        if (slot != first) {
+          auto probe = numbers->rows.front().value();
+          if (impl.format->label(probe) != base.format->label(probe)) {
+            incomplete = true;
+            break;
+          }
+        }
+        for (const auto &row : numbers->rows) {
+          auto [pos, fresh] = representative(groups, row, *base.numeric);
+          if (fresh) {
+            auto text = impl.format->label(row.value());
+            if (!text) {
+              incomplete = true;
+              break;
+            }
+            if (*text == label) {
+              pos->second = totals.size();
+              totals.push_back(0);
+            }
+          }
+          if (auto id = pos->second) {
+            auto &sum = totals[id];
+            detail::require(row.count <= (UINT64_MAX - sum) / weight,
+                            "property occurrence overflow");
+            sum += row.count * weight;
+            candidates.push_back({slot, id, &row});
+          }
+        }
+        if (incomplete)
+          break;
+      }
+      size_t target = 0;
+      for (size_t id = 1; id < totals.size(); ++id) {
+        if (totals.size() == 2 || totals[id] == *suffix) {
+          if (target)
+            collision = true;
+          target = id;
+        }
+      }
+      if (!target && totals.size() > 2)
+        collision = true;
+      if (target && !collision && !incomplete && !unsupported) {
+        auto rows =
+            std::make_shared<std::vector<std::vector<PropertyReference>>>(
+                indexes.size());
+        std::vector<uint64_t> counts(indexes.size());
+        for (auto &[slot, id, row] : candidates) {
+          if (id == target) {
+            (*rows)[slot].push_back(row->source);
+            counts[slot] += row->count;
+          }
+        }
+        for (size_t slot = 0; slot < counts.size(); ++slot)
+          if (counts[slot])
+            assign(slot, (*rows)[slot], counts[slot]);
+        out.regrouped = std::move(rows);
+      }
     }
   }
   if (collision)

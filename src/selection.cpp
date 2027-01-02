@@ -675,7 +675,8 @@ struct MembershipReader {
                                       const SelectionLocatorPath &path) {
     work(sources.slots.size());
     auto batch = PropertyLocatorIndex::resolve_weighted(
-        sources.indexes, sources.placements, path);
+        sources.indexes, sources.placements, path, {}, limits.max_work);
+    work(batch.replayed_records);
     for (const auto &[where, slot] : sources.slots) {
       record(stats.property_scopes.size());
       const auto &local = batch.sources[slot];

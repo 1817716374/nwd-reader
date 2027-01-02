@@ -4372,6 +4372,43 @@ To reproduce the 2026/2027 numeric rules, pass world linear units, display linea
 
 Both `search_value_match` and `NodeQuery` use `SearchValueOptions::modern_numeric`. Floating equality, inequality and ordering use the candidate property's tolerance. Candidates below that threshold, including negatives, compare exactly. Other finite values compare equal within the inclusive absolute tolerance. This is directional. Do not use it to sort or merge properties. Integers require matching tags and compare exactly. The default retains exact equality and requires an explicit policy for numeric ordering. A custom `compare_numeric` takes precedence only for the four ordering operators.
 
+## 数值属性的显示与分组 / Numeric property labels and grouping
+
+```cpp
+#include <nwd/search.hpp>
+
+nwd::SelectionSearchOptions decimal_search() {
+    nwd::SelectionSearchOptions options;
+    auto &tree = options.property_tree.emplace();
+    tree.counted_values = true;
+    // Input in metres and radians, display in millimetres and degrees.
+    tree.decimals = nwd::PropertyDecimalOptions{0, 2, 2, 1, 0, '.'};
+    options.query.values.modern_numeric.emplace(0, 2, 2);
+    return options;
+}
+
+std::optional<std::string> display_value(const nwd::Value &value) {
+    static const nwd::PropertyDecimalFormat format({0, 2, 2, 1, 0, '.'});
+    return format.label(value);
+}
+```
+
+按顺序提供输入长度单位、显示长度单位、小数位数（0–15）、输入和显示角度单位（0 度、1 弧度）及小数分隔符（`.` 或 `,`）。参数来自实际使用的应用设置。上例将 1.25 米显示为 `1250.00 mm`。查询条件的 `modern_numeric` 和属性索引的 `decimals` 独立设置。
+
+Supply the input and display linear unit IDs, decimal places (0–15), input and display angle units (0 degrees, 1 radians) and decimal separator (`.` or `,`) in that order. Use the actual application settings. The example displays 1.25 metres as `1250.00 mm`. Configure `modern_numeric` for search conditions and `decimals` for the property index independently.
+
+`PropertyDecimalFormat::label` 返回不含次数的普通数值、长度、角度、面积、体积和三维点标签。可将资源表指针作为构造器第二个参数，替换单位缩写。极小值可增加小数位。英制组合、分数和度分秒格式需自行提供标签。自定义格式化回调保留精确值分组。
+
+`PropertyDecimalFormat::label` returns the base label for numbers, lengths, angles, areas, volumes and XYZ points. Pass a resource table pointer as the second constructor argument to override unit abbreviations. Small magnitudes can use extra decimal places. Supply custom labels for compound imperial units, fractions or degrees/minutes/seconds. Custom formatters retain exact grouping.
+
+计数模式按首次所属路径和字段顺序处理同类型浮点标量，先按容差选择代表值，再格式化。低于容差的值精确比较。三维点按完整坐标区分。相同显示文本可用次数区分，文本和次数均相同则返回 `ambiguous`。同一字段内混合多种浮点标签或包含非有限标量时返回 `unsupported_value`。
+
+Counted locators process same-tag floating scalars in first-owner path and field order. They select a representative using the tolerance before formatting. Values below the threshold compare exactly. XYZ points retain all three coordinates. Counts can distinguish identical labels. Matching both label and count for multiple groups yields `ambiguous`. Mixed floating tags in one field or nonfinite scalars yield `unsupported_value`.
+
+跨模型使用相同的单位和精度设置，并按预期遍历顺序传入索引。多模型浮点字段会按该顺序重新分组，重复放置仅增加权重。`resolve_weighted` 可通过最后一个参数限制重放记录数。读取返回的记录视图期间需保留索引和 `PropertyLocatorBatch`，并先检查整体状态。
+
+Use consistent units and precision across models. Pass indexes in traversal order. For a floating field spanning models, the batch replays the field in that order. Repeated placements only increase the weight. The last argument to `resolve_weighted` limits replayed records. Check the combined status and keep both the indexes and the `PropertyLocatorBatch` alive while using record views.
+
 ## 属性值计数 / Counted property values
 
 当定位路径的末级使用 `值 [次数]` 格式时，显式启用 `counted_values`。默认按原文匹配，保留值本身的方括号。每条路径按挂接顺序取每个完整类别名的首个已索引属性，再统计其中所有匹配字段。共享属性的多个路径和项目中的重复放置分别计入。选择成员仍按放置和路径去重。
