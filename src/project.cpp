@@ -5,6 +5,7 @@
 #include "nwd/fbx.hpp"
 #include "nwd/rfa.hpp"
 #include "studio_points.hpp"
+#include "studio_archive.hpp"
 #include "dwfx_cache.hpp"
 #include "matrix4.hpp"
 #include <nwd/fragment_sources.hpp>
@@ -525,6 +526,7 @@ class Loader {
   ProjectOptions options;
   Project out;
   detail::DwfxCache dwfx_cache;
+  detail::studio_archive::Cache studio_cache;
   struct CachedFile {
     Id first = none;
     std::string default_context;
@@ -3551,6 +3553,8 @@ class Loader {
       require(masks.empty() || masks.size() == paths.size(),
               "inline clash mask count");
       Mapping mapping(paths.size());
+      const auto first_studio = out.studio_bindings.size();
+      std::vector<const std::optional<uint32_t> *> studio_keys;
       if (!empty_root && !paths.empty()) {
         require(leaves.size() <= options.reader.max_objects - root_visits,
                 "NWF path root expansion limit");
@@ -3669,20 +3673,42 @@ class Loader {
           const auto [node, path] = found.front();
           require(out.studio_bindings.size() < options.reader.max_objects,
                   "3DS binding limit");
+          const auto &studio = *out.sources[out.nodes[node].source].studio;
+          const auto *key =
+              p.fragment_checksums.size() == 1 && p.fragment_checksums.front()
+                  ? studio_cache.request(studio, model(node), path)
+                  : nullptr;
+          studio_keys.push_back(key);
           out.studio_bindings.push_back({owner, static_cast<Id>(i), node, path,
-                                         p.fragment_checksums.empty(),
-                                         options.accept_studio_bounds});
-          if (!options.accept_studio_bounds) {
-            missing("3DS candidate without native fragment checksum for NWF path " +
-                    std::to_string(i));
-            continue;
-          }
+                                         p.fragment_checksums.empty(), false,
+                                         {}, false});
+          continue;
         }
         if (found.size() == 1)
           mapping[i] = std::move(found);
         else
           missing("NWF path " + std::to_string(i) + " " + p.name + ": " +
                   (found.empty() ? "unmatched" : "ambiguous"));
+      }
+      // Converted Mesh paths are leaves. Replay each shared part once,
+      // then publish the occurrence-specific matches in saved path order.
+      studio_cache.run(options.reader);
+      for (size_t i = 0; i < studio_keys.size(); ++i) {
+        auto &b = out.studio_bindings[first_studio + i];
+        if (studio_keys[i]) {
+          b.replayed_checksum = *studio_keys[i];
+          b.checksum_match = b.replayed_checksum &&
+                             *b.replayed_checksum ==
+                                 paths[b.link].fragment_checksums.front();
+        }
+        b.accepted = b.checksum_match || options.accept_studio_bounds;
+        if (b.accepted)
+          mapping[b.link].emplace_back(b.node, b.path);
+        else
+          missing((b.replayed_checksum
+                       ? "3DS replay checksum differs for NWF path "
+                       : "3DS candidate without native fragment checksum for NWF path ") +
+                  std::to_string(b.link));
       }
       return mapping;
     };

@@ -935,11 +935,15 @@ For an NWF cloud reference, `loaded` means the index is readable. For an `lcldrc
 
 `load_project()` 支持由 `lcodp3ds0` 引用、保存了单位与变换覆盖并带关键帧层级的 3DS 文件。通过 `ProjectSource::scene` 读取共享三角网格、实例、材质和 UV，通过 `project_world_matrix()` 取每次引用的米制变换。包含 [nwd/studio.hpp](include/nwd/studio.hpp) 后，可从 `ProjectSource::studio` 读取原始节点编号、材质分组、面标志、平滑组、纹理通道、相机和关键帧。场景使用第一组关键帧。名称保留源文件的字节编码，3DS 光源目前只统计数量。
 
-对内部版本 72 的工程，设置 `options.reader.products = true` 可检查保存的选择器。3DS 文件没有对应的原生片段校验值，默认将唯一的结构和包围盒候选列在 `Project::studio_bindings` 中，保留未解析状态。若接受这种匹配，可在加载前设置 `options.accept_studio_bounds = true`。此时 `accepted` 表示按该策略选用，不能证明几何完全相同。空网格按空边界和空片段列表另行核对。NWD/NWC 的校验规则保持不变。
+设置 `options.reader.products = true` 可读取保存的选择器。对内部版本 72 的工程，`Project::studio_bindings` 按层级、同级序号、类别、名称和变换后的局部包围盒列出唯一候选，每个边界分量的容差为 0.005 个工程单位。空分组须同时有空包围盒和空片段列表。
+
+默认还要求 3DS 网格的单片段校验值与保存值完全一致。`replayed_checksum` 提供可重算的值，`checksum_match` 表示校验是否命中，`accepted` 表示是否采用该路径。当前支持最多 512 个面的分组，每条三角带含一个或两个三角形。转换方式的差异可能导致校验不符，校验一致也无法证明内容完全相同。设置 `options.accept_studio_bounds = true` 将额外接受校验缺失或不符的结构候选，包括空分组。NWD/NWC 校验规则保持不变。
 
 `load_project()` reads 3DS mesh references from `lcodp3ds0` with saved unit and transform overrides and a keyframe hierarchy. Use `ProjectSource::scene` for shared triangles, occurrences, materials and UVs. Use `project_world_matrix()` for metric placement. Include [nwd/studio.hpp](include/nwd/studio.hpp) to inspect `ProjectSource::studio` for node IDs, face groups, smoothing masks, texture channels, cameras and keys. `strip_faces` and `palette_vertices` map geometry slots back to source IDs. The scene uses the first keys. Names retain their original bytes. Only the count of 3DS lights is available.
 
-Set `options.reader.products = true` to load saved selectors. For wire version 72, `Project::studio_bindings` lists unique candidates by hierarchy, sibling slot, class, name and transformed local bounds (0.005 project units per component). Empty meshes require the empty box and no stored fragments. The default leaves these assignments unresolved because native fragment checksums are unavailable. Set `options.accept_studio_bounds = true` before loading to apply the candidates. Even an accepted match cannot distinguish different meshes with identical structure and bounds. This option does not change NWD/NWC checksum validation.
+Set `options.reader.products = true` to read saved selectors. For wire version 72, `Project::studio_bindings` lists unique matches by hierarchy, sibling slot, class, name and transformed local bounds (0.005 project units per component). Empty groups require the empty box and no saved fragments.
+
+By default, a 3DS mesh binding also requires an exact match with the saved single-fragment checksum. `replayed_checksum` holds the reconstructed value when available. `checksum_match` records the comparison and `accepted` indicates whether the path was used. Replay covers short strips of one or two triangles in groups of up to 512 faces. A difference can reflect conversion details. A match cannot prove identical content. Setting `options.accept_studio_bounds = true` also accepts structural candidates with missing or differing checksums, including empty groups. NWD/NWC validation is unchanged.
 
 **材质、贴图和实例 / Materials, maps and occurrences**
 
@@ -2266,9 +2270,9 @@ void inspect_bindings(const nwd::Project &project) {
 
 `PresenterData::selectors_decoded` indicates that the outer payload and selector lists were consumed. An inner archive may remain partial. Check `ProductBlock::status`, `LightWorksArchive::complete` and the target status independently.
 
-对旧版 3DS 工程，`index.candidates(row)` 可按选择器中的原始位置返回候选。用 `project.studio_bindings.at(candidate.binding)` 查看工程引用和模型路径。结构和包围盒匹配缺少原生片段校验值，默认仅报告候选。多个条目可能指向不同路径，请勿仅取第一项。
+对旧版 3DS 工程，`index.candidates(row)` 可按选择器中的原始位置返回候选。用 `project.studio_bindings.at(candidate.binding)` 查看工程引用和模型路径。通过 `checksum_match` 检查单条路径的校验结果，通过 `row.target.status` 判断整个选择器是否已解析。多个条目可能指向不同路径，请勿仅取第一项。
 
-For legacy 3DS projects, `index.candidates(row)` preserves candidate slots from the saved selector. Look up `project.studio_bindings.at(candidate.binding)` for the occurrence and model path. A hierarchy and bounds match lacks native fragment checksum verification. Candidates are advisory by default. Several entries may refer to different paths.
+For legacy 3DS projects, `index.candidates(row)` preserves candidate slots from the saved selector. Look up `project.studio_bindings.at(candidate.binding)` for the occurrence and model path. Check `checksum_match` on each path and `row.target.status` for the complete selector. Several entries may refer to different paths.
 
 **顶点颜色和几何记录 / Vertex colors and geometry records**
 

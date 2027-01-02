@@ -5665,9 +5665,8 @@ struct ProjectOptions {
   uint64_t max_external_rcs_voxels = 1000000;
   // Allow matching NWC snapshots of loader inputs. Explicit remaps win.
   bool use_nwc_companions = true;
-  // Apply v72 NWF selectors to converted 3DS meshes on a unique structural
-  // and bounds match. Native fragment checksums cannot be verified there.
-  // Candidates are exposed in Project::studio_bindings even when disabled.
+  // Also accept unique v72 3DS hierarchy and bounds matches without a
+  // matching fragment checksum. See StudioBinding for per-path evidence.
   bool accept_studio_bounds = false;
   NwfAppearanceRecovery appearance_recovery = NwfAppearanceRecovery::disabled;
   // Diagnostic projection only. Does not apply matches to project bindings.
@@ -6125,7 +6124,11 @@ struct StudioBinding {
   Id owner = none, link = none; // NWF occurrence and its PathMap ID
   Id node = none, path = none;  // model occurrence and Model.paths ID
   bool empty_mesh = false;
-  bool accepted = false; // structural match only, never a checksum assertion
+  bool accepted = false; // checksum match or explicit bounds fallback
+  // Single-fragment v72 archive reconstructed from source mesh data.
+  // Absence means unsupported. A differing value does not prove a change.
+  std::optional<uint32_t> replayed_checksum;
+  bool checksum_match = false;
 };
 struct DwfxSheet; // nwd/dwfx.hpp
 struct DwfxSelector {
