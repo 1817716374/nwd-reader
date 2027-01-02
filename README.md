@@ -2511,6 +2511,30 @@ void inspect_materials(const nwd::Project &project, nwd::Id model_node) {
 
 `exact(node, path, node_scope)` returns indices into `bindings().assignments()`, including overridden and null records. File indices refer to the project's `presenter_resources` and `inline_presenter_resources`, respectively. Results borrow the index. Only `unassigned` indicates that no saved user material was found. Inspect the raw records for diagnostic states. The lookup follows the 2013 dictionary rules. Inline model attributes, appearance overrides, texture coordinates and final rendering are separate.
 
+**纹理空间和顶点通道 / Texture space and vertex channels**
+
+`PresenterTextureIndex` 可直接从工程构建，也可以复用 `PresenterMaterialIndex` 的绑定表。按 2013 版规则，`resolve(node, path)` 只查当前共享节点的纹理空间，路径键仍可用 `exact` 查看。没有显式映射时，读取该节点首次出现的路径子树。每个片段都有 UV 时推断为 `explicit_uv`，有片段明确缺少 UV 时推断为 `box`。空子树也会得到前者，需检查 `fragments`。旧版关联不完整或缺少必要的几何信息时检查 `status`。
+
+Build `PresenterTextureIndex` from a project or share the bindings of a `PresenterMaterialIndex`. Under the 2013 rules, `resolve(node, path)` checks only the shared node's texture space. Path keys remain available via `exact`. The fallback examines the subtree of the node's first occurrence. It infers `explicit_uv` when every fragment has UVs and `box` when any fragment lacks them. Check `fragments` because an empty subtree also yields `explicit_uv`. Check `status` when legacy associations or geometry data are incomplete.
+
+```cpp
+void inspect_texture(const nwd::PresenterTextureIndex &textures,
+                     nwd::Id model_node, nwd::Id instance) {
+  const auto fragment = textures.fragment(model_node, instance);
+  if (fragment.has_uv.has_value())
+    std::cout << "UV " << *fragment.has_uv << '\n';
+  const auto sources = textures.parameters(model_node, fragment.path);
+  if (sources.saved && sources.saved->origin && !sources.saved->conflict)
+    std::cout << "Origin X " << sources.saved->origin->at(0) << '\n';
+  for (const auto &attr : sources.attributes)
+    std::cout << attr.slot << ' ' << attr.attribute.object << '\n';
+}
+```
+
+`fragment` 逐实例区分保存的投影、自带 UV 和局部自动轴向映射。可用 `presenter_vertex_properties(model, geometry)` 读取法线、颜色和 UV 的位掩码及已知位。`parameters` 按需分别返回产品绑定与类型 98 的内联参数，保留源单位及方向。检查 `incomplete`、`conflict` 与可选字段。映射编号 4 的语义尚未确认。这里的映射与 NWF SceneSet 的 `TextureMapping` 分开处理。
+
+`fragment` distinguishes saved projections, vertex UVs and local automatic axes per instance. Use `presenter_vertex_properties(model, geometry)` for the normal, colour and UV mask and its known bits. On demand, `parameters` returns binding and inline type 98 arguments separately, in their original units and directions. Inspect `incomplete`, `conflict` and each optional field. Mapping 4 remains unidentified. NWF SceneSet `TextureMapping` uses a separate enumeration.
+
 `PresenterData::selectors_decoded` 只表示外层记录和选择表已读完。内部归档可能仍为部分解析。检查 `ProductBlock::status`、`LightWorksArchive::complete` 和目标状态，分别判断记录、归档和关联是否完整。
 
 `PresenterData::selectors_decoded` indicates that the outer payload and selector lists were consumed. An inner archive may remain partial. Check `ProductBlock::status`, `LightWorksArchive::complete` and the target status independently.

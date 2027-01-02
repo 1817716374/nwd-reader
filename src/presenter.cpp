@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "inline_instances.hpp"
 #include <nwd/presenter.hpp>
 #include <map>
 #include <tuple>
@@ -632,11 +633,11 @@ PresenterImageIndex::candidates(const PresenterImageUse &use) const {
       .subspan(use.first_candidate, use.candidate_count);
 }
 
-struct PresenterMaterialIndex::Impl {
+namespace detail {
+struct PresenterDictionary {
   using Status = PresenterMaterialStatus;
-  using Match = PresenterMaterialMatch;
   using Key = std::tuple<Id, bool, Id, Id>; // occurrence, scope, graph, path/object
-  using Origin = std::tuple<Id, Id, Id>; // source, block, material
+  using Origin = std::tuple<Id, Id, Id>; // source, block, material/texture slot
   struct Files {
     std::vector<Id> external, inlined;
   };
@@ -651,7 +652,8 @@ struct PresenterMaterialIndex::Impl {
     Status status = Status::unassigned;
   };
   const Project &project;
-  PresenterBindingIndex bindings;
+  std::shared_ptr<const PresenterBindingIndex> shared;
+  const PresenterBindingIndex &bindings;
   std::vector<Occurrence> occurrences;
   std::map<Key, std::vector<Id>> entries;
   std::map<Origin, Files> resources;
@@ -659,7 +661,7 @@ struct PresenterMaterialIndex::Impl {
   // Check only the active namespace. Archive decoding can be partial while
   // both selector tables are complete and safe to use.
   using Directory = std::map<std::string_view, Context>;
-  static Directory directory(const ProjectSource &s) {
+  static Directory directory(const ProjectSource &s, bool texture) {
     Directory result;
     if (!s.products && !s.scene)
       return result;
@@ -689,21 +691,29 @@ struct PresenterMaterialIndex::Impl {
           (s.scene && (p->implicit_node_map || p->model >= s.scene->models.size() ||
                        s.scene->models[p->model].name != prefix)))
         continue;
-      c.expected = p->material_bindings.size();
+      c.expected = texture ? p->texture_bindings.size()
+                           : p->material_bindings.size();
       c.status = p->enabled.value_or(true) ? Status::unassigned
                                          : Status::disabled_context;
     }
     return result;
   }
-  Impl(const Project &p, uint64_t rows, uint64_t candidates, uint64_t files)
-      : project(p), bindings(p, rows, candidates), occurrences(p.nodes.size()) {
+  PresenterDictionary(const Project &p,
+                      std::shared_ptr<const PresenterBindingIndex> index,
+                      bool texture, uint64_t files)
+      : project(p), shared(std::move(index)), bindings(*shared),
+        occurrences(p.nodes.size()) {
+    const auto kind = texture ? ProductBindingKind::presenter_texture
+                              : ProductBindingKind::presenter_material;
+    const auto owner_kind = texture ? PresenterResourceOwnerKind::texture_binding
+                                    : PresenterResourceOwnerKind::material;
     using detail::require;
     const auto all = bindings.assignments();
-    require(all.size() < none, "Presenter material index limit");
+    require(all.size() < none, "Presenter dictionary index limit");
     std::vector<Directory> directories;
     directories.reserve(p.sources.size());
     for (const auto &s : p.sources)
-      directories.push_back(directory(s));
+      directories.push_back(directory(s, texture));
     std::vector<Context> contexts(p.nodes.size());
     std::vector<Id> stack;
     for (Id i = 0; i < p.nodes.size(); ++i) {
@@ -738,7 +748,7 @@ struct PresenterMaterialIndex::Impl {
     for (Id i = 0; i < all.size(); ++i) {
       const auto &a = all[i];
       const auto &b = a.target;
-      if (b.kind != ProductBindingKind::presenter_material)
+      if (b.kind != kind)
         continue;
       auto &c = contexts[b.owner];
       if (c.status == Status::ambiguous)
@@ -751,6 +761,8 @@ struct PresenterMaterialIndex::Impl {
       if (b.status == ProductBindingStatus::empty ||
           b.status == ProductBindingStatus::native_cloud ||
           b.status == ProductBindingStatus::native_rfa)
+        continue;
+      if (texture && !b.node_scope && b.status != ProductBindingStatus::resolved)
         continue;
       if (b.status != ProductBindingStatus::resolved) {
         c.status = Status::incomplete;
@@ -792,10 +804,9 @@ struct PresenterMaterialIndex::Impl {
       require(refs.size() < none, "Presenter resource index limit");
       for (Id i = 0; i < refs.size(); ++i) {
         const auto &r = refs[i];
-        if (r.owner_kind != PresenterResourceOwnerKind::material ||
-            r.block == none || r.entity == none)
+        if (r.owner_kind != owner_kind || r.block == none || r.entity == none)
           continue;
-        require(files > 0, "Presenter material file limit");
+        require(files > 0, "Presenter dictionary file limit");
         --files;
         (resources[{r.source, r.block, r.entity}].*field).push_back(i);
       }
@@ -823,6 +834,23 @@ struct PresenterMaterialIndex::Impl {
       return {};
     return it->second;
   }
+  PresenterMaterialFiles lookup_files(const PresenterAssignment &a, Id id) const {
+    if (id != none) {
+      auto it = resources.find({a.source, a.target.block, id});
+      if (it != resources.end())
+        return {it->second.external, it->second.inlined};
+    }
+    return {};
+  }
+};
+} // namespace detail
+
+struct PresenterMaterialIndex::Impl : detail::PresenterDictionary {
+  using Match = PresenterMaterialMatch;
+  Impl(const Project &p, uint64_t rows, uint64_t candidates, uint64_t files)
+      : PresenterDictionary(p, std::make_shared<PresenterBindingIndex>(
+                                    p, rows, candidates),
+                            false, files) {}
   Match level(Id node, Id path, Match inherited = {}) const {
     for (bool shared : {false, true}) {
       auto list = exact(node, path, shared);
@@ -904,11 +932,476 @@ PresenterMaterialIndex::paths(Id node, uint64_t max_paths) const {
 }
 PresenterMaterialFiles
 PresenterMaterialIndex::files(const PresenterAssignment &a) const noexcept {
-  if (a.target.kind == ProductBindingKind::presenter_material && a.material != none) {
-    auto it = impl_->resources.find({a.source, a.target.block, a.material});
-    if (it != impl_->resources.end())
-      return {it->second.external, it->second.inlined};
-  }
+  if (a.target.kind == ProductBindingKind::presenter_material)
+    return impl_->lookup_files(a, a.material);
   return {};
+}
+
+namespace {
+using Props = PresenterVertexProperties;
+void texture_work(uint64_t &budget, size_t n = 1) {
+  detail::require(n <= budget, "Presenter texture work limit");
+  budget -= n;
+}
+Props vertex_properties(const Model &m, const Geometry &g, uint64_t &budget) {
+  constexpr auto all = Props::normal | Props::colour | Props::uv;
+  const Geometry *geometry = &g;
+  GeometryObjectView child;
+  if (g.type == 101) {
+    if (!g.billboard)
+      return {};
+    child = billboard_child(m, g);
+    size_t depth = 1;
+    while (child.special && child.special->type == 101) {
+      texture_work(budget);
+      detail::require(depth++ <= child.graph->objects.size(),
+                      "cyclic Presenter billboard");
+      child = billboard_child(child);
+    }
+    if (child.primitive) {
+      uint32_t mask = child.attributes[0] ? Props::uv : 0;
+      if (child.attributes[1])
+        mask |= Props::normal;
+      if (child.attributes[2])
+        mask |= Props::colour;
+      return {mask, all};
+    }
+    if (!child.special)
+      return {0, all};
+    geometry = child.special;
+  }
+  switch (geometry->type) {
+  case 94:
+  case 95:
+  case 96: {
+    uint32_t mask = 0;
+    texture_work(budget, geometry->attributes.size());
+    for (const auto &a : geometry->attributes) {
+      if (a.type == 61)
+        mask |= Props::uv;
+      else if (a.type == 59 || a.type == 100)
+        mask |= Props::normal;
+      else if (a.type >= 56 && a.type <= 58)
+        mask |= Props::colour;
+      else
+        return {};
+    }
+    return {mask, all};
+  }
+  case 103: {
+    auto style = child.special ? resolve_graph_text_style(m, child)
+                               : resolve_text_style(m, g);
+    if (style.status == TextStyleStatus::null_style)
+      return {0, all};
+    if (style.status == TextStyleStatus::resolved) {
+      const auto &words = style.graph->objects[style.object].integers;
+      if (words.size() >= 4)
+        return {words[3] == 0 ? Props::normal : 0, all};
+    }
+    return {0, Props::colour | Props::uv};
+  }
+  case 104:
+  case 105:
+    return {Props::normal, all};
+  case 181:
+    if (geometry->external && geometry->external->payload_decoded)
+      return {geometry->external->flags & all, all};
+    return {};
+  default:
+    return {};
+  }
+}
+} // namespace
+
+PresenterVertexProperties presenter_vertex_properties(const Model &m,
+                                                       const Geometry &g) {
+  uint64_t unlimited = ~uint64_t{};
+  return vertex_properties(m, g, unlimited);
+}
+
+struct PresenterTextureIndex::Impl : detail::PresenterDictionary {
+  using Result = PresenterTextureStatus;
+  enum class UV : uint8_t { all, unknown, missing };
+  struct Summary {
+    Id first = none, count = 0;
+    UV uv = UV::all;
+    void add(UV other, Id n) {
+      count += n;
+      uv = std::max(uv, other);
+    }
+  };
+  struct Table {
+    std::vector<Summary> paths;
+    std::vector<Props> geometry;
+  };
+  std::map<const Model *, Table> tables;
+  std::vector<const Table *> by_node;
+
+  // The dictionary is keyed by shared node. The fallback uses its first
+  // path's subtree, not the union of all instances of that node.
+  static Table summarize(const Model &m, uint64_t &work) {
+    using detail::require;
+    require(m.paths.size() < none && m.instances.size() < none &&
+                m.geometries.size() < none,
+            "Presenter texture model limit");
+    texture_work(work, m.paths.size());
+    texture_work(work, m.instances.size());
+    texture_work(work, m.geometries.size());
+    Table table;
+    auto &result = table.paths;
+    result.resize(m.paths.size());
+    if (result.empty())
+      return table;
+    std::vector<Id> first;
+    require(m.hierarchy_graph < m.graphs.size() || result.size() == 1,
+            "Presenter texture hierarchy");
+    if (result.size() > 1) {
+      auto n = m.graphs[m.hierarchy_graph].objects.size();
+      texture_work(work, n);
+      first.resize(n, none);
+    }
+    bool complete = !m.inline_partition && !m.inline_projection;
+    if (m.inline_projection && m.inline_partition) {
+      texture_work(work, m.inline_projection->instances.size());
+      complete = detail::validate_inline_instances(m) == 0;
+    }
+    if (m.legacy_fragments) {
+      const auto &legacy = *m.legacy_fragments;
+      complete &= legacy.hierarchy_loaded &&
+                  legacy.instance_ordinals.size() == m.instances.size();
+      for (size_t i = 0; complete && i < m.instances.size(); ++i) {
+        Id ordinal = legacy.instance_ordinals[i];
+        require(ordinal < legacy.ordinals.size(), "Presenter fragment ordinal");
+        const auto &entry = legacy.ordinals[ordinal];
+        complete = entry.count == 1 && entry.offset < legacy.path_candidates.size() &&
+                   legacy.path_candidates[entry.offset] == m.instances[i].path;
+      }
+    }
+    for (Id i = 0; i < result.size(); ++i) {
+      auto &r = result[i];
+      r.first = i;
+      if (!i)
+        continue;
+      const auto &path = m.paths[i];
+      require(path.parent < i && path.object < first.size(),
+              "Presenter texture path");
+      auto &id = first[path.object];
+      if (id == none)
+        id = i;
+      r.first = id;
+    }
+    // Geometry is shared even when paths, fragment slots or references repeat.
+    auto &cache = table.geometry;
+    cache.resize(m.geometries.size());
+    std::vector<bool> visited(cache.size());
+    for (const auto &instance : m.instances) {
+      require(instance.path < result.size(), "Presenter texture fragment path");
+      UV value = UV::missing;
+      if (instance.geometry_reference != none) {
+        require(instance.geometry_reference < m.geometry_references.size(),
+                "Presenter texture geometry reference");
+        Id id = m.geometry_references[instance.geometry_reference].geometry;
+        if (id != none) {
+          require(id < cache.size(), "Presenter texture geometry");
+          if (!visited[id]) {
+            cache[id] = vertex_properties(m, m.geometries[id], work);
+            visited[id] = true;
+          }
+          const auto props = cache[id];
+          value = !(props.known & Props::uv) ? UV::unknown
+                  : props.mask & Props::uv   ? UV::all
+                                            : UV::missing;
+        }
+      }
+      result[instance.path].add(value, 1);
+    }
+    for (size_t i = result.size(); i-- > 1;) {
+      auto &parent = result[m.paths[i].parent];
+      parent.add(result[i].uv, result[i].count);
+    }
+    // A legacy projection can omit paths or attach an ordinal to multiple
+    // candidates. Its fragment coverage cannot establish this fallback.
+    if (!complete)
+      for (auto &r : result)
+        r.uv = UV::unknown;
+    return table;
+  }
+  Impl(const Project &project, std::shared_ptr<const PresenterBindingIndex> index,
+       uint64_t work, uint64_t files)
+      : PresenterDictionary(project, std::move(index), true, files),
+        by_node(occurrences.size()) {
+    for (Id i = 0; i < occurrences.size(); ++i) {
+      auto model = occurrences[i].model;
+      if (!model)
+        continue;
+      auto [it, fresh] = tables.try_emplace(model);
+      if (fresh)
+        it->second = summarize(*model, work);
+      by_node[i] = &it->second;
+    }
+  }
+  PresenterTextureMatch resolve(Id node, Id path) const {
+    detail::require(node < by_node.size() && by_node[node] &&
+                        path < by_node[node]->paths.size(),
+                    "Presenter texture model path");
+    const auto &table = by_node[node]->paths;
+    PresenterTextureMatch out;
+    out.first_path = table[path].first;
+    const auto &r = table[out.first_path];
+    out.fragments = r.count;
+    switch (occurrences[node].status) {
+    case Status::ambiguous:
+      out.status = Result::ambiguous;
+      return out;
+    case Status::disabled_context:
+      out.status = Result::disabled_context;
+      return out;
+    case Status::unassigned:
+      break;
+    default:
+      return out;
+    }
+    auto list = exact(node, path, true);
+    if (!list.empty()) {
+      const auto &a = bindings.assignments()[list.front()];
+      const auto &block = project.sources[a.source].products->blocks[a.target.block];
+      auto &b = std::get<PresenterData>(block.value).texture_bindings[a.target.record];
+      out.assignment = &a;
+      out.binding = &b;
+      if (b.mapping <= static_cast<uint32_t>(PresenterMapping::explicit_uv))
+        out.mapping = static_cast<PresenterMapping>(b.mapping);
+      out.status = !out.mapping || *out.mapping == PresenterMapping::unknown_4
+                       ? Result::unknown_mapping
+                       : Result::bound;
+    } else if (r.uv != UV::unknown) {
+      out.mapping = r.uv == UV::all ? PresenterMapping::explicit_uv
+                                    : PresenterMapping::box;
+      out.status = Result::inferred;
+    }
+    return out;
+  }
+};
+PresenterTextureIndex::PresenterTextureIndex(const Project &p, uint64_t work,
+                                             uint64_t rows, uint64_t candidates,
+                                             uint64_t files)
+    : impl_(std::make_shared<Impl>(
+          p, std::make_shared<PresenterBindingIndex>(p, rows, candidates), work,
+          files)) {}
+PresenterTextureIndex::PresenterTextureIndex(const PresenterMaterialIndex &m,
+                                             uint64_t work, uint64_t files)
+    : impl_(std::make_shared<Impl>(m.impl_->project, m.impl_->shared, work,
+                                   files)) {}
+const PresenterBindingIndex &PresenterTextureIndex::bindings() const noexcept {
+  return impl_->bindings;
+}
+std::span<const Id> PresenterTextureIndex::exact(Id node, Id path,
+                                                 bool shared) const {
+  return impl_->exact(node, path, shared);
+}
+PresenterTextureMatch PresenterTextureIndex::resolve(Id node, Id path) const {
+  return impl_->resolve(node, path);
+}
+PresenterFragmentTexture PresenterTextureIndex::fragment(Id node, Id id) const {
+  detail::require(node < impl_->by_node.size() && impl_->by_node[node],
+                  "Presenter texture model");
+  const auto &m = *impl_->occurrences[node].model;
+  detail::require(id < m.instances.size(), "Presenter texture instance");
+  const auto &i = m.instances[id];
+  PresenterFragmentTexture out;
+  out.path = i.path;
+  out.node_mapping = impl_->resolve(node, i.path);
+  if (i.geometry_reference == none)
+    return out;
+  out.geometry = m.geometry_references[i.geometry_reference].geometry;
+  if (out.geometry == none)
+    return out;
+  const auto &cache = impl_->by_node[node]->geometry;
+  const auto &props = cache[out.geometry];
+  if (props.known & Props::uv)
+    out.has_uv = (props.mask & Props::uv) != 0;
+  const auto &match = out.node_mapping;
+  if (match.status == PresenterTextureStatus::bound &&
+      match.mapping != PresenterMapping::explicit_uv)
+    out.space = PresenterFragmentSpace::saved_mapping;
+  else if (out.has_uv && impl_->occurrences[node].status ==
+                             PresenterMaterialStatus::unassigned &&
+           (!match.assignment || match.mapping == PresenterMapping::explicit_uv))
+    out.space = *out.has_uv ? PresenterFragmentSpace::vertex_uv
+                            : PresenterFragmentSpace::local_auto_axis;
+  return out;
+}
+std::vector<PresenterTextureMatch>
+PresenterTextureIndex::paths(Id node, uint64_t max_paths) const {
+  detail::require(node < impl_->by_node.size() && impl_->by_node[node],
+                  "Presenter texture model");
+  auto size = impl_->by_node[node]->paths.size();
+  detail::require(size <= max_paths, "Presenter texture path limit");
+  std::vector<PresenterTextureMatch> out;
+  out.reserve(size);
+  for (Id i = 0; i < size; ++i)
+    out.push_back(impl_->resolve(node, i));
+  return out;
+}
+PresenterMaterialFiles
+PresenterTextureIndex::files(const PresenterAssignment &a) const noexcept {
+  if (a.target.kind == ProductBindingKind::presenter_texture)
+    return impl_->lookup_files(a, a.target.record);
+  return {};
+}
+
+namespace {
+using Parameters = PresenterTextureParameters;
+struct TextureArguments {
+  Parameters &p;
+  std::string_view name;
+  uint32_t type;
+
+  template <class T>
+  void take(std::optional<T> &slot, const T *value, uint32_t tag) {
+    if (slot || !value || type != tag)
+      p.conflict = true;
+    else
+      slot = *value;
+  }
+  void read(const double *number, const Parameters::Triple *triple) {
+    if (name == "origin")
+      take(p.origin, triple, 9);
+    else if (name == "centre point")
+      take(p.centre_point, triple, 9);
+    else if (name == "normal vector")
+      take(p.normal_vector, triple, 8);
+    else if (name == "up")
+      take(p.up, triple, 8);
+    else if (name == "axis direction")
+      take(p.axis_direction, triple, 8);
+    else if (name == "scale")
+      take(p.scale, number, 3);
+    else if (name == "aspect ratio")
+      take(p.aspect_ratio, number, 3);
+    else if (name == "scale around axis")
+      take(p.scale_around_axis, number, 3);
+    else if (name == "scale along axis")
+      take(p.scale_along_axis, number, 3);
+    else if (name == "latitude scale")
+      take(p.latitude_scale, number, 3);
+    else if (name == "longitude scale")
+      take(p.longitude_scale, number, 3);
+  }
+  void read(const LightWorksValue &value) {
+    if (auto v = std::get_if<std::vector<double>>(&value); v && v->size() == 3) {
+      Parameters::Triple triple{(*v)[0], (*v)[1], (*v)[2]};
+      read(nullptr, &triple);
+    } else
+      read(std::get_if<double>(&value), nullptr);
+  }
+};
+bool texture_shader(Parameters &p, std::string_view name) {
+  const auto mapping = p.mapping;
+  if ((mapping == PresenterMapping::plane && name == "arbitrary plane") ||
+      (mapping == PresenterMapping::cylinder && name == "cylindrical") ||
+      (mapping == PresenterMapping::sphere && name == "spherical"))
+    return true;
+  p.conflict = true;
+  return false;
+}
+void bound_parameters(Parameters &p, const Project &project,
+                      const PresenterTextureMatch &hit, uint64_t &work) {
+  p.mapping = hit.mapping;
+  if (!hit.binding->entity) {
+    p.incomplete = !p.mapping || p.mapping == PresenterMapping::plane ||
+                   p.mapping == PresenterMapping::cylinder ||
+                   p.mapping == PresenterMapping::sphere;
+    return;
+  }
+  const auto &a = *hit.assignment;
+  const auto &entity = *hit.binding->entity;
+  if (entity.legacy_shader) {
+    const auto &s = *entity.legacy_shader;
+    if (entity.archive != none || !texture_shader(p, s.name)) {
+      p.conflict = true;
+      return;
+    }
+    texture_work(work, s.arguments.size());
+    for (const auto &arg : s.arguments)
+      TextureArguments{p, arg.name, arg.type}.read(arg.value);
+    return;
+  }
+  auto archive = presenter_archive(project, a.source, a.target.block, a.archive);
+  if (!archive) {
+    p.incomplete = true;
+    return;
+  }
+  p.incomplete = !archive->complete;
+  texture_work(work, archive->objects.size());
+  PresenterShaderIndex shaders(*archive, archive->objects.size());
+  for (size_t i = 0; i < shaders.size(); ++i) {
+    const auto &s = shaders.at(i);
+    if (s.conflicting_fields || !s.class_code) {
+      p.incomplete = true;
+      continue;
+    }
+    if (*s.class_code != static_cast<uint32_t>(PresenterShaderClass::texture_space))
+      continue;
+    if (p.shader != none) {
+      p.conflict = true;
+      return;
+    }
+    p.shader = s.object;
+  }
+  if (p.shader == none || !shaders.shader(p.shader)->type_name) {
+    p.incomplete = true;
+    return;
+  }
+  if (!texture_shader(p, *shaders.shader(p.shader)->type_name))
+    return;
+  for (const auto &arg : shaders.arguments(p.shader)) {
+    if (arg.conflicting_fields || !arg.name || !arg.value) {
+      p.incomplete = true;
+      continue;
+    }
+    TextureArguments{p, *arg.name, arg.value->type}.read(arg.value->value);
+  }
+}
+} // namespace
+
+PresenterTextureSources PresenterTextureIndex::parameters(
+    Id node, Id path, uint64_t work) const {
+  PresenterTextureSources result;
+  result.match = impl_->resolve(node, path);
+  if (result.match.binding)
+    bound_parameters(result.saved.emplace(), impl_->project, result.match, work);
+  const auto &m = *impl_->occurrences[node].model;
+  const auto &attributes = path_object(m, path).attributes;
+  detail::require(attributes.size() < none, "Presenter attribute slot limit");
+  texture_work(work, attributes.size());
+  for (Id i = 0; i < attributes.size(); ++i) {
+    auto ref = attributes[i];
+    if (ref.graph >= m.graphs.size() ||
+        ref.object >= m.graphs[ref.graph].objects.size()) {
+      result.missing_attributes = true;
+      continue;
+    }
+    const auto &graph = m.graphs[ref.graph];
+    if (graph.objects[ref.object].type != 98)
+      continue;
+    auto view = presenter_attribute(graph, ref.object);
+    auto &row = result.attributes.emplace_back();
+    row.slot = i;
+    row.attribute = ref;
+    auto &p = row.parameters;
+    p.mapping = view->mapping;
+    if (!view->texture)
+      continue;
+    const auto &s = *view->texture;
+    if (!texture_shader(p, resolve_string(graph, s.name)))
+      continue;
+    texture_work(work, s.arguments.size());
+    for (const auto &arg : s.arguments) {
+      auto value = inline_shader_value(graph, arg);
+      TextureArguments{p, resolve_string(graph, arg.name), arg.value.tag}.read(
+          std::get_if<double>(&value), std::get_if<Parameters::Triple>(&value));
+    }
+  }
+  return result;
 }
 } // namespace nwd

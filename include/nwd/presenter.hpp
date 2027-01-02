@@ -168,6 +168,7 @@ struct PresenterMaterialFiles {
 // Borrows an immutable Project loaded with reader.products enabled.
 // Build once, then share across readers. Results borrow the index.
 class PresenterMaterialIndex {
+  friend class PresenterTextureIndex;
   struct Impl;
   std::shared_ptr<const Impl> impl_;
 
@@ -186,6 +187,91 @@ public:
   // One entry per Model::paths slot in parent-before-child order.
   std::vector<PresenterMaterialMatch> paths(Id node,
                                             uint64_t max_paths = 20000000) const;
+  PresenterMaterialFiles files(const PresenterAssignment &) const noexcept;
+};
+
+// Low bits reported by GetVertexProps. A channel with a clear known bit
+// cannot be determined from the available geometry or style record.
+struct PresenterVertexProperties {
+  static constexpr uint32_t normal = 1, colour = 2, uv = 4;
+  uint32_t mask = 0, known = 0;
+};
+PresenterVertexProperties presenter_vertex_properties(const Model &,
+                                                       const Geometry &);
+
+enum class PresenterTextureStatus {
+  bound, inferred, incomplete, ambiguous, disabled_context, unknown_mapping
+};
+struct PresenterTextureMatch {
+  PresenterTextureStatus status = PresenterTextureStatus::incomplete;
+  std::optional<PresenterMapping> mapping;
+  const PresenterAssignment *assignment = nullptr; // null for fallback
+  const PresenterTextureBinding *binding = nullptr; // includes raw mapping
+  Id first_path = none; // first occurrence of the shared node in this model
+  // Implicit fragment count under first_path. Zero with explicit_uv is the
+  // empty-set default, not evidence of a saved coordinate array.
+  uint64_t fragments = 0;
+};
+enum class PresenterFragmentSpace {
+  unavailable, saved_mapping, vertex_uv, local_auto_axis
+};
+struct PresenterFragmentTexture {
+  PresenterTextureMatch node_mapping;
+  Id path = none, geometry = none;
+  std::optional<bool> has_uv;
+  PresenterFragmentSpace space = PresenterFragmentSpace::unavailable;
+};
+// Original units and directions, without normalization or shader defaults.
+// Tag 9 is a point and tag 8 a direction for these named arguments only.
+struct PresenterTextureParameters {
+  using Triple = std::array<double, 3>;
+  std::optional<PresenterMapping> mapping;
+  std::optional<Triple> origin, centre_point, normal_vector, up, axis_direction;
+  std::optional<double> scale, aspect_ratio, scale_around_axis, scale_along_axis,
+      latitude_scale, longitude_scale;
+  Id shader = none; // archive object, if present
+  bool conflict = false; // wrong type, duplicate argument or inconsistent shader
+  bool incomplete = false; // missing or partial source
+};
+struct PresenterInlineSpace {
+  Id slot = none; // path_object(...).attributes
+  Reference attribute;
+  PresenterTextureParameters parameters;
+};
+struct PresenterTextureSources {
+  PresenterTextureMatch match;
+  std::optional<PresenterTextureParameters> saved; // binding entity
+  std::vector<PresenterInlineSpace> attributes; // type 98, in attachment order
+  bool missing_attributes = false;
+};
+// Node-only Presenter dictionary and implicit fragment fallback (2013).
+// Borrows the immutable project. A material index can share its bindings.
+class PresenterTextureIndex {
+  struct Impl;
+  std::shared_ptr<const Impl> impl_;
+
+public:
+  explicit PresenterTextureIndex(const Project &, uint64_t max_work = 100000000,
+                                 uint64_t max_rows = 20000000,
+                                 uint64_t max_candidates = 20000000,
+                                 uint64_t max_files = 20000000);
+  PresenterTextureIndex(const Project &&, uint64_t = 0, uint64_t = 0,
+                        uint64_t = 0, uint64_t = 0) = delete;
+  explicit PresenterTextureIndex(const PresenterMaterialIndex &,
+                                 uint64_t max_work = 100000000,
+                                 uint64_t max_files = 20000000);
+  const PresenterBindingIndex &bindings() const noexcept;
+  // Saved keys only, including path entries ignored by resolve().
+  std::span<const Id> exact(Id node, Id path, bool node_scope) const;
+  PresenterTextureMatch resolve(Id node, Id path) const;
+  // Fragment fallback checks its own geometry, even when its node mixes
+  // several vertex formats. A saved mapping says nothing about shader success.
+  PresenterFragmentTexture fragment(Id node, Id instance) const;
+  // On demand. Keeps archive/legacy and inline arguments separate.
+  PresenterTextureSources parameters(Id node, Id path,
+                                     uint64_t max_work = 1000000) const;
+  std::vector<PresenterTextureMatch> paths(Id node,
+                                           uint64_t max_paths = 20000000) const;
   PresenterMaterialFiles files(const PresenterAssignment &) const noexcept;
 };
 
