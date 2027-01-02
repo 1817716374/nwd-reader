@@ -228,6 +228,8 @@ bool detail::bind_native_fragment_slots(const Model &model, uint32_t version,
 }
 
 struct Document::Impl {
+  void parse();
+  std::shared_ptr<const std::vector<uint8_t>> storage;
   Options options;
   std::span<const uint8_t> file;
   std::string header;
@@ -238,7 +240,7 @@ struct Document::Impl {
 #ifdef _WIN32
   HANDLE handle = INVALID_HANDLE_VALUE, mapping = nullptr;
   ~Impl() {
-    if (file.data())
+    if (!storage && file.data())
       UnmapViewOfFile(file.data());
     if (mapping)
       CloseHandle(mapping);
@@ -248,7 +250,7 @@ struct Document::Impl {
 #else
   int fd = -1;
   ~Impl() {
-    if (file.data())
+    if (!storage && file.data())
       munmap(const_cast<uint8_t *>(file.data()), file.size());
     if (fd >= 0)
       close(fd);
@@ -284,6 +286,26 @@ Document::Document(const std::filesystem::path &path, Options options)
   require(p != MAP_FAILED, "mmap failed");
   d.file = {static_cast<const uint8_t *>(p), static_cast<size_t>(st.st_size)};
 #endif
+  d.parse();
+  d.container_ms = detail::elapsed(start);
+}
+Document Document::from_bytes(std::shared_ptr<const std::vector<uint8_t>> bytes,
+                              Options options) {
+  const auto start = std::chrono::steady_clock::now();
+  detail::require(bytes && bytes->size() > 64, "input too small");
+  Document result;
+  result.impl_ = std::make_shared<Impl>();
+  auto &d = *result.impl_;
+  d.options = options;
+  d.storage = std::move(bytes);
+  d.file = *d.storage;
+  d.parse();
+  d.container_ms = detail::elapsed(start);
+  return result;
+}
+void Document::Impl::parse() {
+  using namespace detail;
+  auto &d = *this;
   std::string_view text(reinterpret_cast<const char *>(d.file.data()),
                         d.file.size());
   require(text.starts_with("#LcUStream-V1.1"),
@@ -340,7 +362,6 @@ Document::Document(const std::filesystem::path &path, Options options)
                     directory_end + 8 + uint64_t(count) * 16 + 8 &&
                 d.chunks.back().offset + d.chunks.back().size == d.file.size(),
             "legacy extent table coverage");
-    d.container_ms = elapsed(start);
     return;
   }
   require(text.substr(0, 52).find("lichunk-008") != std::string_view::npos,
@@ -437,20 +458,18 @@ Document::Document(const std::filesystem::path &path, Options options)
         fragments.name == "cache\\LcOpNwdFragments" && fragments.flags == 1 &&
         !fragments.prefix_bytes && Cursor(d.file.subspan(mesh.offset, 4)).u32() == 65536;
   }
-  d.container_ms = elapsed(start);
 }
 uint32_t Document::version() const { return impl_->version; }
 const Options &Document::options() const { return impl_->options; }
 const std::string &Document::header() const { return impl_->header; }
 const std::vector<Chunk> &Document::chunks() const { return impl_->chunks; }
-std::vector<uint8_t> Document::read_chunk(size_t index) const {
+namespace {
+detail::Bytes decode_chunk(std::span<const uint8_t> file, const Chunk &c,
+                           const Options &options) {
   using namespace detail;
-  require(index < impl_->chunks.size(), "chunk index outside directory");
-  auto &c = impl_->chunks[index];
   if (c.flags != 1)
-    return Bytes(impl_->file.begin() + c.offset,
-                 impl_->file.begin() + c.offset + c.size);
-  auto blocks = chunk_blocks(impl_->file, c, impl_->options);
+    return Bytes(file.begin() + c.offset, file.begin() + c.offset + c.size);
+  auto blocks = chunk_blocks(file, c, options);
   if (blocks.size() == 1)
     return std::move(blocks.front());
   Bytes out;
@@ -461,6 +480,11 @@ std::vector<uint8_t> Document::read_chunk(size_t index) const {
   for (auto &b : blocks)
     out.insert(out.end(), b.begin(), b.end());
   return out;
+}
+} // namespace
+std::vector<uint8_t> Document::read_chunk(size_t index) const {
+  detail::require(index < impl_->chunks.size(), "chunk index outside directory");
+  return decode_chunk(impl_->file, impl_->chunks[index], impl_->options);
 }
 std::vector<uint8_t> Document::read_product_payload(size_t index) const {
   using namespace detail;
@@ -916,19 +940,36 @@ Scene Document::read_scene_impl(std::optional<std::string_view> selected) const 
   return out;
 }
 EmbeddedResource Document::read_resource(size_t index) const {
+  return read_resource_limited(index, UINT64_MAX);
+}
+EmbeddedResource Document::read_resource_limited(
+    size_t index, uint64_t max_payload_bytes) const {
   using namespace detail;
   require(index < impl_->chunks.size() &&
               impl_->chunks[index].name.starts_with("nwd:"),
           "not an embedded resource chunk");
-  auto data = read_chunk(index);
+  const auto &chunk = impl_->chunks[index];
+  auto limits = impl_->options;
+  // Up to seven zero bytes can follow the 12-byte header and payload.
+  // Bound inflation first, then check the exact declared payload length.
+  if (max_payload_bytes <= UINT64_MAX - 19)
+    limits.max_decoded_chunk =
+        std::min(limits.max_decoded_chunk, max_payload_bytes + 19);
+  require(chunk.flags == 1 || chunk.size <= limits.max_decoded_chunk,
+          "embedded resource size limit");
+  auto data = decode_chunk(impl_->file, chunk, limits);
   Cursor r(data, "embedded resource");
   EmbeddedResource resource;
   resource.name = impl_->chunks[index].name;
   auto size = r.u64();
   resource.block_size_hint = r.u32();
-  auto bytes = r.raw(static_cast<size_t>(size));
-  resource.bytes.assign(bytes.begin(), bytes.end());
+  require(size <= max_payload_bytes && size <= data.size() - 12,
+          "embedded resource payload length");
+  r.raw(static_cast<size_t>(size));
   r.exact();
+  data.resize(static_cast<size_t>(size) + 12);
+  data.erase(data.begin(), data.begin() + 12);
+  resource.bytes = std::move(data);
   return resource;
 }
 } // namespace nwd

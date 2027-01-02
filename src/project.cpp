@@ -228,7 +228,19 @@ double unit(uint32_t u) {
 struct Resolution {
   std::filesystem::path file;
   std::string status = "missing";
+  std::vector<Id> blocks = {};
 };
+// Only the physical path is normalized. Directory IDs are scoped to the
+// preceding container, including when two wrappers carry the same name.
+std::string container_key(const std::filesystem::path &file,
+                          std::span<const Id> blocks) {
+  auto k = key(file);
+  for (Id block : blocks) {
+    k.push_back('\0');
+    k += std::to_string(block);
+  }
+  return k;
+}
 std::string_view product_namespace(std::string_view name) {
   auto split = name.rfind('\\');
   return split == name.npos ? std::string_view{} : name.substr(0, split);
@@ -589,8 +601,8 @@ class Loader {
     ExternalReferenceScopeStatus scope = ExternalReferenceScopeStatus::absent;
     Id block = none;
     std::string diagnostic;
-    FileContext(const std::filesystem::path &file, const Options &options)
-        : document(file, options), resources(document.chunks()) {
+    FileContext(Document doc, const Options &options)
+        : document(std::move(doc)), resources(document.chunks()) {
       const auto &chunks = document.chunks();
       const auto root =
           external_reference_scope(std::span<const Chunk>(chunks));
@@ -634,18 +646,63 @@ class Loader {
     std::string diagnostic;
   };
   std::map<std::string, RcpCacheEntry> external_rcp_cache;
-  FileContext &file_context(const std::filesystem::path &file) {
-    auto k = key(file);
+  // Retain failures too. Repeated references to corrupt streams must not
+  // repeatedly decompress them or spend the scene budget a second time.
+  std::map<std::string, std::string> failed_scenes;
+  uint64_t embedded_scene_bytes = 0, scene_candidates = 0;
+  FileContext &file_context(const std::filesystem::path &file,
+                            std::span<const Id> blocks = {}) {
+    auto k = container_key(file, blocks);
     auto found = file_contexts.find(k);
-    if (found == file_contexts.end()) {
-      require(file_contexts.size() < options.reader.max_objects,
-              "project resource file limit");
-      found =
-          file_contexts
-              .emplace(k, std::make_unique<FileContext>(file, options.reader))
-              .first;
+    if (found != file_contexts.end())
+      return *found->second;
+    if (auto failed = failed_scenes.find(k); failed != failed_scenes.end())
+      throw Error(failed->second);
+    require(file_contexts.size() + failed_scenes.size() <
+                options.reader.max_objects,
+            "project resource file limit");
+    auto open = [&] {
+      if (blocks.empty())
+        return Document(file, options.reader);
+      // The immediate parent was indexed when resolving this URI. Open
+      // only after visit() has checked the reference depth.
+      const auto parent = blocks.first(blocks.size() - 1);
+      const auto &context = *file_contexts.at(container_key(file, parent));
+      const auto block = blocks.back();
+      const auto &chunk = context.document.chunks().at(block);
+      require(chunk.flags <= 1 && !chunk.prefix_bytes && !chunk.index_bytes,
+              "unsupported embedded scene envelope");
+      const auto remaining =
+          options.max_embedded_scene_bytes - embedded_scene_bytes;
+      auto bytes = resource_bytes(file, parent, block, remaining);
+      embedded_scene_bytes += bytes->size();
+      return Document::from_bytes(std::move(bytes), options.reader);
+    };
+    std::unique_ptr<FileContext> context;
+    try {
+      context = std::make_unique<FileContext>(open(), options.reader);
+    } catch (const std::exception &e) {
+      if (!blocks.empty())
+        failed_scenes.emplace(std::move(k), e.what());
+      throw;
     }
-    return *found->second;
+    return *file_contexts.emplace(std::move(k), std::move(context)).first->second;
+  }
+  std::shared_ptr<const std::vector<uint8_t>>
+  resource_bytes(const std::filesystem::path &file, std::span<const Id> blocks,
+                 Id block, uint64_t limit = UINT64_MAX) {
+    auto k = std::pair{container_key(file, blocks), block};
+    auto found = resource_cache.find(k);
+    if (found != resource_cache.end()) {
+      require(found->second->size() <= limit, "embedded resource size limit");
+      return found->second;
+    }
+    auto data = file_context(file, blocks).document.read_resource_limited(
+        block, limit);
+    auto bytes = std::make_shared<const std::vector<uint8_t>>(
+        std::move(data.bytes));
+    resource_cache.emplace(std::move(k), bytes);
+    return bytes;
   }
   void missing(std::string s) {
     out.complete = false;
@@ -801,14 +858,46 @@ class Loader {
       return {{}, "empty_path"};
     if (read.table_encoding_replaced)
       return {{}, "invalid_encoding"};
-    auto original = path(std::move(read.path));
     if (read.entry != none && !options.remaps.empty()) {
-      if (auto mapped = caller_remap(original)) {
+      if (auto mapped = caller_remap(path(read.path))) {
         node.scene_caller_remapped = true;
         return *mapped;
       }
     }
+    if (read.path.starts_with(u"nwd:")) {
+      const auto ref = parse_embedded_reference(read.path);
+      if (!ref || ref->filename.empty())
+        return {{}, "invalid_embedded_reference"};
+      if (!options.max_embedded_scene_bytes)
+        return {{}, "disabled"};
+      try {
+        auto target = ref->local
+                          ? Resolution{owner, "resolved",
+                                       out.sources[sid].embedded_blocks}
+                          : resolve_path(owner, path(ref->filename));
+        if (target.status != "resolved")
+          return target;
+        auto &context = file_context(target.file, target.blocks);
+        const auto found = context.resources.find(ref->chunk_name);
+        if (found.blocks.empty())
+          return {{}, "missing_resource"};
+        require(found.blocks.size() <=
+                    options.reader.max_objects - scene_candidates,
+                "embedded scene candidate limit");
+        scene_candidates += found.blocks.size();
+        node.scene_resource_blocks.assign(found.blocks.begin(),
+                                          found.blocks.end());
+        if (found.blocks.size() != 1)
+          return {{}, "ambiguous_resource"};
+        target.blocks.push_back(found.block);
+        return target;
+      } catch (const std::exception &e) {
+        missing(utf8(owner) + ": " + e.what());
+        return {{}, "reference_error"};
+      }
+    }
     // ReadXRef selects a single effective path before local file lookup.
+    auto original = path(std::move(read.path));
     auto direct = locate(owner, original);
     if (!options.use_nwc_companions || direct.status == "ambiguous")
       return direct;
@@ -904,7 +993,7 @@ class Loader {
       return result;
     }
     try {
-      auto &context = file_context(owner);
+      auto &context = file_context(owner, out.sources[sid].embedded_blocks);
       r.scope_status = context.scope;
       r.xref_block = context.block;
       ExternalReadPathResolution read;
@@ -971,7 +1060,9 @@ class Loader {
             r.status = container.status;
             r.file = container.file;
             if (container.status == "resolved") {
-              auto &target = file_context(container.file);
+              if (r.embedded->local)
+                r.embedded_blocks = out.sources[sid].embedded_blocks;
+              auto &target = file_context(container.file, r.embedded_blocks);
               const auto found = target.resources.find(r.embedded->chunk_name);
               r.resource_block = found.block;
               r.resource_blocks.assign(found.blocks.begin(),
@@ -998,19 +1089,8 @@ class Loader {
   std::shared_ptr<const std::vector<uint8_t>>
   reference_bytes(const ProjectFileReference &r,
                   bool fbx_image_request = false) {
-    if (r.status == "embedded_resource") {
-      auto k = std::pair{key(r.file), r.resource_block};
-      auto found = resource_cache.find(k);
-      if (found == resource_cache.end()) {
-        auto data =
-            file_context(r.file).document.read_resource(r.resource_block);
-        found = resource_cache
-                    .emplace(k, std::make_shared<const std::vector<uint8_t>>(
-                                    std::move(data.bytes)))
-                    .first;
-      }
-      return found->second;
-    }
+    if (r.status == "embedded_resource")
+      return resource_bytes(r.file, r.embedded_blocks, r.resource_block);
     if (r.status != "resolved")
       return {};
     auto k = key(r.file);
@@ -1456,8 +1536,9 @@ class Loader {
     out.external_geometry_files.push_back(std::move(entry));
   }
   Id source(const std::filesystem::path &file, std::string_view selector,
-            bool studio_reference, bool root, std::string_view native_ext) {
-    const auto k = key(file);
+            bool studio_reference, bool root, std::string_view native_ext,
+            const std::vector<Id> &blocks) {
+    const auto k = container_key(file, blocks);
     auto &entry = cache[{k, studio_reference}];
     if (entry.first != none) {
       // Only an NWF can have separately selected contexts.
@@ -1521,6 +1602,8 @@ class Loader {
     Document d = [&] {
       if (entry.multisheet)
         return *entry.multisheet;
+      if (!blocks.empty())
+        return file_context(file, blocks).document;
       if (auto it = companions.find(k); it != companions.end() &&
           it->second.document)
         return *it->second.document;
@@ -1528,6 +1611,7 @@ class Loader {
     }();
     ProjectSource s;
     s.path = file;
+    s.embedded_blocks = blocks;
     s.version = d.version();
     std::set<std::string_view> nwf_context_namespaces;
     for (const auto &chunk : d.chunks())
@@ -1647,7 +1731,8 @@ class Loader {
                 "unsupported GUID store envelope");
         require(chunk.flags || chunk.size <= options.reader.max_decoded_chunk,
                 "GUID store size limit");
-        const auto &doc = file_context(source.path).document;
+        const auto &doc =
+            file_context(source.path, source.embedded_blocks).document;
         require(doc.version() == scene.version &&
                     scope.block < doc.chunks().size(),
                 "changed GUID source directory");
@@ -4050,7 +4135,8 @@ class Loader {
   void visit(const std::filesystem::path &file, Id node, unsigned depth,
              const std::string &partition = {},
              std::string_view nwf_context_namespace = {},
-             bool ancestor_snapshot = false, bool studio_reference = false) {
+             bool ancestor_snapshot = false, bool studio_reference = false,
+             const std::vector<Id> &blocks = {}) {
     if (depth > options.max_reference_depth) {
       out.nodes[node].status = "depth_limit";
       missing("reference depth exceeded: " + utf8(file));
@@ -4058,7 +4144,7 @@ class Loader {
     }
     Id sid;
     try {
-      auto ext = utf8(file.extension());
+      auto ext = blocks.empty() ? utf8(file.extension()) : std::string{};
       for (char &c : ext)
         if (c >= 'A' && c <= 'Z')
           c += 'a' - 'A';
@@ -4076,7 +4162,8 @@ class Loader {
       sid = source(file, depth ? std::string_view(partition)
                                : nwf_context_namespace,
                    studio_reference, depth == 0,
-                   cloud || native ? std::string_view(ext) : std::string_view{});
+                   cloud || native ? std::string_view(ext) : std::string_view{},
+                   blocks);
     } catch (const std::exception &e) {
       out.nodes[node].status = "parse_error";
       missing(utf8(file) + ": " + e.what());
@@ -4173,8 +4260,10 @@ class Loader {
         missing("reference " + resolved.status + ": " + r.original_path);
         continue;
       }
-      // A remapped NWC and its original CAD input have unrelated lengths.
-      const bool converted = out.nodes[child].used_nwc_companion ||
+      // Neither an outer container nor a converted NWC has the saved
+      // source file's length or necessarily its extension.
+      const bool converted = !resolved.blocks.empty() ||
+          out.nodes[child].used_nwc_companion ||
           (r.plugin.starts_with("LcNwcLoaderPlugin:") &&
            key(resolved.file.extension()) == ".nwc" &&
            key(path(r.original_path).extension()) != ".nwc");
@@ -4188,7 +4277,8 @@ class Loader {
               out.warnings.push_back("referenced file differs from saved size: " +
                                      utf8(resolved.file));
           }
-      const auto ext = utf8(resolved.file.extension());
+      const auto ext = resolved.blocks.empty() ? utf8(resolved.file.extension())
+                                               : std::string{};
       const bool dwfx_child =
           r.plugin == "LcNwcLoaderPlugin:lclddwf" &&
           ext.size() == 5 && ext[0] == '.' &&
@@ -4220,7 +4310,7 @@ class Loader {
           ext.size() == 4 && ext.starts_with(".3") &&
           (ext[2] == 'd' || ext[2] == 'D') && (ext[3] == 's' || ext[3] == 'S');
       visit(resolved.file, child, depth + 1, r.partition, {}, reset_children,
-            studio_child);
+            studio_child, resolved.blocks);
       const auto &child_root = out.nodes[child].root_overrides;
       roots_available &= child_root.partition_node != none;
       if (nwf->references.size() == 1)
@@ -4479,7 +4569,7 @@ class Loader {
                                        ref.record_graph ? 0 : ref.graph)
                           .first;
             const auto &index = found->second;
-            auto &context = file_context(s.path);
+            auto &context = file_context(s.path, s.embedded_blocks);
             const auto &xrefs = context.xrefs ? *context.xrefs : empty_xrefs;
             for (const auto reachable : index.reachable(ref.object))
               for (const auto &slot : index.uris(reachable.object)) {

@@ -5531,6 +5531,7 @@ struct PlotMeasureSpace {
 };
 PlotMeasureSpace plot_measure_space(const ObjectGraph &, Id representation);
 class Document {
+  Document() = default;
   struct Impl;
   std::shared_ptr<Impl> impl_;
   std::vector<uint8_t> read_product_payload(size_t index) const;
@@ -5542,11 +5543,16 @@ class Document {
 
 public:
   explicit Document(const std::filesystem::path &path, Options options = {});
+  // Retains the buffer. No alias may modify or resize it while in use.
+  static Document from_bytes(std::shared_ptr<const std::vector<uint8_t>> bytes,
+                             Options options = {});
   uint32_t version() const;
   const std::string &header() const;
   const std::vector<Chunk> &chunks() const;
   std::vector<uint8_t> read_chunk(size_t index) const;
   EmbeddedResource read_resource(size_t index) const;
+  EmbeddedResource read_resource_limited(size_t index,
+                                         uint64_t max_payload_bytes) const;
   Scene read_scene() const;
   // Exact namespace, including the bare namespace (""). Reject duplicate
   // or missing anchors. Unselected directory slots retain their original IDs.
@@ -5677,6 +5683,8 @@ struct ProjectOptions {
   // Global NWF maps only. Retain native RFA entity occurrences when all
   // physical partitions agree. No converted fragment checksums inferred.
   bool bind_native_rfa_paths = false;
+  // Total distinct embedded SceneSet payload bytes per load. Zero disables.
+  uint64_t max_embedded_scene_bytes = 2ull << 30;
 };
 class RfaData; // See nwd/rfa.hpp
 class FbxData; // See nwd/fbx.hpp
@@ -5694,6 +5702,9 @@ struct ProjectSource {
   std::shared_ptr<const RcpProjectReader> rcp;
   std::shared_ptr<const FbxData> fbx; // Native FBX source, version is 0
   std::shared_ptr<const RfaData> rfa; // Native family records, version is 0
+  // path names the physical file. Follow these directory indices in order
+  // through read_resource() and Document::from_bytes() to reach this source.
+  std::vector<Id> embedded_blocks;
 };
 enum class NwfOverrideProfile { native2013, native2017, native2026 };
 struct NwfRootState {
@@ -5730,6 +5741,8 @@ struct ProjectNode {
   // Last matching root XRef row in the parent NWF, before caller remaps.
   Id scene_xref_entry = none;
   bool scene_caller_remapped = false;
+  // Candidate indices in the immediate container, including ambiguous hits.
+  std::vector<Id> scene_resource_blocks;
 };
 struct ProjectAppearance {
   Id source = none, model = none,
@@ -5962,6 +5975,8 @@ struct ProjectFileReference {
   Id resource_block = none;
   std::vector<Id> resource_blocks;
   std::optional<FileUrlClassification> protein_classification;
+  // Directory chain from file to the container holding resource_block.
+  std::vector<Id> embedded_blocks;
 };
 // IDs are local to one Model. A page index addresses Model::geometries,
 // a metadata index addresses Model::graphs. Shared nodes have no table index.

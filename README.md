@@ -1216,6 +1216,30 @@ for (const auto& scope : catalog.scopes) {
 - `source_link` compares nonzero `source_guid` values within the unique SceneSet for that exact sheet ID. It preserves repeated references. A match is evidence of origin and does not select a placement. Keep both inputs from the same document alive and unchanged. Returned spans borrow `sources`.
 - Use a named `ExternalReferenceIndex` constructed from `nwf` to inspect `scene_path(ref)` and its borrowed `entries`. `load_project` performs one exact lookup before locating the mapped file. Explicit caller overrides of the original path take priority. Inspect `requested_path`, `scene_xref_entry` and `scene_caller_remapped` on the node.
 
+### 内嵌工程引用 / Embedded project references
+
+`load_project` 支持 SceneSet 的 `nwd:///.#名称` 和 `nwd:///文件名#名称`。前者在当前文档中查找，后者从指定容器的根目录查找。目标须是唯一的 `nwd:名称` 资源，内容须为可读的 Navisworks 容器。嵌套工程中的普通相对路径以外层物理文件所在目录为起点。相同来源可复用，每次引用仍有独立节点。
+
+For SceneSet URIs, `load_project` looks up `nwd:///.#name` in the current document and `nwd:///file#name` in the named file. The unique `nwd:name` resource must contain a supported Navisworks container. Relative disk paths start from the physical file’s directory. Repeated references share a source and retain separate occurrence nodes.
+
+- `ProjectSource::path` 指向物理文件，`embedded_blocks` 从外到内记录各级目录索引。纹理等文件引用的 `ProjectFileReference::embedded_blocks` 指向包含 `resource_block` 的文档。
+- `ProjectSource::path` names the physical file. Follow `embedded_blocks` from the outermost directory inward. For a texture or other file reference, `ProjectFileReference::embedded_blocks` leads to the document containing `resource_block`.
+- 资源缺失或重名时，查看节点的 `missing_resource` 或 `ambiguous_resource` 状态以及 `scene_resource_blocks` 中的候选。无效 URI、损坏数据和深度超限分别返回 `invalid_embedded_reference`、`parse_error` 和 `depth_limit`。
+- Check `scene_resource_blocks` for candidates on a `missing_resource` or `ambiguous_resource` node. Invalid URIs, unreadable payloads and excessive nesting report `invalid_embedded_reference`, `parse_error` and `depth_limit`, respectively.
+
+`ProjectOptions::max_embedded_scene_bytes` 默认每次加载累计 2 GiB，设为 0 可关闭内嵌场景加载。手动读取单个内嵌文件时，可按下例限制有效字节数。`Document::from_bytes` 保留共享缓冲区，所有持有者都应保持其内容和长度不变。
+
+`ProjectOptions::max_embedded_scene_bytes` defaults to 2 GiB across distinct embedded scene payloads per project load. Set it to zero to disable this lookup. To inspect one resource independently, cap its payload as shown below. `Document::from_bytes` retains shared storage. Keep the buffer immutable through all aliases.
+
+```cpp
+// outer is an nwd::Document. block is a verified resource directory index.
+auto resource = outer.read_resource_limited(block, 256ull << 20);
+auto child = nwd::Document::from_bytes(
+    std::make_shared<const std::vector<uint8_t>>(std::move(resource.bytes)),
+    outer.options());
+auto version = child.version();
+```
+
 [`<nwd/sheet.hpp>`](include/nwd/sheet.hpp) 提供独立的 `decode_sheet_file_info`。输入为完整解压的 FileInfo 块、文件版本、读取器配置、已知流上下文、资源限制和公共模式。普通记录用上下文 0。上下文 1、2、3 以及 Manage 2026 的 6 含缩略图和底层文件槽。仅对已知上下文使用此接口，库不自动猜测。附件保留所属条目、作用、字节范围和数据，不写临时文件。
 
 [Sheet record API](include/nwd/sheet.hpp) exposes `decode_sheet_file_info` for a complete decompressed FileInfo body, file version, reader profile, known stream context, limits and schemas. Use context 0 for ordinary persistence. Contexts 1, 2, 3 and Manage 2026 context 6 carry thumbnail and backing file slots. The caller supplies the context. Each present attachment retains its item ID, role, byte range and data in memory.
