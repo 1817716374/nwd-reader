@@ -939,7 +939,12 @@ For an NWF cloud reference, `loaded` means the index is readable. For an `lcldrc
 
 对 `Mesh Set` 下明确声明的零面材质组，解析器会核对父网格、材质名称、组序号和终端路径，并要求保存的包围盒为 `(1,1,1,0,0,0)`、片段列表为空、源分组没有面或实例。全部符合时，`empty_group_match` 和 `accepted` 为真。此路径可用于读取节点覆盖记录，`checksum_match` 仍为假，`replayed_checksum` 为空。仅凭 `empty_mesh` 不能判断是否已确认匹配。
 
-对非空 3DS 网格，默认要求单片段校验值与保存值完全一致。`replayed_checksum` 提供可重算的值，`checksum_match` 表示校验是否命中，`accepted` 表示是否采用该路径。校验重算支持最多 2,048 个面的单片段分组，可处理长三角带、共享顶点和 UV 接缝。重算时跳过含重合顶点的面，同一组三个位置和对应 UV 完全相同的面保留最后一个。三个不同点共线时使用零法线。上述处理不改变源网格或调用方读取的几何。没有可用面、去重后同一条边关联超过 64 个面、分组超过 8 轮或超出计算预算时，重算值为空。转换方式的差异可能导致校验不符，校验一致也无法证明内容完全相同。设置 `options.accept_studio_bounds = true` 将额外接受校验缺失或不符的结构候选。NWD/NWC 校验规则保持不变。
+对非空 3DS 网格，默认要求片段校验值的数量、顺序和每个值都与保存记录一致。`checksum_match` 表示校验是否命中，`accepted` 表示是否采用该路径。
+
+- 单片段分组最多支持 2,048 个面。可重算时，结果在 `replayed_checksum` 中。
+- 对内部版本 72 的 NWF 全局路径表，多片段分组最多支持 65,535 个面和 65,535 个顶点。解析器先按连通性和空间位置拆分，再按旧版规则合并小片段。可重算时，`replayed_checksums` 指向只读序列，`replayed_checksum` 仍为空。同一分组的多个实例共享序列，各自与所在路径的记录比较。
+
+两种方式均可处理长三角带、共享顶点和 UV 接缝。重算时跳过含重合顶点的面，同一组三个位置和对应 UV 完全相同的面保留最后一个。三个不同点共线时使用零法线。上述处理不改变源网格或调用方读取的几何。没有可用面、去重后同一条边关联超过 64 个面、分组超过 8 轮、空间划分超过 32 层或超出计算预算时，重算值为空。转换方式的差异可能导致校验不符，校验一致也无法证明内容完全相同。设置 `options.accept_studio_bounds = true` 将额外接受校验缺失或不符的结构候选。NWD/NWC 校验规则保持不变。
 
 `load_project()` reads 3DS mesh references from `lcodp3ds0` with saved unit and transform overrides and a keyframe hierarchy. Use `ProjectSource::scene` for shared triangles, occurrences, materials and UVs. Use `project_world_matrix()` for metric placement. Include [nwd/studio.hpp](include/nwd/studio.hpp) to inspect `ProjectSource::studio` for node IDs, face groups, smoothing masks, texture channels, cameras and keys. `strip_faces` and `palette_vertices` map geometry slots back to source IDs. The scene uses the first keys. Names retain their original bytes. Only the count of 3DS lights is available.
 
@@ -947,7 +952,12 @@ Set `options.reader.products = true` to read saved selectors. For wire version 7
 
 For a declared zero-face material group under a `Mesh Set`, the reader checks the parent mesh, material name, group slot and terminal path. The saved box must be `(1,1,1,0,0,0)`, the fragment list must be empty and the source group must have no faces or instances. A match sets both `empty_group_match` and `accepted`. The path can resolve node overrides. It has no replayed checksum and `checksum_match` stays false. The `empty_mesh` flag alone does not confirm a match.
 
-By default, a nonempty 3DS mesh binding requires an exact match with the saved single-fragment checksum. `replayed_checksum` holds the reconstructed value when available. `checksum_match` records the comparison and `accepted` indicates whether the path was used. Replay handles long triangle strips, shared vertices and UV seams in single-fragment groups of up to 2,048 faces. Replay skips triangles with coincident corners and keeps the last face for each unordered set of three position/UV pairs. Three distinct collinear points yield a zero normal. These rules leave the source mesh and projected geometry unchanged. Replay returns no value if no faces remain, more than 64 remaining faces share an edge, grouping takes more than eight passes or the processing budget is exhausted. A difference can reflect conversion details. A match cannot prove identical content. Setting `options.accept_studio_bounds = true` also accepts structural candidates with missing or differing checksums. NWD/NWC validation is unchanged.
+By default, a nonempty 3DS mesh binding requires an exact match in fragment count, order and checksum values. `checksum_match` records the comparison and `accepted` indicates whether the path was used.
+
+- Single-fragment groups support up to 2,048 faces. When available, `replayed_checksum` holds the reconstructed value.
+- For the global path table of NWF internal version 72, multi-fragment groups support up to 65,535 faces and 65,535 vertices. The reader splits the mesh by connectivity and spatial extent, then merges small fragments using legacy rules. When available, `replayed_checksums` points to the read-only sequence and `replayed_checksum` stays empty. Occurrences of the same part share the sequence. Each occurrence is compared with its own saved path.
+
+Both modes handle long triangle strips, shared vertices and UV seams. Replay skips triangles with coincident corners and keeps the last face for each unordered set of three position/UV pairs. Three distinct collinear points yield a zero normal. These rules leave the source mesh and projected geometry unchanged. Replay returns no value if no faces remain, more than 64 remaining faces share an edge, grouping takes more than eight passes, spatial partitioning exceeds 32 levels or the processing budget is exhausted. A difference can reflect conversion details. A match cannot prove identical content. Setting `options.accept_studio_bounds = true` also accepts structural candidates with missing or differing checksums. NWD/NWC validation is unchanged.
 
 **材质、贴图和实例 / Materials, maps and occurrences**
 

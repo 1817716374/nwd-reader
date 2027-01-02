@@ -3554,7 +3554,7 @@ class Loader {
               "inline clash mask count");
       Mapping mapping(paths.size());
       const auto first_studio = out.studio_bindings.size();
-      std::vector<const std::optional<uint32_t> *> studio_keys;
+      std::vector<const studio_archive::Replay *> studio_keys;
       if (!empty_root && !paths.empty()) {
         require(leaves.size() <= options.reader.max_objects - root_visits,
                 "NWF path root expansion limit");
@@ -3674,9 +3674,12 @@ class Loader {
           require(out.studio_bindings.size() < options.reader.max_objects,
                   "3DS binding limit");
           const auto &studio = *out.sources[out.nodes[node].source].studio;
+          const bool multi = !local && out.sources[source_id].version == 72 &&
+                             p.fragment_checksums.size() > 1;
           const auto *key =
-              p.fragment_checksums.size() == 1 && p.fragment_checksums.front()
-                  ? studio_cache.request(studio, model(node), path)
+              multi || (p.fragment_checksums.size() == 1 &&
+                        p.fragment_checksums.front())
+                  ? studio_cache.request(studio, model(node), path, multi)
                   : nullptr;
           studio_keys.push_back(key);
           const bool empty_group =
@@ -3687,7 +3690,7 @@ class Loader {
               studio_archive::empty_group(studio, path, p, paths[p.parent]);
           out.studio_bindings.push_back({owner, static_cast<Id>(i), node, path,
                                          p.fragment_checksums.empty(), false,
-                                         {}, false, empty_group});
+                                         {}, false, empty_group, {}});
           continue;
         }
         if (found.size() == 1)
@@ -3702,17 +3705,20 @@ class Loader {
       for (size_t i = 0; i < studio_keys.size(); ++i) {
         auto &b = out.studio_bindings[first_studio + i];
         if (studio_keys[i]) {
-          b.replayed_checksum = *studio_keys[i];
-          b.checksum_match = b.replayed_checksum &&
-                             *b.replayed_checksum ==
-                                 paths[b.link].fragment_checksums.front();
+          const auto &saved = paths[b.link].fragment_checksums;
+          b.replayed_checksum = studio_keys[i]->single;
+          b.replayed_checksums = studio_keys[i]->multiple;
+          b.checksum_match = b.replayed_checksums
+                                 ? *b.replayed_checksums == saved
+                                 : b.replayed_checksum && saved.size() == 1 &&
+                                       *b.replayed_checksum == saved.front();
         }
         b.accepted = b.checksum_match || b.empty_group_match ||
                      options.accept_studio_bounds;
         if (b.accepted)
           mapping[b.link].emplace_back(b.node, b.path);
         else
-          missing((b.replayed_checksum
+          missing((b.replayed_checksum || b.replayed_checksums
                        ? "3DS replay checksum differs for NWF path "
                        : "3DS candidate without native fragment checksum for NWF path ") +
                   std::to_string(b.link));

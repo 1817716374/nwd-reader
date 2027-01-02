@@ -358,8 +358,9 @@ struct Topology {
         }
     return best;
   }
-  bool strips(std::vector<Id> &emitted, std::vector<Id> &lengths) {
-    for (auto it = order.rbegin(); it != order.rend(); ++it) {
+  bool strips(std::span<const Id> batch, std::vector<Id> &emitted,
+              std::vector<Id> &lengths) {
+    for (auto it = batch.rbegin(); it != batch.rend(); ++it) {
       Id i = *it;
       for (Id c = 3 * i; c < 3 * i + 3; ++c)
         if (corners[c].mate != none)
@@ -379,19 +380,203 @@ struct Topology {
       remove(c / 3);
       lengths.push_back(size);
     }
-    return emitted.size() == faces.size() + 2 * lengths.size();
+    return emitted.size() == batch.size() + 2 * lengths.size();
   }
 };
 
-inline std::optional<uint32_t> replay(const StudioMesh &mesh,
-                                      const StudioPart &part, const Geometry &g,
-                                      const Options &options) {
+// Legacy v72 splits a manifold along the longest viable box axis.
+// Preserve the original traversal within both halves and the frame of
+// the whole mesh. A crossing triangle belongs to its larger area side.
+struct Bounds {
+  Point lo, hi;
+  void extend(const Point &p) {
+    for (unsigned i = 0; i < 3; ++i) {
+      lo[i] = std::min(lo[i], p[i]);
+      hi[i] = std::max(hi[i], p[i]);
+    }
+  }
+  Bounds united(const Bounds &b) const {
+    Bounds result = *this;
+    result.extend(b.lo);
+    result.extend(b.hi);
+    return result;
+  }
+  double diagonal2() const {
+    auto d = difference(hi, lo);
+    return dot(d, d);
+  }
+  double midpoint(unsigned axis) const { return (lo[axis] + hi[axis]) * .5; }
+};
+
+inline bool positive_side(std::array<double, 3> t) {
+  const int above = (t[0] >= 0) + (t[1] >= 0) + (t[2] >= 0);
+  if (above == 0 || above == 3)
+    return above == 3;
+  for (unsigned i = 1; i < 3; ++i)
+    if ((t[i] >= 0) == (above == 1)) {
+      std::swap(t[0], t[i]);
+      break;
+    }
+  return (2 * t[0] * t[0] > (t[0] - t[1]) * (t[0] - t[2])) == (above == 1);
+}
+
+struct Fragment {
+  Bounds box;
+  size_t count;
+  std::vector<Id> vertices, lengths, strip;
+  void append(const Fragment &other) {
+    const auto base = static_cast<Id>(vertices.size());
+    for (auto id : other.strip)
+      strip.push_back(id + base);
+    vertices.insert(vertices.end(), other.vertices.begin(),
+                    other.vertices.end());
+    lengths.insert(lengths.end(), other.lengths.begin(), other.lengths.end());
+    count += other.count;
+    box = box.united(other.box);
+  }
+};
+
+using Faces = std::span<const Id>;
+struct SpatialSplit {
+  const std::vector<Point> &points;
+  const std::vector<Id> &slots;
+  std::vector<Id> order;
+  std::vector<Fragment> fragments;
+
+  bool split(Faces ids, unsigned depth = 0) {
+    if (depth > 32 || ids.empty())
+      return false;
+    const Point &first = points[slots[3 * ids.front()]];
+    Bounds box{first, first};
+    for (auto f : ids)
+      for (Id c = 3 * f; c < 3 * f + 3; ++c)
+        box.extend(points[slots[c]]);
+    if (ids.size() >= 1500) {
+      auto size = difference(box.hi, box.lo);
+      std::array<unsigned, 3> axes{0, 1, 2};
+      std::sort(axes.begin(), axes.end(), [&](auto a, auto b) {
+        return size[a] == size[b] ? a < b : size[a] > size[b];
+      });
+      std::vector<Id> high, low;
+      const auto minimum = std::min<size_t>(ids.size() / 10, 1500);
+      for (auto axis : axes) {
+        high.clear();
+        low.clear();
+        const auto mid = box.midpoint(axis);
+        for (Id f : ids) {
+          std::array<double, 3> distance;
+          for (Id j = 0; j < 3; ++j)
+            distance[j] = points[slots[3 * f + j]][axis] - mid;
+          (positive_side(distance) ? high : low).push_back(f);
+        }
+        if (high.size() > minimum && low.size() > minimum)
+          return split(high, depth + 1) && split(low, depth + 1);
+      }
+    }
+    order.insert(order.end(), ids.begin(), ids.end());
+    fragments.push_back({box, ids.size(), {}, {}, {}});
+    return true;
+  }
+};
+
+// A v72 merge concatenates encoded strips without sharing vertices
+// between inputs. Keep the first best pair and fill its vacated slot
+// from the tail. Both choices affect the saved fragment sequence.
+inline void merge_batch(std::span<Fragment> batch, std::vector<Fragment> &out) {
+  while (batch.size() > 1) {
+    size_t a = 0, b = 0;
+    double best = 0;
+    for (size_t i = 0; i < batch.size(); ++i) {
+      const auto &x = batch[i];
+      if (x.count >= 500)
+        continue;
+      const auto d = x.box.diagonal2();
+      for (size_t j = i + 1; j < batch.size(); ++j) {
+        const auto &y = batch[j];
+        if (y.count >= 500 || x.strip.empty() != y.strip.empty())
+          continue;
+        const double score =
+            x.box.united(y.box).diagonal2() - std::min(d, y.box.diagonal2());
+        if (!b || score < best) {
+          a = i;
+          b = j;
+          best = score;
+        }
+      }
+    }
+    if (!b)
+      break;
+    batch[a].append(batch[b]);
+    if (b != batch.size() - 1)
+      batch[b] = std::move(batch.back());
+    batch = batch.first(batch.size() - 1);
+  }
+  for (auto &f : batch)
+    out.push_back(std::move(f));
+}
+
+// Bisect on the most balanced axis. The two-ended partition determines
+// the initial order for each independent merge batch.
+inline bool partition_merge(std::span<Fragment> batch,
+                            std::vector<Fragment> &out, unsigned depth = 0) {
+  if (depth > 32)
+    return false;
+  if (batch.size() <= 50) {
+    merge_batch(batch, out);
+    return true;
+  }
+  Bounds box = batch.front().box;
+  for (const auto &f : batch)
+    box = box.united(f.box);
+  size_t balance = 0;
+  unsigned axis = 0;
+  auto below = [&](const Fragment &f, unsigned a) {
+    return f.box.midpoint(a) < box.midpoint(a);
+  };
+  for (unsigned a = 0; a < 3; ++a) {
+    size_t n = 0;
+    for (const auto &f : batch)
+      n += below(f, a);
+    const auto score = std::min(n, batch.size() - n);
+    if (score > balance) {
+      balance = score;
+      axis = a;
+    }
+  }
+  if (!balance)
+    return false;
+  size_t l = 0, r = batch.size();
+  while (l < r) {
+    if (below(batch[l], axis))
+      ++l;
+    else {
+      do {
+        --r;
+      } while (l < r && !below(batch[r], axis));
+      if (l < r)
+        std::swap(batch[l++], batch[r]);
+    }
+  }
+  return partition_merge(batch.first(l), out, depth + 1) &&
+         partition_merge(batch.subspan(l), out, depth + 1);
+}
+
+using Sequence = std::shared_ptr<const std::vector<uint32_t>>;
+struct Replay {
+  std::optional<uint32_t> single;
+  Sequence multiple;
+};
+
+inline Replay reconstruct(const StudioMesh &mesh, const StudioPart &part,
+                          const Geometry &g, const Options &options,
+                          bool multi) {
   const auto &source = g.strip_indices;
   const auto &palette = part.palette_vertices;
   const size_t count = part.strip_faces.size();
-  if (!count || count > 2048 || count > options.max_objects ||
-      count > options.max_decoded_chunk / 1024 || source.size() != 3 * count ||
-      palette.size() > 3 * count ||
+  if (!count || count > (multi ? 65535u : 2048u) ||
+      count > options.max_objects || count > options.max_decoded_chunk / 1024 ||
+      source.size() != 3 * count || palette.size() > 3 * count ||
+      palette.size() > 65535 ||
       (!part.faces.empty() && part.faces != part.strip_faces))
     return {};
   for (auto i : palette)
@@ -487,32 +672,63 @@ inline std::optional<uint32_t> replay(const StudioMesh &mesh,
   auto uv = [&](Id c) { return texture(slots[c]); };
   if (!graph.partition(uv))
     return {};
-  std::vector<Id> emitted, lengths, indices, strip;
-  emitted.reserve(slots.size());
-  lengths.reserve(count);
-  if (!graph.strips(emitted, lengths))
-    return {};
-  // Reuse is decided in double precision, before narrowing the archive.
-  std::vector<std::array<float, 3>> normals;
-  normals.reserve(emitted.size());
-  indices.reserve(emitted.size());
-  strip.reserve(emitted.size());
-  {
-    // Most positions have just one or two variants. Search only their
-    // local chain and cap total comparisons on high-valence geometry.
-    std::vector<Id> first(points.size(), none), previous;
+  // Build normals on the unsplit mesh. A boundary cuts strip adjacency
+  // only. Each leaf gets its own vertex table even if merged later.
+  SpatialSplit plan{points, slots, {}, {}};
+  if (multi) {
+    if (graph.faces.size() < 500)
+      return {};
+    plan.order.reserve(graph.faces.size());
+    for (size_t i = 0, j; i < graph.order.size(); i = j) {
+      auto group = graph.faces[graph.order[i]].group;
+      j = i + 1;
+      while (j < graph.order.size() &&
+             graph.faces[graph.order[j]].group == group)
+        ++j;
+      if (!plan.split(Faces(graph.order).subspan(i, j - i)))
+        return {};
+    }
+    if (plan.fragments.size() < 2)
+      return {};
+    graph.order.swap(plan.order);
+    size_t offset = 0;
+    for (Id i = 0; i < plan.fragments.size(); ++i)
+      for (size_t j = 0; j < plan.fragments[i].count; ++j)
+        graph.faces[graph.order[offset++]].group = i;
+    for (Id i = 0; i < corners.size(); ++i) {
+      auto &mate = corners[i].mate;
+      if (mate != none &&
+          graph.faces[i / 3].group != graph.faces[mate / 3].group)
+        mate = none;
+    }
+  } else {
+    plan.fragments.push_back({{}, graph.order.size(), {}, {}, {}});
+  }
+  std::vector<Id> emitted, previous, first(points.size(), none);
+  size_t offset = 0;
+  for (auto &frag : plan.fragments) {
+    auto &indices = frag.vertices;
+    auto &strip = frag.strip;
+    emitted.clear();
+    previous.clear();
+    auto ids = Faces(graph.order).subspan(offset, frag.count);
+    offset += frag.count;
+    if (!graph.strips(ids, emitted, frag.lengths))
+      return {};
+    // Reuse is decided in double precision, before narrowing the archive.
+    indices.reserve(emitted.size());
+    strip.reserve(emitted.size());
     previous.reserve(emitted.size());
     size_t budget = 64 * emitted.size();
     for (auto c : emitted) {
-      auto &v = corners[c];
-      auto &n = v.normal;
-      auto &head = first[v.position];
+      auto &head = first[corners[c].position];
       Id id = head;
       for (; id != none; id = previous[id]) {
         if (!budget)
           return {};
         --budget;
-        if (corners[emitted[id]].normal == n && uv(emitted[id]) == uv(c))
+        if (corners[emitted[id]].normal == corners[c].normal &&
+            uv(emitted[id]) == uv(c))
           break;
       }
       if (id == none) {
@@ -520,8 +736,7 @@ inline std::optional<uint32_t> replay(const StudioMesh &mesh,
         previous.push_back(head);
         head = id;
         strip.push_back(static_cast<Id>(indices.size()));
-        indices.push_back(slots[c]);
-        normals.push_back({float(n[0]), float(n[1]), float(n[2])});
+        indices.push_back(c);
       } else {
         previous.push_back(none);
         strip.push_back(strip[id]);
@@ -529,53 +744,90 @@ inline std::optional<uint32_t> replay(const StudioMesh &mesh,
     }
     if (indices.size() == strip.size())
       strip.clear();
+    for (auto c : indices)
+      first[corners[c].position] = none;
   }
-  // v72 uses float normals and 32-bit strip lengths. Source V is negated
-  // only in this archive, including signed zero.
-  ArchiveChecksum sink;
-  const auto n = static_cast<Id>(indices.size());
-  for (Id id : {100u, 94u, 101u, 60u, n})
-    sink.word(id);
-  for (auto id : indices) {
-    const auto v = difference(points[id], center);
-    const float xyz[] = {float(v[0]), float(v[1]), float(v[2])};
-    for (auto x : xyz)
-      if (!std::isfinite(x))
-        return {};
-    sink.append(xyz, sizeof(xyz));
+  // If there is only one small fragment it keeps its original slot.
+  // Otherwise untouched fragments precede the merged batches.
+  if (multi &&
+      std::count_if(plan.fragments.begin(), plan.fragments.end(),
+                    [](const Fragment &f) { return f.count < 500; }) > 1) {
+    std::vector<Fragment> small, combined;
+    for (auto &f : plan.fragments)
+      (f.count < 500 ? small : combined).push_back(std::move(f));
+    if (!partition_merge(small, combined) || combined.size() < 2)
+      return {};
+    plan.fragments.swap(combined);
   }
-  Id next = 102;
-  if (mesh.uv.empty())
-    sink.word(0);
-  else {
-    sink.word(next++);
-    sink.word(61);
-    sink.word(n);
+  std::vector<std::array<float, 3>> normals;
+  auto encode = [&](const Fragment &frag) -> std::optional<uint32_t> {
+    const auto &indices = frag.vertices;
+    const auto &lengths = frag.lengths;
+    const auto &strip = frag.strip;
+    // v72 uses float normals and 32-bit strip lengths. Source V is negated
+    // only in this archive, including signed zero.
+    ArchiveChecksum sink;
+    const auto n = static_cast<Id>(indices.size());
+    for (Id id : {100u, 94u, 101u, 60u, n})
+      sink.word(id);
     for (auto id : indices) {
-      const auto &v = mesh.uv.at(part.palette_vertices[id]);
-      const float uv[] = {v[0], -v[1]};
-      sink.append(uv, sizeof(uv));
+      const auto v = difference(points[slots[id]], center);
+      const float xyz[] = {float(v[0]), float(v[1]), float(v[2])};
+      for (auto x : xyz)
+        if (!std::isfinite(x))
+          return {};
+      sink.append(xyz, sizeof(xyz));
     }
+    Id next = 102;
+    if (mesh.uv.empty())
+      sink.word(0);
+    else {
+      sink.word(next++);
+      sink.word(61);
+      sink.word(n);
+      for (auto id : indices) {
+        const auto &v = mesh.uv.at(part.palette_vertices[slots[id]]);
+        const float uv[] = {v[0], -v[1]};
+        sink.append(uv, sizeof(uv));
+      }
+    }
+    sink.word(next);
+    sink.word(59);
+    sink.word(n);
+    normals.clear();
+    normals.reserve(indices.size());
+    for (auto id : indices) {
+      const auto &v = corners[id].normal;
+      normals.push_back({float(v[0]), float(v[1]), float(v[2])});
+    }
+    static_assert(sizeof(normals.front()) == 3 * sizeof(float));
+    sink.append(normals.data(), normals.size() * 3 * sizeof(float));
+    sink.word(0);
+    sink.word(static_cast<uint32_t>(lengths.size()));
+    sink.append(lengths.data(), lengths.size() * sizeof(Id));
+    sink.word(static_cast<uint32_t>(strip.size()));
+    sink.append(strip.data(), strip.size() * sizeof(Id));
+    sink.align(8);
+    return sink.sum;
+  };
+  if (!multi)
+    return {encode(plan.fragments.front()), {}};
+  auto keys = std::make_shared<std::vector<uint32_t>>();
+  keys->reserve(plan.fragments.size());
+  for (const auto &f : plan.fragments) {
+    auto key = encode(f);
+    if (!key)
+      return {};
+    keys->push_back(*key);
   }
-  sink.word(next);
-  sink.word(59);
-  sink.word(n);
-  static_assert(sizeof(normals.front()) == 3 * sizeof(float));
-  sink.append(normals.data(), normals.size() * 3 * sizeof(float));
-  sink.word(0);
-  sink.word(static_cast<uint32_t>(lengths.size()));
-  sink.append(lengths.data(), lengths.size() * sizeof(Id));
-  sink.word(static_cast<uint32_t>(strip.size()));
-  sink.append(strip.data(), strip.size() * sizeof(Id));
-  sink.align(8);
-  return sink.sum;
+  return {{}, std::move(keys)};
 }
 
 // A 3DS material group can be present even when it owns no triangles.
 // Require the original group, not a projection emptied by face filtering.
 // The caller already checked the unique hierarchical path and direct box.
-inline bool empty_group(const StudioData &data, Id path,
-                        const NwfPath &key, const NwfPath &parent) {
+inline bool empty_group(const StudioData &data, Id path, const NwfPath &key,
+                        const NwfPath &parent) {
   if (!key.terminal || key.flags != (1 | 2 | 4 | 16 | 64 | 256) ||
       key.type != 22 || key.class_name != "Mesh" || key.sibling < 0 ||
       !key.fragment_checksums.empty() || !key.bounds_bit16 ||
@@ -603,14 +855,15 @@ class Cache {
     const StudioMesh *mesh;
     const StudioPart *part;
     const Geometry *geometry;
-    std::optional<uint32_t> *result;
+    Replay *result;
+    bool multi;
   };
-  std::map<const StudioPart *, std::optional<uint32_t>> keys;
+  std::map<const StudioPart *, Replay> singles, multiples;
   std::vector<Task> pending;
 
 public:
-  const std::optional<uint32_t> *request(const StudioData &data,
-                                         const Model &model, Id path) {
+  const Replay *request(const StudioData &data, const Model &model, Id path,
+                        bool multi) {
     auto shape = data.shape_at(path);
     if (!shape || shape->instance == none || data.master_scale != 1)
       return {};
@@ -623,18 +876,33 @@ public:
       if (m.shading == 2 || m.face_map)
         return {};
     }
-    auto [it, fresh] = keys.try_emplace(&part);
+    auto [it, fresh] = (multi ? multiples : singles).try_emplace(&part);
     if (fresh)
-      pending.push_back(
-          {&mesh, &part, &model.geometries.at(part.geometry), &it->second});
+      pending.push_back({&mesh, &part, &model.geometries.at(part.geometry),
+                         &it->second, multi});
     return &it->second;
   }
   void run(const Options &opts) {
-    parallel_for(pending.size(), pending.size() < 32 ? 1 : opts.threads,
-                 [&](size_t i) {
-                   const auto &t = pending[i];
-                   *t.result = replay(*t.mesh, *t.part, *t.geometry, opts);
-                 });
+    // A single multi-fragment part can outweigh hundreds of simple meshes.
+    // Schedule the largest first, outside the regular 16-part batches.
+    auto mid = std::partition(pending.begin(), pending.end(),
+                              [](const Task &t) { return t.multi; });
+    std::sort(pending.begin(), mid, [](const Task &a, const Task &b) {
+      return a.part->strip_faces.size() > b.part->strip_faces.size();
+    });
+    const size_t large = static_cast<size_t>(mid - pending.begin());
+    const size_t grain = pending.size() >= 1024 ? 16 : 1;
+    const size_t jobs = large + (pending.size() - large + grain - 1) / grain;
+    auto threads = !large && pending.size() < 32 ? 1u : opts.threads;
+    parallel_for(jobs, threads, [&](size_t job) {
+      const auto first = job < large ? job : large + (job - large) * grain;
+      const auto end = job < large ? first + 1
+                                   : std::min(pending.size(), first + grain);
+      for (size_t i = first; i < end; ++i) {
+        const auto &t = pending[i];
+        *t.result = reconstruct(*t.mesh, *t.part, *t.geometry, opts, t.multi);
+      }
+    });
     pending.clear();
   }
 };

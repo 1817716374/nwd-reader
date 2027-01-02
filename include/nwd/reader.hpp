@@ -6132,6 +6132,9 @@ struct StudioBinding {
   // A terminal zero-length sequence and the empty box match a named
   // source material group with no faces. No checksum is synthesized.
   bool empty_group_match = false;
+  // Ordered v72 multi-fragment replay shared by occurrences of one part.
+  // checksum_match requires the complete sequence, including its order.
+  std::shared_ptr<const std::vector<uint32_t>> replayed_checksums;
 };
 struct DwfxSheet; // nwd/dwfx.hpp
 struct DwfxSelector {
