@@ -631,4 +631,284 @@ PresenterImageIndex::candidates(const PresenterImageUse &use) const {
   return std::span<const PresenterImageCandidate>(candidates_)
       .subspan(use.first_candidate, use.candidate_count);
 }
+
+struct PresenterMaterialIndex::Impl {
+  using Status = PresenterMaterialStatus;
+  using Match = PresenterMaterialMatch;
+  using Key = std::tuple<Id, bool, Id, Id>; // occurrence, scope, graph, path/object
+  using Origin = std::tuple<Id, Id, Id>; // source, block, material
+  struct Files {
+    std::vector<Id> external, inlined;
+  };
+  struct Context {
+    Status status = Status::unassigned;
+    Id block = none;
+    size_t expected = 0;
+  };
+  struct Occurrence {
+    const Model *model = nullptr;
+    Id end = none;
+    Status status = Status::unassigned;
+  };
+  const Project &project;
+  PresenterBindingIndex bindings;
+  std::vector<Occurrence> occurrences;
+  std::map<Key, std::vector<Id>> entries;
+  std::map<Origin, Files> resources;
+
+  // Check only the active namespace. Archive decoding can be partial while
+  // both selector tables are complete and safe to use.
+  using Directory = std::map<std::string_view, Context>;
+  static Directory directory(const ProjectSource &s) {
+    Directory result;
+    if (!s.products && !s.scene)
+      return result;
+    const auto &chunks = s.products ? s.products->chunks : s.scene->chunks;
+    detail::require(chunks.size() < none, "Presenter directory limit");
+    for (Id i = 0; i < chunks.size(); ++i) {
+      std::string_view name = chunks[i].name;
+      auto split = name.rfind('\\');
+      if (name.substr(split == name.npos ? 0 : split + 1) != "LcOwPresenterElement")
+        continue;
+      auto prefix = split == name.npos ? std::string_view{} : name.substr(0, split);
+      auto [it, inserted] = result.try_emplace(prefix);
+      auto &c = it->second;
+      if (!inserted) {
+        c.status = Status::ambiguous;
+        continue;
+      }
+      c.block = i;
+      c.status = Status::incomplete;
+      if (!s.products || i >= s.products->blocks.size())
+        continue;
+      const auto &block = s.products->blocks[i];
+      auto p = std::get_if<PresenterData>(&block.value);
+      if (!p || !p->selectors_decoded ||
+          (block.status != ProductStatus::decoded &&
+           block.status != ProductStatus::partial) ||
+          (s.scene && (p->implicit_node_map || p->model >= s.scene->models.size() ||
+                       s.scene->models[p->model].name != prefix)))
+        continue;
+      c.expected = p->material_bindings.size();
+      c.status = p->enabled.value_or(true) ? Status::unassigned
+                                         : Status::disabled_context;
+    }
+    return result;
+  }
+  Impl(const Project &p, uint64_t rows, uint64_t candidates, uint64_t files)
+      : project(p), bindings(p, rows, candidates), occurrences(p.nodes.size()) {
+    using detail::require;
+    const auto all = bindings.assignments();
+    require(all.size() < none, "Presenter material index limit");
+    std::vector<Directory> directories;
+    directories.reserve(p.sources.size());
+    for (const auto &s : p.sources)
+      directories.push_back(directory(s));
+    std::vector<Context> contexts(p.nodes.size());
+    std::vector<Id> stack;
+    for (Id i = 0; i < p.nodes.size(); ++i) {
+      const auto &n = p.nodes[i];
+      while (!stack.empty() && stack.back() != n.parent) {
+        occurrences[stack.back()].end = i;
+        stack.pop_back();
+      }
+      require(n.parent == none || !stack.empty(), "Presenter project preorder");
+      stack.push_back(i);
+      if (n.source == none)
+        continue;
+      require(n.source < p.sources.size(), "Presenter occurrence source");
+      const auto &s = p.sources[n.source];
+      std::string_view prefix;
+      if (s.nwf) {
+        prefix = s.nwf->path_map_namespace;
+        if (!s.products)
+          contexts[i].status = Status::incomplete;
+      } else if (s.scene && n.model != none) {
+        require(n.model < s.scene->models.size(), "Presenter occurrence model");
+        const auto &m = s.scene->models[n.model];
+        occurrences[i].model = &m;
+        prefix = m.name;
+      } else {
+        continue;
+      }
+      const auto &dir = directories[n.source];
+      if (auto hit = dir.find(prefix); hit != dir.end())
+        contexts[i] = hit->second;
+    }
+    for (Id i = 0; i < all.size(); ++i) {
+      const auto &a = all[i];
+      const auto &b = a.target;
+      if (b.kind != ProductBindingKind::presenter_material)
+        continue;
+      auto &c = contexts[b.owner];
+      if (c.status == Status::ambiguous)
+        continue;
+      if (c.block != b.block || !c.expected) {
+        c.status = Status::incomplete;
+        continue;
+      }
+      --c.expected;
+      if (b.status == ProductBindingStatus::empty ||
+          b.status == ProductBindingStatus::native_cloud ||
+          b.status == ProductBindingStatus::native_rfa)
+        continue;
+      if (b.status != ProductBindingStatus::resolved) {
+        c.status = Status::incomplete;
+        continue;
+      }
+      Id node = b.node, path = b.path;
+      if (b.project_root) {
+        require(node == b.owner && path == none, "Presenter root target");
+        node = p.nodes[node].root_overrides.partition_node;
+        if (node == none) {
+          c.status = Status::incomplete;
+          continue;
+        }
+        require(node < p.nodes.size(), "Presenter partition target");
+        if (occurrences[node].model)
+          path = 0;
+      }
+      require(node < p.nodes.size() && node >= b.owner &&
+                  node < occurrences[b.owner].end,
+              "Presenter target outside owner");
+      entries[key(node, path, b.node_scope)].push_back(i);
+    }
+    for (Id i = 0; i < p.nodes.size(); ++i) {
+      const auto &c = contexts[i];
+      const Id parent = p.nodes[i].parent;
+      auto status = c.status;
+      if (status == Status::unassigned && c.expected)
+        status = Status::incomplete;
+      if (parent != none && occurrences[parent].status != Status::unassigned)
+        status = occurrences[parent].status;
+      occurrences[i].status = status;
+    }
+    for (auto &[k, list] : entries)
+      std::sort(list.begin(), list.end(), [&](Id x, Id y) {
+        const auto &a = all[x].target, &b = all[y].target;
+        return a.owner != b.owner ? a.owner < b.owner : a.record > b.record;
+      });
+    auto collect = [&](const auto &refs, auto field) {
+      require(refs.size() < none, "Presenter resource index limit");
+      for (Id i = 0; i < refs.size(); ++i) {
+        const auto &r = refs[i];
+        if (r.owner_kind != PresenterResourceOwnerKind::material ||
+            r.block == none || r.entity == none)
+          continue;
+        require(files > 0, "Presenter material file limit");
+        --files;
+        (resources[{r.source, r.block, r.entity}].*field).push_back(i);
+      }
+    };
+    collect(p.presenter_resources, &Files::external);
+    collect(p.inline_presenter_resources, &Files::inlined);
+  }
+  Key key(Id node, Id path, bool shared) const {
+    detail::require(node < occurrences.size(), "Presenter query node");
+    const auto *m = occurrences[node].model;
+    if (!m) {
+      detail::require(path == none && project.nodes[node].root_overrides.generated,
+                      "Presenter query partition");
+      return {node, shared, none, none};
+    }
+    detail::require(path < m->paths.size(), "Presenter query path");
+    if (!shared)
+      return {node, false, none, path};
+    auto ref = path_reference(*m, path);
+    return {node, true, ref.graph, ref.object};
+  }
+  std::span<const Id> exact(Id node, Id path, bool shared) const {
+    auto it = entries.find(key(node, path, shared));
+    if (it == entries.end())
+      return {};
+    return it->second;
+  }
+  Match level(Id node, Id path, Match inherited = {}) const {
+    for (bool shared : {false, true}) {
+      auto list = exact(node, path, shared);
+      if (list.empty())
+        continue;
+      const auto &a = bindings.assignments()[list.front()];
+      // A null replaces earlier entries at this key only.
+      if (a.material == none)
+        continue;
+      const auto &block = project.sources[a.source].products->blocks[a.target.block];
+      const auto &e = std::get<PresenterData>(block.value).materials[a.material];
+      auto status = Status::matched;
+      if (e.mode_saved && e.mode >= 2)
+        status = e.mode == 2 ? Status::stub : Status::unknown_mode;
+      return {status, node, path, &a};
+    }
+    return inherited;
+  }
+  Match ancestors(Id node) const {
+    for (Id i = project.nodes[node].parent; i != none; i = project.nodes[i].parent)
+      if (project.nodes[i].root_overrides.generated) {
+        auto hit = level(i, none);
+        if (hit.assignment)
+          return hit;
+      }
+    return {};
+  }
+  static Id parent(const Model &model, Id path) {
+    Id up = model.paths[path].parent;
+    detail::require(path ? up < path : up == none, "Presenter path parent");
+    return up;
+  }
+};
+PresenterMaterialIndex::PresenterMaterialIndex(const Project &project,
+                                               uint64_t rows, uint64_t candidates,
+                                               uint64_t files)
+    : impl_(std::make_shared<Impl>(project, rows, candidates, files)) {}
+const PresenterBindingIndex &PresenterMaterialIndex::bindings() const noexcept {
+  return impl_->bindings;
+}
+std::span<const Id> PresenterMaterialIndex::exact(Id node, Id path,
+                                                   bool shared) const {
+  return impl_->exact(node, path, shared);
+}
+PresenterMaterialMatch PresenterMaterialIndex::resolve(Id node, Id path) const {
+  const auto &d = *impl_;
+  (void)d.key(node, path, false);
+  const auto &occ = d.occurrences[node];
+  if (occ.status != PresenterMaterialStatus::unassigned)
+    return {occ.status};
+  for (;;) {
+    auto hit = d.level(node, path);
+    if (hit.assignment)
+      return hit;
+    if (!occ.model || !path)
+      break;
+    path = Impl::parent(*occ.model, path);
+  }
+  return d.ancestors(node);
+}
+std::vector<PresenterMaterialMatch>
+PresenterMaterialIndex::paths(Id node, uint64_t max_paths) const {
+  const auto &d = *impl_;
+  detail::require(node < d.occurrences.size() && d.occurrences[node].model,
+                  "Presenter paths model");
+  const auto &occ = d.occurrences[node];
+  const auto &m = *occ.model;
+  detail::require(m.paths.size() <= max_paths && m.paths.size() < none,
+                  "Presenter path limit");
+  std::vector<PresenterMaterialMatch> out(m.paths.size(), {occ.status});
+  if (occ.status != PresenterMaterialStatus::unassigned || d.entries.empty())
+    return out;
+  const auto root = d.ancestors(node);
+  for (Id path = 0; path < m.paths.size(); ++path) {
+    auto up = Impl::parent(m, path);
+    out[path] = d.level(node, path, up == none ? root : out[up]);
+  }
+  return out;
+}
+PresenterMaterialFiles
+PresenterMaterialIndex::files(const PresenterAssignment &a) const noexcept {
+  if (a.target.kind == ProductBindingKind::presenter_material && a.material != none) {
+    auto it = impl_->resources.find({a.source, a.target.block, a.material});
+    if (it != impl_->resources.end())
+      return {it->second.external, it->second.inlined};
+  }
+  return {};
+}
 } // namespace nwd

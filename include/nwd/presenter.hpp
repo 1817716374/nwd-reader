@@ -151,6 +151,44 @@ public:
   find(Id source, Id block, ProductBindingKind kind, Id record) const noexcept;
 };
 
+// Saved user-material dictionary, independent of appearance overrides and
+// inline model attributes. An incomplete context may hide another assignment.
+enum class PresenterMaterialStatus {
+  unassigned, matched, incomplete, ambiguous, disabled_context, stub, unknown_mode
+};
+struct PresenterMaterialMatch {
+  PresenterMaterialStatus status = PresenterMaterialStatus::unassigned;
+  Id node = none, path = none; // winning level, path == none for generated roots
+  const PresenterAssignment *assignment = nullptr; // borrows the index
+};
+struct PresenterMaterialFiles {
+  std::span<const Id> resources; // Project::presenter_resources
+  std::span<const Id> inline_resources; // Project::inline_presenter_resources
+};
+// Borrows an immutable Project loaded with reader.products enabled.
+// Build once, then share across readers. Results borrow the index.
+class PresenterMaterialIndex {
+  struct Impl;
+  std::shared_ptr<const Impl> impl_;
+
+public:
+  explicit PresenterMaterialIndex(const Project &, uint64_t max_rows = 20000000,
+                                  uint64_t max_candidates = 20000000,
+                                  uint64_t max_files = 20000000);
+  PresenterMaterialIndex(const Project &&, uint64_t = 0, uint64_t = 0,
+                         uint64_t = 0) = delete;
+  const PresenterBindingIndex &bindings() const noexcept;
+  // Indices into bindings().assignments(), outer owner first, latest
+  // record first within a block. Includes nulls and overridden records.
+  // Pass path == none only for a generated NWF partition occurrence.
+  std::span<const Id> exact(Id node, Id path, bool node_scope) const;
+  PresenterMaterialMatch resolve(Id node, Id path) const;
+  // One entry per Model::paths slot in parent-before-child order.
+  std::vector<PresenterMaterialMatch> paths(Id node,
+                                            uint64_t max_paths = 20000000) const;
+  PresenterMaterialFiles files(const PresenterAssignment &) const noexcept;
+};
+
 // Evidence for an inline material on one exact project occurrence.
 // An embedded leaf match alone does not prove byte identity. No candidate
 // changes the saved path, resolution status or bytes of the inline record.

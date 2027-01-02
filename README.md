@@ -2485,6 +2485,32 @@ void inspect_bindings(const nwd::Project &project) {
 }
 ```
 
+**查询继承的 Presenter 材质 / Resolving inherited Presenter materials**
+
+开启 `ProjectOptions::reader.products`，让工程的生命周期覆盖索引使用期，查询期间保持工程不变。对每个模型出现位置，可用 `resolve(node, path)` 单查或用 `paths(node)` 批量读取，再以 `Instance::path` 取结果。每层先查路径，再查共享节点，两者都没有非空值才向父级查找。同键由外层 NWF 覆盖，块内以最后一条为准。空值只清除该键。结果的 `node` 和 `path` 表示命中层级，`assignment->target` 保留原始选择位置。
+
+Enable `ProjectOptions::reader.products` and keep the project alive and unchanged while using the index. For each model occurrence, call `resolve(node, path)` or use `Instance::path` to index the result of `paths(node)`. Each level checks the exact path and then the shared node before moving to its parent. For the same key, the outer NWF wins and the last record in a block wins. A null clears only that key. The result identifies the winning level in `node` and `path`, while `assignment->target` preserves the original selector.
+
+```cpp
+void inspect_materials(const nwd::Project &project, nwd::Id model_node) {
+  nwd::PresenterMaterialIndex index(project);
+  const auto by_path = index.paths(model_node);
+  for (const auto &hit : by_path) {
+    if (hit.status != nwd::PresenterMaterialStatus::matched)
+      continue;
+    const auto &a = *hit.assignment;
+    const auto files = index.files(a);
+    std::cout << a.source << ' ' << a.target.block << ' ' << a.material
+              << ' ' << files.resources.size() << ' '
+              << files.inline_resources.size() << '\n';
+  }
+}
+```
+
+`exact(node, path, node_scope)` 返回 `bindings().assignments()` 的下标，包含被覆盖和置空的记录。文件下标分别对应工程的 `presenter_resources` 和 `inline_presenter_resources`。结果借用索引。只有 `unassigned` 表示未找到已保存的用户材质。其他诊断状态需检查原始记录。该接口依据 2013 版的字典查找规则，模型内联属性、外观覆盖、纹理坐标及最终显示效果另行处理。
+
+`exact(node, path, node_scope)` returns indices into `bindings().assignments()`, including overridden and null records. File indices refer to the project's `presenter_resources` and `inline_presenter_resources`, respectively. Results borrow the index. Only `unassigned` indicates that no saved user material was found. Inspect the raw records for diagnostic states. The lookup follows the 2013 dictionary rules. Inline model attributes, appearance overrides, texture coordinates and final rendering are separate.
+
 `PresenterData::selectors_decoded` 只表示外层记录和选择表已读完。内部归档可能仍为部分解析。检查 `ProductBlock::status`、`LightWorksArchive::complete` 和目标状态，分别判断记录、归档和关联是否完整。
 
 `PresenterData::selectors_decoded` indicates that the outer payload and selector lists were consumed. An inner archive may remain partial. Check `ProductBlock::status`, `LightWorksArchive::complete` and the target status independently.
