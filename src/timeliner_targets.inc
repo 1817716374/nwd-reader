@@ -1,0 +1,116 @@
+// Same roots, binding policy, conversions and per-model subtree walk as
+// Animator and saved material targets. No second membership traversal.
+namespace {
+// SelectFragIt tests the entire path chain. Compute inheritance in
+// parent-first order once per shared source, never across placements.
+void timeline_visibility(MembershipReader &reader, TimeLinerTargets &result) {
+  auto &visibility = result.source_visibility;
+  reader.work(result.instances.size());
+  require(result.instances.size() <= reader.limits.max_records,
+          "TimeLiner visibility limit");
+  reader.limits.max_records -= result.instances.size();
+  visibility.resize(result.instances.size());
+  std::map<const Model *, std::pair<Id, Id>> seen;
+  for (const auto &t : result.scope.targets) {
+    if (!t.count || t.family != none || t.cloud != none)
+      continue;
+    auto &scene = *reader.context.target(t.node);
+    auto &m = scene.models.at(t.model);
+    auto [it, fresh] = seen.try_emplace(&m, t.first, t.count);
+    require(it->second.first == t.first && it->second.second == t.count &&
+                t.path == 0,
+            "TimeLiner source range mismatch");
+    if (!fresh)
+      continue;
+    reader.work(m.paths.size());
+    auto &index =
+        reader.overrides
+            .try_emplace(&scene, scene, reader.search->max_override_records)
+            .first->second;
+    std::vector<TimeLinerVisibility> paths(m.paths.size());
+    for (Id i = 0; i < m.paths.size(); ++i) {
+      if (i) {
+        auto parent = m.paths[i].parent;
+        require(parent < i, "TimeLiner path order");
+        const auto &outer = paths[parent];
+        if (outer.hidden_by != none ||
+            outer.status != NodeOverrideStatus::resolved) {
+          paths[i] = outer;
+          continue;
+        }
+      }
+      auto state = index.resolve(t.model, i);
+      paths[i].status = state.status;
+      if (state.status == NodeOverrideStatus::resolved && (state.flags & 1))
+        paths[i].hidden_by = i;
+    }
+    for (Id j = t.first; j < t.first + t.count; ++j)
+      visibility[j] = paths.at(m.instances.at(result.instances[j]).path);
+  }
+}
+TimeLinerTargets timeline_targets(detail::SavedPathContext context, Id block,
+                                  const SelectionSearchOptions &options,
+                                  TimeLinerEventOptions events,
+                                  std::span<const AnimatorFamily> families,
+                                  std::span<const AnimatorCloud> clouds) {
+  MembershipReader reader(context, options.limits);
+  reader.search = &options;
+  TimeLinerTargets result;
+  result.membership = reader.tasks(block, events);
+  auto &membership = result.membership;
+  auto &timeline = membership.timeline;
+  const auto &saved = std::get<SavedItems>(reader.data.blocks.at(block).value);
+  AnimatorReader expansion(reader, families, clouds);
+  auto &map = expansion.out;
+  result.owner = map.owner = context.owner;
+  result.block = map.block = block;
+  expansion.prepare_conversions();
+  map.selections.groups = std::move(membership.groups);
+  auto count = map.selections.groups.size();
+  require(count < none, "TimeLiner group count");
+  map.groups.resize(count);
+  std::vector<bool> done(count);
+  reader.work(membership.task_groups.size());
+  for (size_t i = 0; i < membership.task_groups.size(); ++i) {
+    Id group = membership.task_groups[i];
+    if (group == none || done.at(group))
+      continue;
+    expansion.expand(group, saved,
+                     timeline.playback.source.tree.nodes.at(i).item);
+    done[group] = true;
+  }
+  // Include the full model in the same batch. The default is the complement
+  // of task initial selections, not an extra write on every selected object.
+  bool ready = timeline.playback.status == TimeLinerPlaybackStatus::ready;
+  if (ready) {
+    reader.record(count);
+    expansion.current_group = static_cast<Id>(count);
+    expansion.all(map.groups.emplace_back(), none, saved, none);
+  }
+  expansion.finish_targets();
+  if (ready) {
+    result.scope = std::move(map.groups.back());
+    map.groups.pop_back();
+  }
+  membership.groups = std::move(map.selections.groups);
+  result.groups = std::move(map.groups);
+  result.instances = std::move(map.instances);
+  if (ready && options.source_overrides)
+    timeline_visibility(reader, result);
+  result.stats = std::move(reader.stats);
+  return result;
+}
+} // namespace
+TimeLinerTargets timeliner_targets(const Scene &scene, Id block,
+                                   const SelectionSearchOptions &options,
+                                   TimeLinerEventOptions events) {
+  return timeline_targets({&scene}, block, options, events, {}, {});
+}
+TimeLinerTargets timeliner_targets(const Project &project, Id owner, Id block,
+                                   const SelectionSearchOptions &options,
+                                   TimeLinerEventOptions events,
+                                   std::span<const AnimatorFamily> families,
+                                   std::span<const AnimatorCloud> clouds) {
+  return timeline_targets({nullptr, &project, owner}, block, options, events,
+                          families, clouds);
+}

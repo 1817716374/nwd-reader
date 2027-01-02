@@ -1840,6 +1840,44 @@ nwd::SelectionSearchResult find_saved(const nwd::Project& project,
 - 任务使用 `search_timeliner_members(project, owner, task_block, options)`，按 `membership.task_groups` 查找 `membership.groups`。仅需判断一个路径时可复用 `NodeQuery::match`，按需提供该路径的 GUID 和 `NodeOverrideIndex` 结果。查询和索引借用的源数据必须保持有效且不变。
 - For tasks, call `search_timeliner_members(project, owner, task_block, options)` and follow `membership.task_groups` into `membership.groups`. For individual paths, reuse `NodeQuery::match` with the GUID and override results for that exact path when needed. Keep borrowed data alive and unchanged while using queries and indexes.
 
+**TimeLiner 任务、片段与外观事件 / TimeLiner tasks, fragments and appearance events**
+
+`timeliner_targets` 接受场景和任务块，或工程、引用节点和任务块。它复用选择查询，把路径子树映射到实例范围。用 `membership.task_groups[task]` 从时间线节点查组号，跳过 `none`。组内每个 `target` 的 `first/count` 指向 `instances`。同一模型的不同放置可共用实例编号，识别目标时还要保留节点、模型和转换来源。禁用任务仍保留关联，可用 `timeline.tasks[task].active` 核对。
+
+Call `timeliner_targets` with a scene and task block, or a project, occurrence node and task block. It evaluates selection membership and maps subtrees to instance ranges. Follow `membership.task_groups[task]` from a timeline node to a group, skipping `none`. Each target's `first/count` selects model-local IDs in `instances`. Keep the node, model and conversion source with those IDs across repeated placements. Disabled tasks retain their links. Check `timeline.tasks[task].active` separately.
+
+```cpp
+#include <nwd/timeliner_targets.hpp>
+
+void inspect_tasks(const nwd::Project& project, nwd::Id owner,
+                   nwd::Id task_block) {
+    nwd::SelectionSearchOptions options;
+    options.source_overrides = true;
+    auto map = nwd::timeliner_targets(project, owner, task_block, options);
+    const nwd::TimeLinerTargetIndex index(map);
+    const auto& timeline = map.membership.timeline;
+    for (nwd::Id i = 0; i < index.spans().size(); ++i) {
+        const auto& span = index.spans()[i];
+        auto ids = std::span(map.instances).subspan(span.first, span.count);
+        auto trace = index.trace(i);
+        for (const auto& change : trace.changes) {
+            const auto& event = timeline.events.at(change.event);
+            // event.node, event.state, change.offset_seconds, ids
+            (void)event;
+        }
+        (void)ids;
+    }
+}
+```
+
+`TimeLinerTargetIndex` 借用只读的 `map`。每段记录相同的选择来源和模型初始状态适用性。模型默认范围排除在裁剪日期之前已选中且有初始状态的任务目标。若选择不完整，`model_default` 可能是 `uncertain`。检查 `scope.gaps`、`index.incomplete()` 和 `index.unselected()`。开启 `source_overrides` 后，`source_visibility.hidden_by` 给出最外层隐藏路径，`hidden()` 无值表示无法判断。这里只检查源场景，工程叠加和运行时状态需另行处理。
+
+The index borrows the unchanged map. Each span shares a set of contributing selections and a model-default status. Task initial selections exclude fragments from the default before date clipping. Incomplete selections can leave `model_default` uncertain. Inspect `scope.gaps`, `index.incomplete()` and `index.unselected()`. With `source_overrides`, `source_visibility.hidden_by` identifies the outermost hidden path. An empty `hidden()` means unknown. This check covers source scenes only, excluding project overlays and runtime state.
+
+`trace(i)` 按需返回初始状态和日期事件，保留模式零。先列初始阶段，再按裁剪后的整数秒列日期事件。`simultaneous` 标出同一阶段同秒的多次写入、可见性和调色板冲突或不确定状态，不指定最终优先级。动画与脚本另查 `timeline.bindings` 和 `timeline.actions`。
+
+`trace(i)` lists initial states first, then dated events in clipped integer seconds, retaining mode zero. `simultaneous` identifies multiple writes within one phase and second, including visibility or palette conflicts and unresolved states. No final precedence is assumed. For animations and scripts use `timeline.bindings` and `timeline.actions`.
+
 **碰撞、动画和脚本中的选择 / Selections in clashes, animations and scripts**
 
 ```cpp

@@ -287,6 +287,9 @@ struct TimeLinerEventTask {
   bool active = false, duplicate_type = false;
   TimeLinerSelectionForm form{};
   Id locator = none; // report.selections, also used for search scopes
+  // Exclusion from the model default is computed before date clipping.
+  // Missing if the task's simulation-start state could not be read.
+  std::optional<bool> initial_selection;
 };
 enum class TimeLinerBindingStatus : uint8_t {
   unresolved, unsupported_target, missing_scene, unknown_behavior,

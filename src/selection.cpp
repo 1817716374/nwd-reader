@@ -4,6 +4,7 @@
 #include <set>
 #include <nwd/search.hpp>
 #include <nwd/animator.hpp>
+#include <nwd/timeliner_targets.hpp>
 #include <nwd/saved_materials.hpp>
 #include <nwd/material_overlay.hpp>
 #include <cmath>
@@ -1331,6 +1332,7 @@ BlockSearchResult search_block_members(const Project &p, Id owner, Id block,
 }
 
 #include "animator.inc"
+#include "timeliner_targets.inc"
 #include "saved_materials.inc"
 #include "material_overlay.inc"
 } // namespace nwd

@@ -177,13 +177,72 @@ struct ScheduledRange {
   }
 };
 void charge_work(SelectionMemberLimits &limits, size_t n) {
-  detail::require(n <= limits.max_work, "Animator selection work limit");
+  detail::require(n <= limits.max_work, "selection range work limit");
   limits.max_work -= n;
 }
 void charge_records(SelectionMemberLimits &limits, size_t n = 1) {
-  detail::require(n <= limits.max_records, "Animator selection record limit");
+  detail::require(n <= limits.max_records, "selection range record limit");
   limits.max_records -= n;
 }
+void add_ranges(std::vector<ScheduledRange> &ranges, const AnimatorGroup &source,
+                Id i, Id group, size_t instances, SelectionMemberLimits &limits) {
+  using detail::require;
+  auto &targets = source.targets;
+  charge_work(limits, targets.size());
+  require(targets.size() < none, "selection target count");
+  for (Id j = 0; j < targets.size(); ++j) {
+    auto &t = targets[j];
+    if (!t.count)
+      continue;
+    require(t.count < none - t.first && size_t(t.first) + t.count <= instances,
+            "selection target range");
+    charge_records(limits);
+    ranges.push_back({i, group, j, &t});
+  }
+}
+void sort_ranges(std::vector<ScheduledRange> &ranges) {
+  std::sort(ranges.begin(), ranges.end(),
+            [](const ScheduledRange &a, const ScheduledRange &b) {
+              if (a.scope() != b.scope())
+                return a.scope() < b.scope();
+              return std::tie(a.value->first, a.order, a.target) <
+                     std::tie(b.value->first, b.order, b.target);
+            });
+}
+template <class Emit>
+void sweep_ranges(const std::vector<ScheduledRange> &ranges,
+                  SelectionMemberLimits &limits, Emit emit) {
+  // Sweep one placement at a time. Sort active slots by application order,
+  // independent of which selected path starts first.
+  std::map<Id, const ScheduledRange *> active;
+  std::multimap<Id, Id> stops;
+  for (size_t i = 0; i < ranges.size();) {
+    const auto &scope = ranges[i];
+    Id pos = scope.value->first;
+    while (true) {
+      while (!stops.empty() && stops.begin()->first == pos) {
+        active.erase(stops.begin()->second);
+        stops.erase(stops.begin());
+      }
+      while (i < ranges.size() && ranges[i].scope() == scope.scope() &&
+             ranges[i].value->first == pos) {
+        auto &r = ranges[i++];
+        detail::require(active.emplace(r.order, &r).second,
+                        "overlapping targets within selection");
+        stops.emplace(pos + r.value->count, r.order);
+      }
+      if (active.empty())
+        break;
+      Id next = stops.begin()->first;
+      if (i < ranges.size() && ranges[i].scope() == scope.scope())
+        next = std::min(next, ranges[i].value->first);
+      charge_work(limits, active.size());
+      emit(*scope.value, pos, next, active);
+      pos = next;
+    }
+  }
+}
+
 std::vector<ScheduledRange> scheduled_ranges(const AnimatorMap &map,
                                              const AnimatorSchedule &schedule,
                                              SelectionMemberLimits &limits,
@@ -228,27 +287,9 @@ std::vector<ScheduledRange> scheduled_ranges(const AnimatorMap &map,
       charge_records(limits);
       incomplete.push_back(track);
     }
-    auto &targets = map.groups[group].targets;
-    charge_work(limits, targets.size());
-    require(targets.size() < none, "Animator selection target count");
-    for (Id j = 0; j < targets.size(); ++j) {
-      auto &t = targets[j];
-      if (!t.count)
-        continue;
-      require(t.count < none - t.first &&
-                  size_t(t.first) + t.count <= map.instances.size(),
-              "Animator selection target range");
-      charge_records(limits);
-      ranges.push_back({i, group, j, &t});
-    }
+    add_ranges(ranges, map.groups[group], i, group, map.instances.size(), limits);
   }
-  std::sort(ranges.begin(), ranges.end(),
-            [](const ScheduledRange &a, const ScheduledRange &b) {
-              if (a.scope() != b.scope())
-                return a.scope() < b.scope();
-              return std::tie(a.value->first, a.order, a.target) <
-                     std::tie(b.value->first, b.order, b.target);
-            });
+  sort_ranges(ranges);
   return ranges;
 }
 } // namespace
@@ -291,43 +332,17 @@ AnimatorTransformIndex::AnimatorTransformIndex(const AnimatorMap &map,
   auto ranges = scheduled_ranges(map, schedule, limits, incomplete_);
   charge_records(limits, schedule.tracks.size());
   schedule_ = schedule;
-  // Sweep one placement at a time. Sort active slots by application order,
-  // independent of which selected path starts first.
-  std::map<Id, const ScheduledRange *> active;
-  std::multimap<Id, Id> stops;
-  for (size_t i = 0; i < ranges.size();) {
-    const auto &scope = ranges[i];
-    Id pos = scope.value->first;
-    while (true) {
-      while (!stops.empty() && stops.begin()->first == pos) {
-        active.erase(stops.begin()->second);
-        stops.erase(stops.begin());
-      }
-      while (i < ranges.size() && ranges[i].scope() == scope.scope() &&
-             ranges[i].value->first == pos) {
-        auto &r = ranges[i++];
-        detail::require(active.emplace(r.order, &r).second,
-                        "overlapping targets within Animator selection");
-        stops.emplace(pos + r.value->count, r.order);
-      }
-      if (active.empty())
-        break;
-      Id next = stops.begin()->first;
-      if (i < ranges.size() && ranges[i].scope() == scope.scope())
-        next = std::min(next, ranges[i].value->first);
-      charge_work(limits, active.size());
-      charge_records(limits, 1 + active.size());
-      detail::require(active.size() < none - contributors_.size(),
-                      "Animator contributor limit");
-      auto &t = *scope.value;
-      spans_.push_back({t.node, t.model, t.family, pos, next - pos,
-                        static_cast<Id>(contributors_.size()),
-                        static_cast<Id>(active.size()), t.cloud});
-      for (auto &[slot, r] : active)
-        contributors_.push_back({slot, r->group, r->target});
-      pos = next;
-    }
-  }
+  sweep_ranges(ranges, limits, [&](const AnimatorTarget &t, Id pos, Id next,
+                                   const auto &active) {
+    charge_records(limits, 1 + active.size());
+    detail::require(active.size() < none - contributors_.size(),
+                    "Animator contributor limit");
+    spans_.push_back({t.node, t.model, t.family, pos, next - pos,
+                      static_cast<Id>(contributors_.size()),
+                      static_cast<Id>(active.size()), t.cloud});
+    for (auto &[slot, r] : active)
+      contributors_.push_back({slot, r->group, r->target});
+  });
 }
 
 AnimatorTransforms

@@ -1,5 +1,6 @@
 #include "internal.hpp"
 #include "nwd/animator.hpp"
+#include "nwd/timeliner_targets.hpp"
 #include "rotation.hpp"
 #include "clip_box.hpp"
 #include <limits>
@@ -148,5 +149,6 @@ std::vector<AnimationItemInfo> analyze_animation(const SavedItems &saved,
 #include "animator_frame.inc"
 #include "animator_timeline.inc"
 #include "animator_schedule.inc"
+#include "timeliner_index.inc"
 #include "animator_timeliner.inc"
 } // namespace nwd

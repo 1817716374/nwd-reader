@@ -2084,8 +2084,16 @@ struct TlDefinitions {
           v = &*defs.default_status;
         else {
           const auto &states = defs.task_types[link.index].states;
-          if (i >= states.size())
+          if (i >= states.size()) {
+            // The legacy reader initializes omitted slots to the canonical
+            // inactive state before reading the version-dependent tail.
+            // Preserve missing entries in malformed newer rows as unknown.
+            if ((data.version < 56 && states.size() == 2 && i < 5) ||
+                (data.version >= 56 && data.version < 85 &&
+                 states.size() == 4 && i == 4))
+              row.mode = 0;
             return;
+          }
           v = &states[i];
         }
         row.mode = v->appearance_mode();
@@ -2334,16 +2342,19 @@ static TimeLinerEventReport tl_events(const ProductData &data, Id block,
   out.model_default = defs.model_default;
   out.tasks.resize(nodes.size());
   bool has_initial = false;
-  auto initial = [&](const TimeLinerEventTask &task) {
-    if (!task.active || task.selection == TimeLinerSelectionKind::absent)
-      return false;
-    return defs.state(task.task_type, Slot::simulation_start).mode.value_or(0) != 0;
-  };
   tl_visit(tree, saved, [&](Id i, const TimeLinerTask *, bool active) {
     auto &task = out.tasks[i];
     task = defs.task(nodes[i].item);
     task.active = active;
-    has_initial = has_initial || initial(task);
+    task.initial_selection = false;
+    if (active && task.selection != TimeLinerSelectionKind::absent) {
+      auto mode = defs.state(task.task_type, Slot::simulation_start).mode;
+      if (mode)
+        task.initial_selection = *mode != 0;
+      else
+        task.initial_selection.reset();
+    }
+    has_initial = has_initial || task.initial_selection.value_or(false);
   });
   if (run.status == TimeLinerPlaybackStatus::no_dated_tasks && has_initial) {
     // Nonempty input consisting entirely of task defaults has zero extrema.
@@ -2365,7 +2376,7 @@ static TimeLinerEventReport tl_events(const ProductData &data, Id block,
     auto offset = *run.start < 0 ? -static_cast<double>(*run.start) : 0.0;
     tl_visit(tree, saved, [&](Id i, const TimeLinerTask *, bool) {
       const auto &task = out.tasks[i];
-      if (initial(task))
+      if (task.initial_selection.value_or(false))
         build.append(EventKind::initial, i, offset).state =
             defs.state(task.task_type, Slot::simulation_start);
     });
