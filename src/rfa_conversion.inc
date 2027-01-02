@@ -446,6 +446,22 @@ struct ConversionContext {
 } // namespace
 
 #include "rfa_materials.inc"
+struct detail::RfaConversionSource {
+  static void bind(RfaConversion &c, const ProjectNode &n, const RfaData &s,
+                   const Model &m) {
+    c.occurrence_ = &n;
+    c.source_ = &s;
+    c.merged_ = &m;
+  }
+};
+bool RfaConversion::refers_to(const Project &p, const Scene &s) const noexcept {
+  if (node >= p.nodes.size() || model >= s.models.size())
+    return false;
+  auto &n = p.nodes[node];
+  return &n == occurrence_ && n.source < p.sources.size() && source_ &&
+         p.sources[n.source].rfa.get() == source_ && &s.models[model] == merged_;
+}
+
 static RfaConversion convert_family(const Project &project, Id node,
                                     const Scene &merged, Id model,
                                     const Options &options,
@@ -484,7 +500,13 @@ static RfaConversion convert_family(const Project &project, Id node,
     if (g.status != NodeGuidStatus::resolved || *g.guid == RfaGuid{} ||
         (*g.guid != ref.source_guid && *g.guid != ref.reference_guid))
       continue;
-    if (out.file_path != none) {
+    budget.take(owner->references.size());
+    if (out.file_path != none ||
+        std::any_of(owner->references.begin(), owner->references.end(),
+                    [&](const auto &r) {
+                      return &r != &ref && (*g.guid == r.source_guid ||
+                                           *g.guid == r.reference_guid);
+                    })) {
       out.file_path = none;
       out.status = S::ambiguous_file;
       return out;
@@ -531,6 +553,7 @@ static RfaConversion convert_family(const Project &project, Id node,
     }
     jobs.run(m, *fragments, budget, options.threads);
   }
+  detail::RfaConversionSource::bind(out, child, *data, m);
   out.status = S::indexed;
   return out;
 }

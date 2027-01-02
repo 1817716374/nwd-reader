@@ -6253,6 +6253,7 @@ enum class ClashPathStatus {
   unresolved, empty, project_root, primary, fallback, ineligible_group, no_geometry,
   native_cloud, native_rfa
 };
+struct AnimatorFbx;
 struct ClashPathTarget {
   ClashPathStatus status = ClashPathStatus::unresolved;
   Id node = none, model = none; // Project.nodes (none for Scene), Scene.models
@@ -6261,6 +6262,9 @@ struct ClashPathTarget {
   Id expected_group = none; // v423+ writer candidate from primary, if any
   NativeCloudTarget cloud{}; // only for status native_cloud
   Id rfa_target = none; // Project::rfa_targets for status native_rfa
+  // If present, model/path are in the merged scene at this input index.
+  // fbx_link identifies the saved selector (a group for fallback).
+  Id fbx = none, fbx_link = none;
 };
 enum class ClashFieldState { missing, common, varies, incomplete };
 template <class T> struct ClashField {
@@ -6322,6 +6326,12 @@ class ClashPathIndex {
 public:
   explicit ClashPathIndex(const Scene &, uint64_t max_paths = 20000000);
   explicit ClashPathIndex(const Project &, uint64_t max_paths = 20000000);
+  // The index copies input pointers. Keep projects, merged scenes and
+  // conversions alive and unchanged. Links also count against max_paths.
+  ClashPathIndex(const Project &, std::span<const AnimatorFbx>,
+                 uint64_t max_paths);
+  ClashPathIndex(const Project &&, std::span<const AnimatorFbx>,
+                 uint64_t) = delete;
   ClashPathIndex(const Scene &&, uint64_t = 20000000) = delete;
   ClashPathIndex(const Project &&, uint64_t = 20000000) = delete;
   // Scene: owner = none. Project: NWF occurrence or NWD/NWC model node.

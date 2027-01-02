@@ -22,6 +22,21 @@ CloudConversion::find(NativeCloudTarget key) const noexcept {
   return {first, last};
 }
 
+bool CloudConversion::refers_to(const Project &p,
+                                const Project &merged) const noexcept {
+  if (node >= p.nodes.size() || model_node >= merged.nodes.size())
+    return false;
+  auto &n = p.nodes[node];
+  auto &mn = merged.nodes[model_node];
+  if (&n != native_ || &mn != merged_ || n.source >= p.sources.size() ||
+      mn.source >= merged.sources.size() || mn.model != model)
+    return false;
+  auto &src = p.sources[n.source];
+  auto &scene = merged.sources[mn.source].scene;
+  return src.rcs.get() == rcs_ && src.rcp.get() == rcp_ && scene &&
+         model < scene->models.size() && &scene->models[model] == model_;
+}
+
 CloudConversion cloud_conversion(const Project &native, Id node,
                                  const Project &merged, Id model_node,
                                  const Options &options) {
@@ -64,7 +79,13 @@ CloudConversion cloud_conversion(const Project &native, Id node,
     auto id = guid(path);
     if (id == Guid{} || (id != ref.reference_guid && id != ref.source_guid))
       continue;
-    if (out.file_path != none) {
+    budget.take(owner->references.size(), 1);
+    if (out.file_path != none ||
+        std::any_of(owner->references.begin(), owner->references.end(),
+                    [&](const auto &r) {
+                      return &r != &ref && (id == r.source_guid ||
+                                           id == r.reference_guid);
+                    })) {
       out.file_path = none;
       out.status = Status::ambiguous_file;
       return out;
@@ -75,6 +96,11 @@ CloudConversion cloud_conversion(const Project &native, Id node,
     out.status = Status::missing_file;
     return out;
   }
+  out.native_ = &n;
+  out.merged_ = &mn;
+  out.rcs_ = source.rcs.get();
+  out.rcp_ = source.rcp.get();
+  out.model_ = &m;
   out.status = Status::indexed;
   auto issue = [&](Reason r, Id path, Id runtime = none, Id voxel = none) {
     budget.take(1, sizeof(CloudIssue));

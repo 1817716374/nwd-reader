@@ -1,7 +1,9 @@
 #include "saved_binding.hpp"
+#include "fbx_bindings.hpp"
 #include "group_class.hpp"
 #include <nwd/clash.hpp>
 #include <limits>
+#include <map>
 #include <shared_mutex>
 
 namespace nwd {
@@ -62,8 +64,19 @@ struct ClashPathIndex::Impl {
   std::unordered_map<const Model *, Hierarchy> models;
   std::unordered_map<const ClashTest *, bool> legacy_merge;
   uint64_t remaining;
-  Impl(const Scene *s, const Project *p, uint64_t limit)
-      : scene(s), project(p), remaining(limit) {}
+  detail::FbxBindings links;
+  std::vector<const Scene *> merged;
+  Impl(const Scene *s, const Project *p, uint64_t limit,
+       std::span<const AnimatorFbx> inputs = {})
+      : scene(s), project(p), remaining(limit) {
+    if (!inputs.empty()) {
+      require(p, "expected clash project");
+      links.add(*p, inputs, remaining);
+      merged.reserve(inputs.size());
+      for (const auto &input : inputs)
+        merged.push_back(input.merged);
+    }
+  }
 
   const Hierarchy &index(const Model &m, uint32_t version) {
     {
@@ -124,7 +137,16 @@ struct ClashPathIndex::Impl {
       return {};
     const detail::SavedPathContext context{scene, project, owner};
     auto lookup = [&](Id link, bool fallback) -> ClashPathTarget {
-      const auto b = context.bind(block, *saved, link);
+      Id binding = none;
+      auto b = context.bind(block, *saved, link, &binding);
+      Id fbx = none;
+      if (nwf && b.status == ProductBindingStatus::unresolved &&
+          !result->legacy_paths) {
+        if (auto hit = links.saved(*project, binding, *saved, *products)) {
+          fbx = hit->input;
+          b = {ProductBindingStatus::resolved, hit->node, hit->model, hit->path};
+        }
+      }
       if (b.status == ProductBindingStatus::empty)
         return {ClashPathStatus::empty};
       if (b.status == ProductBindingStatus::native_rfa) {
@@ -150,10 +172,15 @@ struct ClashPathIndex::Impl {
         return {ClashPathStatus::project_root, owner};
       const Id node = b.node, model = b.model;
       Id path = b.path;
-      const auto *target = context.target(node);
+      const auto *target =
+          fbx == none ? context.target(node) : merged.at(fbx);
       const auto &m = target->models[model];
       const auto &tree = index(m, target->version);
       ClashPathTarget out{ClashPathStatus::primary, node, model};
+      if (fbx != none) {
+        out.fbx = fbx;
+        out.fbx_link = link;
+      }
       if (fallback) {
         out.fallback_group = path;
         if (!tree.eligible(m, target->version, path)) {
@@ -220,6 +247,10 @@ ClashPathIndex::ClashPathIndex(const Scene &s, uint64_t limit)
     : impl_(std::make_shared<Impl>(&s, nullptr, limit)) {}
 ClashPathIndex::ClashPathIndex(const Project &p, uint64_t limit)
     : impl_(std::make_shared<Impl>(nullptr, &p, limit)) {}
+ClashPathIndex::ClashPathIndex(const Project &p,
+                               std::span<const AnimatorFbx> inputs,
+                               uint64_t limit)
+    : impl_(std::make_shared<Impl>(nullptr, &p, limit, inputs)) {}
 ClashPathTarget ClashPathIndex::resolve(Id owner, Id block, Id item,
                                         size_t side) const {
   return impl_->resolve(owner, block, item, side);
@@ -727,6 +758,118 @@ std::vector<ClashTimeline> clash_timelines(const ProductData &data, Id block,
   }
   while (!stack.empty())
     close();
+  return out;
+}
+
+ClashResultComparison compare_clash_results(const ProductData &a, Id left,
+                                            const ProductData &b, Id right,
+                                            uint64_t max_items) {
+  using Guid = std::array<uint8_t, 16>;
+  using Status = ClashResultMatch::Status;
+  struct Side {
+    const std::vector<SavedItem> &items;
+    uint32_t version;
+    std::map<Guid, Id> unique;
+    Guid guid(Id id) const {
+      return id == none || version < 246 ? Guid{} : items[id].guid;
+    }
+    bool known(Id id) const {
+      auto g = guid(id);
+      auto it = unique.find(g);
+      return it != unique.end() && it->second == id;
+    }
+  };
+  ClashResultComparison out;
+  auto index = [&](const ProductData &data, Id block,
+                   std::vector<ClashResultMatch> &rows) {
+    require(block < data.blocks.size() && block < data.chunks.size(),
+            "missing clash comparison block");
+    const auto &name = data.chunks[block].name;
+    const auto &chunk = data.blocks[block];
+    auto saved = std::get_if<SavedItems>(&chunk.value);
+    require(std::string_view(name).substr(name.rfind('\\') + 1) ==
+                    "LcOpClashElement" &&
+                chunk.status == ProductStatus::decoded && saved,
+            "expected decoded clash comparison block");
+    const auto &items = saved->items;
+    require(items.size() < none && items.size() <= max_items,
+            "clash comparison item limit");
+    max_items -= items.size();
+    Side side{items, data.version, {}};
+    std::vector<std::pair<Id, Id>> stack;
+    for (Id i = 0; i < items.size(); ++i) {
+      const auto &item = items[i];
+      while (!stack.empty() && stack.back().first != item.parent)
+        stack.pop_back();
+      require(!stack.empty() || item.parent == none,
+              "invalid clash comparison parent");
+      Id test = stack.empty() ? none : stack.back().second;
+      if (auto g = side.guid(i); g != Guid{}) {
+        auto [it, fresh] = side.unique.try_emplace(g, i);
+        if (!fresh)
+          it->second = none;
+      }
+      if (std::holds_alternative<ClashResult>(item.clash)) {
+        auto &row = rows.emplace_back();
+        row.item = i;
+        row.test = test;
+        continue;
+      }
+      if (std::holds_alternative<ClashTest>(item.clash)) {
+        require(test == none, "nested clash comparison test");
+        test = i;
+      }
+      stack.emplace_back(i, test);
+    }
+    return side;
+  };
+  auto x = index(a, left, out.left);
+  auto y = index(b, right, out.right);
+  auto compare = [](const Side &s, auto &rows, const Side &other,
+                    const auto &targets) {
+    for (auto &row : rows) {
+      auto id = s.guid(row.item);
+      if (id == Guid{})
+        continue;
+      row.status = Status::ambiguous;
+      if (!s.known(row.item))
+        continue;
+      auto it = other.unique.find(id);
+      if (it == other.unique.end()) {
+        row.status = Status::unmatched;
+        continue;
+      }
+      Id match = it->second;
+      if (match == none)
+        continue;
+      auto dest = std::lower_bound(
+          targets.begin(), targets.end(), match,
+          [](const auto &r, Id item) { return r.item < item; });
+      if (dest == targets.end() || dest->item != match)
+        continue; // GUID reused for another saved item type
+      if ((s.guid(row.test) != Guid{} && !s.known(row.test)) ||
+          (other.guid(dest->test) != Guid{} && !other.known(dest->test)))
+        continue;
+      row.other = match;
+      row.other_test = dest->test;
+      if (s.known(row.test) && other.known(dest->test))
+        row.same_test = s.guid(row.test) == other.guid(dest->test);
+      auto &first = s.items[row.item];
+      auto &second = other.items[match];
+      if (s.known(first.parent) && other.known(second.parent))
+        row.same_parent = s.guid(first.parent) == other.guid(second.parent);
+      const auto &v = std::get<ClashResult>(first.clash);
+      const auto &w = std::get<ClashResult>(second.clash);
+      row.status = row.same_test == false ? Status::test_conflict : Status::unique;
+      row.same_distance = v.distance == w.distance;
+      row.same_points = v.points == w.points;
+      row.same_bounds = v.bounds == w.bounds;
+      row.same_status =
+          v.normalized_status(s.version) == w.normalized_status(other.version);
+    }
+  };
+  compare(x, out.left, y, out.right);
+  compare(y, out.right, x, out.left);
   return out;
 }
 

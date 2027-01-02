@@ -562,7 +562,8 @@ ConvertedOverrides
 ProjectOverrideIndex::converted(const Scene &scene, const RfaConversion &c,
                                 SelectionMemberLimits &limits) const {
   require(bool(impl_), "empty project override index");
-  if (c.status != RfaConversion::Status::indexed)
+  if (c.status != RfaConversion::Status::indexed ||
+      !c.refers_to(impl_->project, scene))
     return {};
   const auto &p = impl_->project;
   if (!p.sources.at(p.nodes.at(c.node).source).rfa)
@@ -596,7 +597,8 @@ ConvertedOverrides
 ProjectOverrideIndex::converted(const Project &merged, const CloudConversion &c,
                                 SelectionMemberLimits &limits) const {
   require(bool(impl_), "empty project override index");
-  if (!c.complete() || c.fragments.empty())
+  if (!c.complete() || c.fragments.empty() ||
+      !c.refers_to(impl_->project, merged))
     return {};
   const auto &p = impl_->project;
   const auto &src = p.sources.at(p.nodes.at(c.node).source);

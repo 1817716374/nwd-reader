@@ -46,6 +46,15 @@ struct CloudConversion {
   // File, scan or voxel within this occurrence. Partial results are useful
   // for individual voxels even when the conversion has issues.
   std::span<const CloudFragment> find(NativeCloudTarget) const noexcept;
+  bool refers_to(const Project &native, const Project &merged) const noexcept;
+
+private:
+  const ProjectNode *native_ = nullptr, *merged_ = nullptr;
+  const RcsReader *rcs_ = nullptr;
+  const RcpProjectReader *rcp_ = nullptr;
+  const Model *model_ = nullptr;
+  friend CloudConversion cloud_conversion(const Project &, Id, const Project &,
+                                          Id, const Options &);
 };
 // Enable products and external geometry on the merged project. Scope the
 // comparison to a single merged model occurrence. No point payload copies.

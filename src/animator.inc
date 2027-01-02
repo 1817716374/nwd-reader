@@ -427,7 +427,7 @@ struct AnimatorReader {
       }
     }
   }
-  void prepare_conversions() {
+  void prepare_conversions(bool bind_saved_paths = true) {
     reader.work(families.size());
     require(families.size() < none, "animation family count");
     for (Id i = 0; i < families.size(); ++i) {
@@ -439,6 +439,10 @@ struct AnimatorReader {
                   reader.context.source(node).rfa &&
                   reader.context.project->nodes[node].parent == out.owner,
               "animation family occurrence");
+      require(input.conversion->status != RfaConversion::Status::indexed ||
+                  input.conversion->refers_to(*reader.context.project,
+                                              *input.merged),
+              "family conversion identity");
       auto [it, fresh] = by_node.try_emplace(node);
       require(fresh, "duplicate animation family");
       it->second.input = i;
@@ -456,6 +460,10 @@ struct AnimatorReader {
                   (reader.context.source(node).rcs ||
                    reader.context.source(node).rcp),
               "animation cloud occurrence");
+      require(input.conversion->status != CloudConversion::Status::indexed ||
+                  input.conversion->refers_to(*reader.context.project,
+                                              *input.merged),
+              "cloud conversion identity");
       auto [it, fresh] = cloud_nodes.try_emplace(node);
       require(fresh, "duplicate animation cloud");
       it->second.input = i;
@@ -472,7 +480,9 @@ struct AnimatorReader {
               "conflicting FBX search inputs");
       fbxs = supplied;
     }
-    reader.conversions(fbxs);
+    // ClashPathIndex already owns its validated link table.
+    if (bind_saved_paths)
+      reader.conversions(fbxs);
     for (Id i = 0; i < fbxs.size(); ++i) {
       auto &c = *fbxs[i].conversion;
       require(c.groups.size() < none, "animation FBX group count");

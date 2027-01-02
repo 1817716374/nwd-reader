@@ -58,6 +58,26 @@ public:
     auto it = links_.find({owner, link});
     return it == links_.end() ? nullptr : &it->second;
   }
+  // Only supplement an unresolved global slot. An embedded table, a
+  // different namespace or a stale resolved binding must not be retried.
+  const Hit *saved(const Project &p, Id binding, const SavedItems &items,
+                   const ProductData &data) const {
+    if (binding == none || links_.empty() || !items.implicit_node_map ||
+        items.embedded_path_map())
+      return nullptr;
+    const auto &b = p.saved_path_bindings.at(binding);
+    if (b.status != ProductBindingStatus::unresolved ||
+        b.block >= data.chunks.size())
+      return nullptr;
+    auto hit = find(b.owner, b.path_link);
+    if (!hit)
+      return nullptr;
+    const auto &owner = p.sources.at(p.nodes.at(b.owner).source);
+    std::string_view name = data.chunks[b.block].name;
+    auto split = name.rfind('\\');
+    auto ns = split == name.npos ? std::string_view{} : name.substr(0, split);
+    return owner.nwf && ns == owner.nwf->path_map_namespace ? hit : nullptr;
+  }
   Id input(Id node) const {
     auto it = inputs_.find(node);
     return it == inputs_.end() ? none : it->second;

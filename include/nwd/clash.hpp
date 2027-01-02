@@ -49,4 +49,22 @@ struct ClashTimeline {
 // A range summarizes numeric bounds, not the identity of an animation.
 std::vector<ClashTimeline> clash_timelines(const ProductData &, Id block,
                                            uint64_t max_items = 20000000);
+// Compare two caller-selected clash blocks. IDs refer to SavedItems::items.
+// A unique result GUID is evidence of saved record identity, not geometry
+// equivalence. Optional comparisons are absent when evidence is insufficient.
+struct ClashResultMatch {
+  enum class Status { missing_guid, unmatched, ambiguous, test_conflict, unique };
+  Id item = none, test = none;
+  Id other = none, other_test = none; // unique GUID candidate, even on conflict
+  Status status = Status::missing_guid;
+  std::optional<bool> same_parent, same_test;
+  // Exact comparisons in the documents' stored coordinate frames and units.
+  std::optional<bool> same_distance, same_points, same_bounds, same_status;
+};
+struct ClashResultComparison {
+  std::vector<ClashResultMatch> left, right; // saved result order on each side
+};
+ClashResultComparison compare_clash_results(const ProductData &, Id left_block,
+                                            const ProductData &, Id right_block,
+                                            uint64_t max_items = 20000000);
 } // namespace nwd

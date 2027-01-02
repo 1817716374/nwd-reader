@@ -3996,6 +3996,51 @@ With product data enabled, construct `ClashPathIndex index(project)` and call `i
 
 For `primary` or `fallback`, use the returned occurrence, source model and path with the corresponding `ModelIndex::instances(path)`. The outermost composite is in `composite_path`, or the path itself if absent. Only an explicitly empty primary permits a fallback to the first geometry leaf in tree order. Project roots, empty or unresolved links, ineligible groups and missing geometry have distinct statuses. From version 423, `expected_group` predicts the writer’s backup model path from the primary. It can be a single-child parent of the composite. The raw `fallback_path_links` stay in their original ID space.
 
+#### 碰撞结果与片段 / Clash results and fragments
+
+用 `<nwd/clash_targets.hpp>` 中的 `clash_targets` 批量读取已保存的碰撞结果。每条结果保留两个路径状态和两个组索引。组中的目标给出对应子树的片段范围。多次引用同一对象时可以共享组和实例编号。请先检查 `sides[side].status` 与 `groups[group].gaps`，空链接和无法解析的链接含义不同。
+
+Use `clash_targets` from `<nwd/clash_targets.hpp>` to expand saved results. Each row retains both path statuses and two group indices. Targets identify fragment ranges under each selected path. Repeated references can share groups and instance IDs. Inspect `sides[side].status` and `groups[group].gaps` to distinguish empty links from unresolved ones.
+
+```cpp
+#include <nwd/clash_targets.hpp>
+
+void inspect_clashes(const nwd::Project& project, nwd::Id owner, nwd::Id block,
+                     std::span<const nwd::AnimatorFamily> families,
+                     std::span<const nwd::AnimatorCloud> clouds,
+                     std::span<const nwd::AnimatorFbx> fbxs) {
+    auto map = nwd::clash_targets(project, owner, block, {}, families, clouds, fbxs);
+    for (const auto& row : map.results) {
+        for (auto side : {0, 1}) {
+            const auto& path = row.sides[side];
+            const auto& group = map.groups.at(row.groups[side]);
+            for (const auto& target : group.targets) {
+                auto ids = std::span(map.instances).subspan(target.first, target.count);
+                // row.item, path, group.gaps, target.node, target.model, target.path, ids
+            }
+        }
+    }
+}
+```
+
+独立场景用 `clash_targets(scene, block)`。工程可省略转换输入，保留原生点云与族构件身份。若目标含 `family`、`cloud` 或 `fbx` 索引，模型、路径和实例编号属于对应输入的合并场景。保持原工程、合并输入和转换对象不变。返回的片段属于引用对象，不能据此确定接触三角形。接口不重新计算碰撞。
+
+Use `clash_targets(scene, block)` for a standalone scene. Project queries can omit conversions and retain native point cloud and family identities. When a target carries a `family`, `cloud` or `fbx` index, its model, path and instance IDs belong to that input's merged scene. Keep the original project, merged inputs and conversions unchanged. The fragments identify the referenced object. They do not identify a contact triangle or rerun a clash test.
+
+单侧查询可用 `ClashPathIndex(project, fbxs, max_paths)`。若 `side.fbx != nwd::none`，以 `side.fbx_link` 查询该输入转换的 `find_link`。备用路径的链接指向组，最终叶节点见 `side.path`。仅对当前工程全局路径表中尚未绑定的记录尝试 FBX 关联。此分支仍需产品直接保存的 FBX 碰撞记录验证。
+
+For single sides use `ClashPathIndex(project, fbxs, max_paths)`. When `side.fbx != nwd::none`, pass `side.fbx_link` to that conversion's `find_link`. A fallback link identifies the group and `side.path` identifies the chosen leaf. Only unresolved global links in the owning project are eligible. This branch still needs validation with product-authored FBX clash results.
+
+#### 跨文件核对 / Comparing saved results
+
+在 `<nwd/clash.hpp>` 中调用 `compare_clash_results(left, left_block, right, right_block)`，两个输入均为 `ProductData`。返回的 `left` 和 `right` 按各自的结果顺序排列，`item` 和 `other` 指向两份文件的保存项。只接受 `Status::unique`。结果顺序和分组可以变化。存在测试 GUID 冲突时，候选仅供诊断。旧版本缺少 GUID 时不会按名称、距离或顺序补配。
+
+Call `compare_clash_results(left, left_block, right, right_block)` from `<nwd/clash.hpp>` with two `ProductData` inputs. The `left` and `right` vectors follow each block's result order. `item` and `other` index the respective saved items. Accept only `Status::unique`. Results may be reordered or regrouped. A conflicting test GUID leaves a diagnostic candidate only. Missing GUIDs have no name, distance or order fallback.
+
+`same_parent`、`same_test` 等可选值为空表示证据不足。坐标、包围盒和距离按文件原单位和坐标系精确比较。结果 GUID 一致不保证几何相同，跨模型片段可另用 `match_fragment_sources` 核对。
+
+An absent comparison such as `same_parent` or `same_test` means insufficient evidence. Points, bounds and distances are compared exactly in their saved units and frames. A common result GUID does not establish geometry equivalence. Use `match_fragment_sources` separately for cross-model fragment checks.
+
 `clash_rule_settings(test, version)` 返回有效合并选项和旧版规则转换所用的索引，保留原始规则与结果树。对没有显式运行类型的旧结果，可向 `clash_run_test_type(result, version, names)` 提供按枚举顺序排列的五个本地化名称。版本 68 前缺少名称时返回空值。
 
 `clash_rule_settings(test, version)` reports the effective merge option and the indices consumed by legacy rule conversion. Raw rules and the result tree stay intact. For older results without a stored run type, pass five localized names in enum order to `clash_run_test_type(result, version, names)`. It returns no value for versions before 68 that lack a label.

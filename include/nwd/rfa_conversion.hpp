@@ -27,6 +27,7 @@ struct RfaConversionLink {
   Id path = none;                     // merged model path, none on failure
   std::optional<double> bounds_error; // metres, after placement correction
 };
+namespace detail { struct RfaConversionSource; }
 struct RfaConversion {
   enum class Status { unavailable, missing_file, ambiguous_file, indexed };
   Status status = Status::unavailable;
@@ -35,6 +36,14 @@ struct RfaConversion {
   RfaMatrix to_merged{}, to_owner{}, merged_to_owner{}; // outputs in metres
   std::vector<RfaConversionLink> links;
   std::vector<RfaConversionGroup> groups; // sorted by path, including failures
+  // Identity of the original occurrence and merged model, not just their IDs.
+  bool refers_to(const Project &, const Scene &) const noexcept;
+
+private:
+  friend struct detail::RfaConversionSource;
+  const ProjectNode *occurrence_ = nullptr;
+  const RfaData *source_ = nullptr;
+  const Model *merged_ = nullptr;
 };
 // Compare a direct RFA occurrence and a separate merged scene loaded
 // with products. Does not modify the project, select a revision, or apply

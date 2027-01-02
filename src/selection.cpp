@@ -5,6 +5,7 @@
 #include <set>
 #include <nwd/search.hpp>
 #include <nwd/animator.hpp>
+#include <nwd/clash_targets.hpp>
 #include <nwd/timeliner_targets.hpp>
 #include <nwd/saved_materials.hpp>
 #include <nwd/material_overlay.hpp>
@@ -259,11 +260,9 @@ struct MembershipReader {
     }
     auto b = context.bind(source.block, saved, link, &m.binding);
     if (b.status == ProductBindingStatus::unresolved) {
-      if (kind == Kind::path && m.binding != none &&
-          context.project->saved_path_bindings.at(m.binding).status ==
-              ProductBindingStatus::unresolved &&
-          !saved.embedded_path_map() && active_namespace(source, saved)) {
-        if (const auto *hit = fbx_links.find(context.owner, link)) {
+      if (kind == Kind::path && context.project) {
+        if (const auto *hit =
+                fbx_links.saved(*context.project, m.binding, saved, data)) {
           m.status = Status::converted_fbx;
           m.fbx = hit->input;
           m.node = hit->node;
@@ -1421,6 +1420,7 @@ BlockSearchResult search_block_members(const Project &p, Id owner, Id block,
 }
 
 #include "animator.inc"
+#include "clash_targets.inc"
 #include "timeliner_targets.inc"
 #include "saved_materials.inc"
 #include "material_overlay.inc"
