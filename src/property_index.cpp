@@ -1,5 +1,6 @@
 #include "internal.hpp"
 #include <nwd/attributes.hpp>
+#include <nwd/presenter.hpp>
 #include "schema_property.hpp"
 #include <cmath>
 #include <map>
@@ -43,6 +44,16 @@ std::string string_key(uint32_t tag, bool is_null, std::string_view text) {
   key.append(reinterpret_cast<const char *>(&tag), sizeof(tag));
   key.append(reinterpret_cast<const char *>(&is_null), sizeof(is_null));
   key.append(text);
+  return key;
+}
+// Length-prefix the display component. The second component already
+// encodes missing strings. A null reference has no components at all.
+std::string name_key(const Name &name) {
+  const auto size = name.first.size();
+  auto key = string_key(8, false, {});
+  key.append(reinterpret_cast<const char *>(&size), sizeof(size));
+  key.append(name.first);
+  key.append(name.second);
   return key;
 }
 std::optional<std::string> value_key(const ObjectGraph &g, const Value &v) {
@@ -119,6 +130,13 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
                       "unknown schema default category");
     }
   }
+  const auto &mapping = options.presenter_mapping;
+  std::string_view mapping_category;
+  if (mapping && mapping->default_category_display) {
+    mapping_category = default_attribute_category(98, mapping->profile);
+    detail::require(!mapping_category.empty(),
+                    "unknown Presenter mapping default category");
+  }
   const auto &scalars = options.scalars;
   if (scalars)
     detail::require(scalars->source_version &&
@@ -140,12 +158,20 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
   };
   detail::require(m.paths.size() < none, "property index path limit");
   for (Id path = 0; path < m.paths.size(); ++path) {
+    if (path == 0 && m.missing_partition() && m.hierarchy_root_alias == none)
+      continue;
     const auto &node = path_object(m, path);
     for (Reference ref : node.attributes) {
       if (ref.object == none)
         continue;
       const auto &attribute = resolve_object(m, ref);
-      if (attribute.type == 184) {
+      auto flags = attribute.flags;
+      if (attribute.type == 98) {
+        if (!mapping)
+          continue;
+        // The mapping enum occupies Object::flags for this type.
+        flags = presenter_attribute(m.graphs[ref.graph], ref.object)->flags;
+      } else if (attribute.type == 184) {
         if (!schema)
           continue;
       } else if (attribute.type != 84 && attribute.type != 86) {
@@ -162,10 +188,11 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
                               *scalars->source_version, scalars->profile))
           continue;
       }
-      if (!options.include_internal && (attribute.flags & 0x20000))
+      if (!options.include_internal && (flags & 0x20000))
         continue;
       if (attribute.class_name == none &&
-          (attribute.type != 184 || default_category.empty()))
+          (attribute.type != 184 || default_category.empty()) &&
+          (attribute.type != 98 || mapping_category.empty()))
         continue;
       auto &owners = out->owners[{ref.graph, ref.object}];
       if (owners.empty() || owners.back() != path) {
@@ -178,10 +205,14 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
     Reference ref{id.first, id.second};
     const auto &g = m.graphs[ref.graph];
     const auto &a = g.objects[ref.object];
-    auto category_name =
-        a.class_name == none
-            ? generated_name(*schema->default_category_display, default_category)
-            : property_name(g, a.class_name);
+    auto category_name = [&] {
+      if (a.class_name != none)
+        return property_name(g, a.class_name);
+      if (a.type == 98)
+        return generated_name(*mapping->default_category_display,
+                              mapping_category);
+      return generated_name(*schema->default_category_display, default_category);
+    }();
     if (out->categories.find(category_name) == out->categories.end())
       charge_name(category_name);
     auto &category = out->categories[std::move(category_name)];
@@ -219,6 +250,18 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
       charge();
       value->second.records.push_back(source);
     };
+    if (a.type == 98) {
+      auto &property = group(
+          {ref, none, ScalarField::presenter_mapping},
+          generated_name(mapping->property_display, presenter_mapping_property));
+      const auto mode = *presenter_attribute(g, ref.object)->mapping;
+      const auto &label = mapping->value_display[static_cast<size_t>(mode)];
+      std::optional<std::string> typed;
+      if (label)
+        typed = name_key(generated_name(*label, presenter_mapping_key(mode)));
+      add(property, label, std::move(typed));
+      continue;
+    }
     if (a.type == 184) {
       const auto *instance = schema_attribute(g, ref.object);
       detail::require(instance != nullptr, "missing schema attribute");
@@ -286,6 +329,24 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
       auto &property = group(source, property_name(g, p.name));
       auto label = options.format_value ? options.format_value(m, source)
                                         : legacy_label(g, p.value);
+      if (p.value.tag == 8 && options.name_values) {
+        const auto target = p.value.reference;
+        std::optional<std::string> typed;
+        if (target.object == none) {
+          if (!options.format_value)
+            label.emplace();
+          typed = string_key(8, true, {});
+        } else {
+          resolve_object(m, target);
+          auto name = property_name(m.graphs[target.graph], target.object);
+          if (!options.format_value)
+            label = name.first;
+          if (label)
+            typed = name_key(name);
+        }
+        add(property, std::move(label), std::move(typed));
+        continue;
+      }
       auto key = label ? value_key(g, p.value) : std::nullopt;
       add(property, std::move(label), std::move(key));
     }

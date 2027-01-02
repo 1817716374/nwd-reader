@@ -5963,6 +5963,14 @@ struct SchemaIndexOptions {
                                            const SchemaPropertyView &)>
       format_value;
 };
+// Type 98. Labels are supplied in the locator's language. A stored class
+// overrides the profile default. Slots follow PresenterMapping (including 4).
+struct PresenterMappingIndexOptions {
+  MetadataRegistry profile = MetadataRegistry::manage_2026;
+  std::optional<std::string> default_category_display;
+  std::string property_display;
+  std::array<std::optional<std::string>, 6> value_display{};
+};
 struct PropertyIndexOptions {
   bool include_internal = false;
   uint64_t max_entries = 20000000;
@@ -5977,6 +5985,10 @@ struct PropertyIndexOptions {
   // from the profile and the source bytes.
   std::optional<ScalarIndexOptions> scalars;
   std::optional<SchemaIndexOptions> schema;
+  std::optional<PresenterMappingIndexOptions> presenter_mapping;
+  // Use tag-8 name displays as labels, preserving both name components for
+  // identity across pages. An explicit formatter still controls the label.
+  bool name_values = false;
 };
 enum class PropertyLocatorStatus {
   resolved,
@@ -5993,7 +6005,7 @@ struct PropertyLocatorResult {
   // Borrowed from the index; records retain source graph/property identities.
   std::span<const PropertyReference> records;
 };
-// Index direct property vectors and optional scalar and schema attributes.
+// Index direct property vectors and optionally generated attribute fields.
 // No application plugins are invoked.
 class PropertyLocatorIndex {
   struct Impl;

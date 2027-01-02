@@ -4287,6 +4287,38 @@ nwd::PropertyLocatorIndex index(model, options);
 - In node queries, `stored_fields_only` excludes generated fields. Modern name matching supplies known internal category names only when an explicit class is absent. Supply localized labels via `standard_display_names`. Check for `name_context` or `property_context` when names are unavailable or missing format settings can change a match.
 - The property tree indexes scalars only for explicit categories and configured field labels. With `SelectionSearchOptions::property_tree`, each model uses its owning scene's version. Generated fields set `PropertyReference::property` to `none`. Read `scalar` to identify the field and `attribute` to locate its source.
 
+## 纹理映射与名称值 / Texture mapping and name values
+
+用 `PropertyIndexOptions::presenter_mapping` 将直接挂在节点上的 Presenter 纹理空间属性加入属性树。下面的标签仅作示例，请使用定位路径的实际语言和显示文字。文件中指定的类别优先，缺省类别需要对应的元数据配置。映射编号 4 的含义仍未知。
+
+Enable `PropertyIndexOptions::presenter_mapping` to index Presenter texture spaces attached directly to nodes. Supply the labels used by the locator in place of the sample text. An explicit category takes precedence over the profile default. The meaning of mapping code 4 remains unknown.
+
+```cpp
+#include <nwd/presenter.hpp>
+#include <nwd/search.hpp>
+
+void find_planes(const nwd::Model& model) {
+    nwd::PropertyIndexOptions options;
+    options.name_values = true;
+    auto& mapping = options.presenter_mapping.emplace();
+    mapping.default_category_display = "Texture Space";
+    mapping.property_display = "Mapping";
+    mapping.value_display[static_cast<unsigned>(nwd::PresenterMapping::plane)] = "Plane";
+    nwd::PropertyLocatorIndex index(model, options);
+    auto hit = index.resolve({"lcop_property_tree", {"Texture Space", "Mapping", "Plane"}});
+    if (hit.status != nwd::PropertyLocatorStatus::resolved) return;
+    for (const auto& field : hit.records) {
+        auto paths = index.owners(field.attribute);
+        // Read each path in model while index remains alive.
+        (void)paths;
+    }
+}
+```
+
+`name_values` 让名称型属性值按显示名和内部名共同区分，保留各属性记录及其所属路径。自定义 `format_value` 可覆盖已存属性值的标签。同一属性中有未提供标签的值时，值级定位返回 `display_context_required`。不同值共用同一标签时返回 `ambiguous`。保存的选择集也可通过 `SelectionSearchOptions::property_tree` 使用这些选项。
+
+With `name_values`, stored name values use both display and internal names for identity. Source records and owner paths remain distinct. A custom `format_value` overrides the label for stored values. Supply labels for every mapping present in a property to avoid `display_context_required` on value lookups. Distinct values sharing a label yield `ambiguous`. Saved selections accept the same options through `SelectionSearchOptions::property_tree`.
+
 ## 结构化属性定位与 GUID / Schema properties and GUIDs
 
 `PropertyIndexOptions::schema` 可将直接挂接的类型 184 加入属性树索引。独立构造索引时使用模型所属场景的版本和定义表。通过 `SelectionSearchOptions::property_tree` 启用时，这两个字段由库按目标模型填写。
