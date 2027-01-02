@@ -1,5 +1,6 @@
 #include "internal.hpp"
-#include <nwd/search.hpp>
+#include <nwd/project_overrides.hpp>
+#include <tuple>
 #include <map>
 #include <mutex>
 namespace nwd {
@@ -15,6 +16,89 @@ std::optional<uint8_t> node_original_overrides(const Object &o,
     flags |= uint8_t((o.flags >> 16) & 3);
   return flags;
 }
+namespace {
+void enter_override(uint16_t &word, uint32_t flags, uint32_t version) {
+  if (version >= 437) {
+    require(flags <= 0xffff, "override mask/value word overflow");
+    word = uint16_t(flags); // Enter replaces a duplicate key
+  } else {
+    word |= uint16_t(flags & (version < 78 ? 0x13u : 0x17u));
+  }
+}
+uint8_t apply_override(uint8_t base, bool legacy, uint16_t word) {
+  if (legacy)
+    return uint8_t((base & ~0x17u) | word); // whole partition snapshot
+  const auto values = uint8_t(word >> 8);
+  // PostReadSceneOrSet drops redundant mask bits.
+  const auto mask = uint8_t(word & (values ^ (base & 0x17)));
+  return uint8_t((base & ~mask) | (values & mask));
+}
+template <class Binding>
+void override_directory(const Scene &scene, std::vector<Binding> &models) {
+  require(scene.models.size() < none, "override model limit");
+  models.resize(scene.models.size());
+  std::map<std::string_view, Id, std::less<>> names;
+  for (Id m = 0; m < scene.models.size(); ++m) {
+    auto [it, unique] = names.try_emplace(scene.models[m].name, m);
+    if (!unique) {
+      models[m].status = NodeOverrideStatus::ambiguous;
+      models[it->second].status = NodeOverrideStatus::ambiguous;
+    }
+  }
+  // The directory must remain inspectable even if product loading was disabled.
+  const auto &chunks = scene.chunks;
+  require(chunks.size() < none, "override chunk limit");
+  for (Id b = 0; b < chunks.size(); ++b) {
+    auto chunk = std::string_view(chunks[b].name);
+    const auto slash = chunk.rfind('\\');
+    const auto kind = slash == chunk.npos ? chunk : chunk.substr(slash + 1);
+    if (kind != "LcOpShadOverridesElement")
+      continue;
+    const auto scope =
+        slash == chunk.npos ? std::string_view{} : chunk.substr(0, slash);
+    const auto match = names.find(scope);
+    if (match == names.end())
+      continue;
+    const auto m = match->second;
+    auto &binding = models[m];
+    if (binding.status == NodeOverrideStatus::ambiguous)
+      continue;
+    if (binding.block != none) {
+      binding.status = NodeOverrideStatus::ambiguous;
+      continue;
+    }
+    binding.block = b;
+    binding.status = NodeOverrideStatus::unavailable;
+    if (!scene.products)
+      continue;
+    const auto &products = *scene.products;
+    require(products.chunks.size() == chunks.size() &&
+                products.blocks.size() == chunks.size() &&
+                products.chunks[b].name == chunks[b].name &&
+                products.version == scene.version,
+            "override product source mismatch");
+    const auto &block = products.blocks[b];
+    const auto *v = std::get_if<NodeOverrides>(&block.value);
+    if (block.status != ProductStatus::decoded || !v ||
+        !v->associations_verified || v->model != m || v->implicit_node_map)
+      continue;
+    binding.status = v->nodes.empty()
+                         ? NodeOverrideStatus::resolved
+                         : NodeOverrideStatus::unverified_node_scope;
+    binding.legacy_snapshot = !v->mask_value_encoding;
+  }
+  for (Id m = 0; m < scene.models.size(); ++m) {
+    auto &binding = models[m];
+    if (binding.status != NodeOverrideStatus::resolved)
+      continue;
+    for (const auto &graph : scene.models[m].graphs)
+      for (const auto &o : graph.objects)
+        if (o.type == 89 && !o.strings.empty() && o.strings[0] != none &&
+            resolve_string(graph, o.strings[0]) == "LcOpShadOverridesElement")
+          binding.status = NodeOverrideStatus::unverified_inline_copy;
+  }
+}
+} // namespace
 struct NodeOverrideIndex::Impl {
   using Words = std::unordered_map<Id, uint16_t>;
   struct SavedCache {
@@ -36,93 +120,25 @@ struct NodeOverrideIndex::Impl {
 NodeOverrideIndex::NodeOverrideIndex(const Scene &scene, uint64_t max_records) {
   auto out = std::make_shared<Impl>();
   out->scene = &scene;
-  require(scene.models.size() < none, "override model limit");
-  out->models.resize(scene.models.size());
-  std::map<std::string_view, Id, std::less<>> names;
-  for (Id m = 0; m < scene.models.size(); ++m) {
-    auto [it, unique] = names.try_emplace(scene.models[m].name, m);
-    if (!unique) {
-      out->models[m].status = NodeOverrideStatus::ambiguous;
-      out->models[it->second].status = NodeOverrideStatus::ambiguous;
-    }
-  }
-  // The directory must remain inspectable even if product loading was disabled.
-  const auto &chunks = scene.chunks;
-  require(chunks.size() < none, "override chunk limit");
-  for (Id b = 0; b < chunks.size(); ++b) {
-    auto chunk = std::string_view(chunks[b].name);
-    const auto slash = chunk.rfind('\\');
-    const auto kind = slash == chunk.npos ? chunk : chunk.substr(slash + 1);
-    if (kind != "LcOpShadOverridesElement")
-      continue;
-    const auto scope =
-        slash == chunk.npos ? std::string_view{} : chunk.substr(0, slash);
-    const auto match = names.find(scope);
-    if (match == names.end())
-      continue;
-    const auto m = match->second;
+  override_directory(scene, out->models);
+  for (Id m = 0; m < out->models.size(); ++m) {
     auto &binding = out->models[m];
-    if (binding.status == NodeOverrideStatus::ambiguous)
+    if (binding.block == none || binding.status != NodeOverrideStatus::resolved)
       continue;
-    if (binding.block != none) {
-      binding.status = NodeOverrideStatus::ambiguous;
-      binding.words.reset();
-      continue;
-    }
-    binding.block = b;
-    binding.status = NodeOverrideStatus::unavailable;
-    if (!scene.products)
-      continue;
-    const auto &products = *scene.products;
-    require(products.chunks.size() == chunks.size() &&
-                products.blocks.size() == chunks.size() &&
-                products.chunks[b].name == chunks[b].name &&
-                products.version == scene.version,
-            "override product source mismatch");
-    const auto &block = products.blocks[b];
-    const auto *v = std::get_if<NodeOverrides>(&block.value);
-    if (block.status != ProductStatus::decoded || !v ||
-        !v->associations_verified || v->model != m || v->implicit_node_map)
-      continue;
-    if (!v->nodes.empty()) {
-      // Native dictionary keeps node and path entries separately. Their
-      // load/fixup lifecycle is not yet proven; never flatten them by guess.
-      binding.status = NodeOverrideStatus::unverified_node_scope;
-      continue;
-    }
+    const auto *v =
+        &std::get<NodeOverrides>(scene.products->blocks[binding.block].value);
     require(v->mask_value_encoding == (scene.version >= 437),
             "override encoding/version mismatch");
     require(v->paths.size() <= max_records, "override record budget");
     max_records -= v->paths.size();
-    binding.legacy_snapshot = !v->mask_value_encoding;
     auto words = std::make_shared<Impl::Words>();
     for (const auto &record : v->paths) {
       if (record.path_link == none)
         continue; // native ignores unresolved/null keys after reading the value
       (void)path_object(scene.models[m], record.path_link);
-      if (v->mask_value_encoding) {
-        require(record.flags <= 0xffff, "override mask/value word overflow");
-        // Native dictionary Enter replaces a duplicate path's value.
-        (*words)[record.path_link] = uint16_t(record.flags);
-      } else {
-        // Legacy Apply resets base flags 0x17 over the partition and then
-        // sets each listed bit; duplicate records therefore accumulate.
-        const auto mask = scene.version < 78 ? 0x13u : 0x17u;
-        (*words)[record.path_link] |= uint16_t(record.flags & mask);
-      }
+      enter_override((*words)[record.path_link], record.flags, scene.version);
     }
-    binding.status = NodeOverrideStatus::resolved;
     binding.words = std::move(words);
-  }
-  for (Id m = 0; m < scene.models.size(); ++m) {
-    auto &binding = out->models[m];
-    if (binding.status != NodeOverrideStatus::resolved)
-      continue;
-    for (const auto &graph : scene.models[m].graphs)
-      for (const auto &o : graph.objects)
-        if (o.type == 89 && !o.strings.empty() && o.strings[0] != none &&
-            resolve_string(graph, o.strings[0]) == "LcOpShadOverridesElement")
-          binding.status = NodeOverrideStatus::unverified_inline_copy;
   }
   out->saved_cache->remaining = max_records;
   impl_ = std::move(out);
@@ -148,16 +164,8 @@ NodeOverrideResult NodeOverrideIndex::resolve(Id model, Id path) const {
     if (it != binding.words->end())
       word = it->second;
   }
-  if (binding.legacy_snapshot) {
-    result.flags &= uint8_t(~0x17u);
-    if (word)
-      result.flags |= uint8_t(*word);
-  } else if (word) {
-    const auto values = uint8_t(*word >> 8);
-    // PostReadSceneOrSet removes redundant mask bits against base & 0x17.
-    const auto mask = uint8_t(*word & (values ^ (*base & 0x17)));
-    result.flags = uint8_t((*base & ~mask) | (values & mask));
-  }
+  result.flags =
+      apply_override(*base, binding.legacy_snapshot, word.value_or(0));
   return result;
 }
 NodeOverrideIndex
@@ -278,4 +286,5 @@ NodeOverrideIndex::with_saved_overrides(Id block, Id item,
   result.impl_ = std::move(out);
   return result;
 }
+#include "project_overrides.inc"
 } // namespace nwd

@@ -1840,6 +1840,35 @@ nwd::SelectionSearchResult find_saved(const nwd::Project& project,
 - 任务使用 `search_timeliner_members(project, owner, task_block, options)`，按 `membership.task_groups` 查找 `membership.groups`。仅需判断一个路径时可复用 `NodeQuery::match`，按需提供该路径的 GUID 和 `NodeOverrideIndex` 结果。查询和索引借用的源数据必须保持有效且不变。
 - For tasks, call `search_timeliner_members(project, owner, task_block, options)` and follow `membership.task_groups` into `membership.groups`. For individual paths, reuse `NodeQuery::match` with the GUID and override results for that exact path when needed. Keep borrowed data alive and unchanged while using queries and indexes.
 
+**工程中的节点显示标记 / Node display flags in a project**
+
+用 `ProjectOptions::reader.products = true` 加载工程，给每个工程建立一个 `ProjectOverrideIndex`，可供多线程只读查询。工程在查询期间必须保持有效且不变。传入模型在 `Project::nodes` 中的编号和模型路径，或传入 NWF 节点和 `nwd::none` 查询工程根。单引用工程与子分区共用根标识。
+
+Load the project with `options.reader.products = true`. Build one index per project and keep the project alive and unchanged across concurrent reads. Use a model occurrence in `Project::nodes` and a model path, or an NWF occurrence and `nwd::none` for its root. A single-reference NWF shares its child's root identity.
+
+```cpp
+#include <nwd/project_overrides.hpp>
+#include <iostream>
+
+void inspect(const nwd::Project &project, nwd::Id occurrence, nwd::Id path) {
+    nwd::ProjectOverrideIndex index(project);
+    auto state = index.resolve(occurrence, path);
+    if (state.flags)
+        std::cout << "HideRender = " << ((*state.flags & 1) != 0) << '\n';
+    if (state.path.count)
+        std::cout << state.owner << '/' << state.block << '/'
+                  << state.path.record << '\n';
+}
+```
+
+`resolve` 按 2026 版工程加载顺序，采用最外层存在的覆盖块。空块也会替换子层。用 `layer(owner, occurrence, path)` 单独检查某层。路径和共享节点的记录分别见 `path`、`node`，其中 `count` 包含重复项，`record` 指向最后一条，`raw` 保留该条原值。旧格式累积可用位，新格式采用最后一条掩码和值。仅在 `flags` 有值时读取当前路径的标记。缺失绑定、歧义和未确认的节点级覆盖会保留诊断状态。祖先隐藏、视点和动画需另行查询。
+
+`resolve` uses the outermost present override block in the 2026 project load order. Even an empty block replaces the child layer. Inspect an individual layer with `layer(owner, occurrence, path)`. The independent `path` and `node` matches report duplicate counts, the last record index and its raw value. Legacy entries accumulate supported bits. Modern entries use the last mask and value. Check `flags` before reading the current path's byte. Missing bindings, ambiguity and unverified node scope leave diagnostics in `status`. Ancestor hiding, saved views and animation are separate.
+
+对于直接引用的点云或 Revit 族，可在加载时启用 `bind_native_cloud_paths` 和 `bind_native_rfa_paths`。对 `Project::product_bindings` 中类型为 `node_override`、状态为 `native_cloud` 或 `native_rfa` 的记录，调用 `native_layer(binding_index)` 查询所属工程层。它返回原始记录及键匹配信息，保留空的 `original` 和 `flags`。需要补充外部引用目录时使用 `ProjectOptions::search_paths`。
+
+For directly referenced clouds and Revit families, enable `bind_native_cloud_paths` and `bind_native_rfa_paths` when loading. For a `node_override` row in `Project::product_bindings` with status `native_cloud` or `native_rfa`, pass its index to `native_layer(binding_index)`. This returns the owning layer's raw matches and leaves `original` and `flags` empty. Supply additional reference directories through `ProjectOptions::search_paths`.
+
 **TimeLiner 任务、片段与外观事件 / TimeLiner tasks, fragments and appearance events**
 
 `timeliner_targets` 接受场景和任务块，或工程、引用节点和任务块。它复用选择查询，把路径子树映射到实例范围。用 `membership.task_groups[task]` 从时间线节点查组号，跳过 `none`。组内每个 `target` 的 `first/count` 指向 `instances`。同一模型的不同放置可共用实例编号，识别目标时还要保留节点、模型和转换来源。禁用任务仍保留关联，可用 `timeline.tasks[task].active` 核对。
