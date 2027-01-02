@@ -2315,10 +2315,11 @@ template <class T> bool bind_dictionary(T &v, const Model &m) {
 } // namespace
 void detail::bind_product_paths(ProductBlock &block, std::string_view chunk,
                                 const std::vector<Model> &models) {
-  if (block.status != ProductStatus::decoded &&
-      !(block.status == ProductStatus::partial && block.unparsed_tail.empty() &&
-        std::holds_alternative<PresenterData>(block.value)))
-    return;
+  if (block.status != ProductStatus::decoded) {
+    const auto *p = std::get_if<PresenterData>(&block.value);
+    if (block.status != ProductStatus::partial || !p || !p->selectors_decoded)
+      return;
+  }
   std::visit(
       [&](auto &v) {
         using T = std::decay_t<decltype(v)>;
@@ -2697,6 +2698,8 @@ ProductData Document::read_products_impl(
         saved->implicit_node_map = implicit_node_map;
       r.exact();
       b.status = ProductStatus::decoded;
+      if (auto *presenter = std::get_if<PresenterData>(&b.value))
+        presenter->selectors_decoded = true;
       if (presenter_kind(kind)) {
         auto check = [&](const LightWorksArchive &a) {
           if (!a.complete && b.status == ProductStatus::decoded) {

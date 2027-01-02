@@ -2187,6 +2187,89 @@ Before file version 39, `PresenterData::legacy_version` identifies the NW3 layou
 
 File definitions take precedence. `LightWorksArchive::definitions` adds built-in definitions on demand and marks file definitions with `stored`. Types 42 and 43 return three double components. Environment map filenames appear in `Project::presenter_resources` with `name_field == nwd::none` for a direct filename. For unknown value types inspect `complete`, `diagnostic` and `unparsed_object_stream` on the archive. Cross-version coverage of early NW3, foreground, environment and RPC records still needs more real files.
 
+### Presenter 纹理与着色参数 / Presenter textures and shader arguments
+
+使用 [Presenter 接口](include/nwd/presenter.hpp) 时，在 `load_project` 前设置 `options.reader.products = true`。资源文件缺失时仍可查询已保存的参数。按来源、块和归档编号取回归档，再用参数对象编号查询所属着色器。同一文件可同时用于颜色和凹凸贴图。保留每次引用的 `binding_records`，分别检查 `class_name()`、`type_name` 和 `arguments()`。遇到未登记类别时，可读取原始 `class_code`。字段冲突见 `conflicting_fields`。
+
+For the [Presenter API](include/nwd/presenter.hpp), set `options.reader.products = true` before calling `load_project`. Saved arguments remain available when the texture file is missing. Select the archive by source, block and archive ID, then look up the shader owners of the argument object. A file can supply both colour and bump inputs. Keep each reference’s `binding_records` and inspect `class_name()`, `type_name` and `arguments()` separately. Unknown classes retain their numeric `class_code`. Check `conflicting_fields` for ambiguous fields.
+
+[独立 LWI 纹理](include/nwd/lwi.hpp)使用文件签名识别。启用 `load_textures` 后，`lwi_assets` 按共享字节区间分组，`uses` 保留各处引用。遇到多个区域或绘图指令时，可查阅 `records()` 和 `rasters()`。仅需一行时，将长度为 `width() * 3` 的缓冲区传给 `decode_row`，行号从该区域的 0 开始，通道顺序为 RGB。归档内的 `LtImage` 对象另用 `decode_lightworks_image`。项目、归档、索引和输入缓冲区须在相应视图使用期间保持有效且不变。
+
+[Standalone LWI textures](include/nwd/lwi.hpp) are identified by signature. With `load_textures` enabled, `lwi_assets` groups shared byte ranges and keeps all references in `uses`. For multiple regions or drawing commands, inspect `records()` and `rasters()`. To read a single RGB row in stored order, pass a buffer of `width() * 3` bytes to `decode_row`. Row indices start at zero within each region. Use `decode_lightworks_image` for archived `LtImage` objects. Keep the project, archive, index and input bytes alive and unchanged for the lifetime of their respective views.
+
+```cpp
+#include <nwd/lwi.hpp>
+#include <nwd/presenter.hpp>
+#include <iostream>
+#include <map>
+
+void inspect_presenter(const nwd::Project &project) {
+  std::map<const nwd::LightWorksArchive *, nwd::PresenterShaderIndex> indices;
+  for (const auto &ref : project.presenter_resources) {
+    auto archive = nwd::presenter_archive(project, ref.source, ref.block, ref.archive);
+    if (!archive)
+      continue;
+    auto &index = indices.try_emplace(archive, *archive).first->second;
+    for (auto owner : index.owners(ref.object)) {
+      const auto &shader = *index.shader(owner);
+      std::cout << ref.raw_path << ' ' << shader.class_name() << ' '
+                << shader.type_name.value_or("") << '\n';
+    }
+  }
+  for (const auto &asset : nwd::lwi_assets(project)) {
+    try {
+      nwd::LwiDocument image(asset.bytes);
+      if (auto raster = image.single_raster()) {
+        auto rgb = raster->decode();
+        std::cout << rgb.width << " x " << rgb.height << '\n';
+      } else if (!image.complete()) {
+        std::cerr << image.diagnostic() << '\n';
+      }
+    } catch (const nwd::Error &e) {
+      std::cerr << e.what() << '\n';
+    }
+  }
+}
+```
+
+当前支持版本 1。遇到未知记录或不支持的图元，检查 `complete()`、`diagnostic()` 和 `tail()`。截断、越界和超限会抛出 `nwd::Error`。图形命令保留为记录，部分旧指令仅有数值字段，图块按各自坐标返回。
+
+Version 1 is supported. For unknown records or unsupported primitives check `complete()`, `diagnostic()` and `tail()`. Truncation, out-of-range values and resource limit violations throw `nwd::Error`. Drawing commands are returned as records. Some legacy operands retain numeric values only. Raster regions keep their own coordinates.
+
+用 `PresenterBindingIndex` 将资源的绑定编号关联到模型或工程引用。材质用 `presenter_material`，纹理绑定用 `presenter_texture`。对一个项目只需建一次索引。先检查 `target.status` 和 `target.project_root`。当 `node_scope` 为真时，路径标识共享节点，可用 `path_reference` 和 `NodePathIndex` 查询其他出现位置。结果保留空选择、未解析选择和禁用状态，不推断最终显示效果。
+
+Build one `PresenterBindingIndex` per project. Use `presenter_material` for material records and `presenter_texture` for texture bindings. Check `target.status` and `target.project_root` before accessing the model path. For `node_scope`, the path identifies a shared node. Use `path_reference` and `NodePathIndex` to find its other occurrences. Results retain empty and unresolved selections and the recorded enable switch.
+
+```cpp
+void inspect_bindings(const nwd::Project &project) {
+  nwd::PresenterBindingIndex index(project);
+  using Kind = nwd::ProductBindingKind;
+  using Owner = nwd::PresenterResourceOwnerKind;
+  for (const auto &ref : project.presenter_resources) {
+    if (ref.owner_kind != Owner::material && ref.owner_kind != Owner::texture_binding)
+      continue;
+    auto kind = ref.owner_kind == Owner::material ? Kind::presenter_material
+                                                  : Kind::presenter_texture;
+    for (auto id : ref.binding_records) {
+      for (const auto &row : index.find(ref.source, ref.block, kind, id)) {
+        const auto &t = row.target;
+        if (t.status == nwd::ProductBindingStatus::resolved && !t.project_root)
+          std::cout << ref.raw_path << ' ' << t.owner << ' ' << t.node << ' '
+                    << t.path << '\n';
+      }
+    }
+  }
+}
+```
+
+`PresenterData::selectors_decoded` 只表示外层记录和选择表已读完。内部归档可能仍为部分解析。检查 `ProductBlock::status`、`LightWorksArchive::complete` 和目标状态，分别判断记录、归档和关联是否完整。
+
+`PresenterData::selectors_decoded` indicates that the outer payload and selector lists were consumed. An inner archive may remain partial. Check `ProductBlock::status`, `LightWorksArchive::complete` and the target status independently.
+
+对旧版 3DS 工程，`index.candidates(row)` 可按选择器中的原始位置返回候选。用 `project.studio_bindings.at(candidate.binding)` 查看工程引用和模型路径。结构和包围盒匹配缺少原生片段校验值，默认仅报告候选。多个条目可能指向不同路径，请勿仅取第一项。
+
+For legacy 3DS projects, `index.candidates(row)` preserves candidate slots from the saved selector. Look up `project.studio_bindings.at(candidate.binding)` for the occurrence and model path. A hierarchy and bounds match lacks native fragment checksum verification. Candidates are advisory by default. Several entries may refer to different paths.
+
 **顶点颜色和几何记录 / Vertex colors and geometry records**
 
 `Model::geometry_compression` 保存本模型的原始配置，缺块时为空。版本 26 起 `reserved_byte` 保存第 8 字节。使用 `attribute_value(array, slot)` 按顶点槽读取颜色。类型 56 保存 RGB 三个浮点数，返回值的第四项是空位，不能当作透明度。类型 57 保存 RGBA 浮点数组、共享浮点值表或打包值表。常规打包分量除以 `2^bits - 1`，与类型 58 的字节扩展规则不同。三种颜色的原始枚举均保存在 `flag`。检查 `finite` 可发现非有限分量。

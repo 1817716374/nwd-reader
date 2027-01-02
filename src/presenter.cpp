@@ -1,0 +1,333 @@
+#include "internal.hpp"
+#include <nwd/presenter.hpp>
+#include <map>
+#include <tuple>
+
+namespace nwd {
+std::string_view presenter_shader_class_name(uint32_t code) noexcept {
+  static constexpr std::string_view names[] = {
+      "colour",          "reflectance", "transparency", "displacement",
+      "texture space",   "foreground",  "background",   "light",
+      "reflectance use", "filter",      "all",          "tone",
+      "dictionary",      "pipeline",    "vertex"};
+  if (code == static_cast<uint32_t>(PresenterShaderClass::interface_shader))
+    return "interface";
+  const auto i = code - static_cast<uint32_t>(PresenterShaderClass::colour);
+  return i < std::size(names) ? names[i] : std::string_view{};
+}
+const LightWorksArchive *presenter_archive(const Project &p, Id source,
+                                           Id block, Id archive) noexcept {
+  if (source >= p.sources.size())
+    return nullptr;
+  const auto &products = p.sources[source].products;
+  if (!products || block >= products->blocks.size())
+    return nullptr;
+  const auto &b = products->blocks[block];
+  if (b.status != ProductStatus::decoded && b.status != ProductStatus::partial)
+    return nullptr;
+  if (const auto *v = std::get_if<PresenterEnvironment>(&b.value))
+    return archive == 0 ? &v->archive : nullptr;
+  if (const auto *v = std::get_if<RenderStyleData>(&b.value))
+    return archive == 0 && v->entity ? &*v->entity : nullptr;
+  auto lookup = [archive](const auto *v) -> const LightWorksArchive * {
+    return v && archive < v->archives.size() ? &v->archives[archive] : nullptr;
+  };
+  if (const auto *v = std::get_if<PresenterData>(&b.value))
+    return lookup(v);
+  if (const auto *v = std::get_if<PresenterLights>(&b.value))
+    return lookup(v);
+  if (const auto *v = std::get_if<PresenterForeground>(&b.value))
+    return lookup(v);
+  return lookup(std::get_if<PresenterRpcData>(&b.value));
+}
+
+namespace {
+const LightWorksField *unique_field(const LightWorksObject &o, Id id,
+                                    std::string_view name, bool &conflict) {
+  const LightWorksField *found = nullptr;
+  for (const auto &field : o.fields) {
+    if (field.id != id)
+      continue;
+    if (found || field.name != name) {
+      conflict = true;
+      return nullptr;
+    }
+    found = &field;
+  }
+  return found;
+}
+std::optional<std::string_view> string_field(const LightWorksObject &o, Id id,
+                                             std::string_view name,
+                                             bool &conflict) {
+  if (auto f = unique_field(o, id, name, conflict)) {
+    if (f->type == 10)
+      if (auto text = std::get_if<std::string>(&f->value))
+        return *text;
+    conflict = true;
+  }
+  return {};
+}
+} // namespace
+
+PresenterShaderIndex::PresenterShaderIndex(const LightWorksArchive &a,
+                                           uint64_t max_objects) {
+  using detail::require;
+  const auto &objects = a.objects;
+  require(objects.size() < none && objects.size() <= max_objects,
+          "Presenter shader object limit");
+  nodes_.resize(objects.size());
+
+  for (Id i = 0; i < objects.size(); ++i) {
+    const auto &o = objects[i];
+    require(o.parent == none || o.parent < i, "Presenter parent order");
+    if (o.null_reference) {
+      if (o.type == 67 && o.parent != none && nodes_[o.parent].shader != none)
+        entries_[nodes_[o.parent].shader].arguments.emplace_back().slot = i;
+      continue;
+    }
+    auto &node = nodes_[i];
+    node.target = i;
+    if (o.reference != none) {
+      require(o.reference < i && objects[o.reference].type == o.type &&
+                  nodes_[o.reference].target == o.reference,
+              "Presenter reference definition");
+      node = nodes_[o.reference];
+    }
+    if (o.type == 64) {
+      if (o.reference == none) {
+        node.shader = static_cast<Id>(entries_.size());
+        auto &s = entries_.emplace_back().shader;
+        s.object = i;
+        s.type_name = string_field(o, 3, "type_name", s.conflicting_fields);
+        if (auto f = unique_field(o, 2, "class", s.conflicting_fields)) {
+          auto code = std::get_if<uint32_t>(&f->value);
+          if (code && f->type == 5)
+            s.class_code = *code;
+          else
+            s.conflicting_fields = true;
+        }
+      }
+      entries_[node.shader].slots.push_back(i);
+    } else if (o.type == 67) {
+      if (o.reference == none) {
+        node.argument = static_cast<Id>(parameters_.size());
+        auto &arg = parameters_.emplace_back().argument;
+        arg.object = i;
+        arg.name = string_field(o, 1, "name", arg.conflicting_fields);
+        arg.value = unique_field(o, 4, "value", arg.conflicting_fields);
+      }
+      if (o.parent != none && nodes_[o.parent].shader != none) {
+        auto &entry = entries_[nodes_[o.parent].shader];
+        entry.arguments.push_back(parameters_[node.argument].argument);
+        entry.arguments.back().slot = i;
+      }
+    }
+  }
+  // Group by shader before reversing the edges, even for nested shaders.
+  for (const auto &entry : entries_)
+    for (const auto &arg : entry.arguments) {
+      if (arg.object == none)
+        continue;
+      auto &ids = parameters_[nodes_[arg.object].argument].owners;
+      if (ids.empty() || ids.back() != entry.shader.object)
+        ids.push_back(entry.shader.object);
+    }
+}
+const PresenterShader *PresenterShaderIndex::shader(Id id) const noexcept {
+  if (id >= nodes_.size() || nodes_[id].shader == none)
+    return nullptr;
+  return &entries_[nodes_[id].shader].shader;
+}
+std::span<const Id> PresenterShaderIndex::slots(Id id) const noexcept {
+  if (!shader(id))
+    return {};
+  return entries_[nodes_[id].shader].slots;
+}
+std::span<const PresenterArgument>
+PresenterShaderIndex::arguments(Id id) const noexcept {
+  if (!shader(id))
+    return {};
+  return entries_[nodes_[id].shader].arguments;
+}
+std::span<const Id> PresenterShaderIndex::owners(Id id) const noexcept {
+  if (id >= nodes_.size() || nodes_[id].argument == none)
+    return {};
+  return parameters_[nodes_[id].argument].owners;
+}
+
+namespace {
+auto binding_key(const PresenterAssignment &a) {
+  const auto &b = a.target;
+  return std::tuple{a.source, b.block, b.kind, b.record};
+}
+} // namespace
+
+PresenterBindingIndex::PresenterBindingIndex(const Project &project,
+                                             uint64_t max_rows,
+                                             uint64_t max_candidates) {
+  using detail::require;
+  using Kind = ProductBindingKind;
+  auto append = [&](Id source, Id binding, const PresenterData &p,
+                    const ProductBinding &b) {
+    require(rows_.size() < max_rows, "Presenter assignment limit");
+    PresenterAssignment a;
+    a.source = source;
+    a.product_binding = binding;
+    a.target = b;
+    a.enabled = p.enabled;
+    if (b.kind == Kind::presenter_material) {
+      require(b.record < p.material_bindings.size(),
+              "Presenter material record");
+      a.material = p.material_bindings[b.record].material;
+      if (a.material != none) {
+        require(a.material < p.materials.size(), "Presenter material index");
+        a.archive = p.materials[a.material].archive;
+      }
+    } else {
+      require(b.record < p.texture_bindings.size(), "Presenter texture record");
+      if (const auto &entity = p.texture_bindings[b.record].entity)
+        a.archive = entity->archive;
+    }
+    rows_.push_back(a);
+  };
+  require(project.nodes.size() < none && project.product_bindings.size() < none,
+          "Presenter project index limit");
+  std::map<std::pair<Id, Id>, Id> studio;
+  require(project.studio_bindings.size() < none, "Presenter 3DS index limit");
+  for (Id i = 0; i < project.studio_bindings.size(); ++i) {
+    const auto &c = project.studio_bindings[i];
+    auto [it, fresh] = studio.try_emplace(std::pair{c.owner, c.link}, i);
+    if (!fresh)
+      it->second = none;
+  }
+  for (Id i = 0; i < project.product_bindings.size(); ++i) {
+    const auto &b = project.product_bindings[i];
+    if (b.kind != Kind::presenter_material && b.kind != Kind::presenter_texture)
+      continue;
+    require(b.owner < project.nodes.size(), "Presenter NWF owner");
+    const auto sid = project.nodes[b.owner].source;
+    require(sid < project.sources.size(), "Presenter NWF source");
+    const auto &s = project.sources[sid];
+    require(s.nwf && s.products && b.block < s.products->blocks.size(),
+            "Presenter NWF block");
+    const auto &block = s.products->blocks[b.block];
+    auto p = std::get_if<PresenterData>(&block.value);
+    require(p && p->selectors_decoded, "Presenter NWF selectors unavailable");
+    append(sid, i, *p, b);
+    if (studio.empty() || s.version != 72 || p->legacy_version ||
+        !p->implicit_node_map || b.block >= s.products->chunks.size())
+      continue;
+    const std::string_view name = s.products->chunks[b.block].name;
+    const auto split = name.rfind('\\');
+    const auto prefix =
+        split == name.npos ? std::string_view{} : name.substr(0, split);
+    if (prefix != s.nwf->path_map_namespace)
+      continue;
+    const auto &links = b.kind == Kind::presenter_material
+                            ? p->material_bindings[b.record].paths
+                            : p->texture_bindings[b.record].paths;
+    auto &row = rows_.back();
+    row.first_candidate = candidates_.size();
+    require(links.size() < none, "Presenter 3DS selector limit");
+    for (Id slot = 0; slot < links.size(); ++slot) {
+      const auto link = links[slot];
+      if (!link || link == none)
+        continue;
+      auto hit = studio.find({b.owner, link});
+      if (hit != studio.end() && hit->second != none) {
+        require(candidates_.size() < max_candidates,
+                "Presenter 3DS candidate limit");
+        candidates_.push_back({slot, hit->second});
+      }
+    }
+    row.candidate_count = candidates_.size() - row.first_candidate;
+  }
+  // Index the actual model occurrences once. Ignore inactive sheet models
+  // and preserve shared source data without copying path dictionaries.
+  std::map<std::pair<Id, Id>, std::vector<Id>> occurrences;
+  for (Id i = 0; i < project.nodes.size(); ++i) {
+    const auto &n = project.nodes[i];
+    if (n.model != none && n.source < project.sources.size() &&
+        project.sources[n.source].scene)
+      occurrences[{n.source, n.model}].push_back(i);
+  }
+  require(project.sources.size() < none, "Presenter source index limit");
+  for (Id sid = 0; sid < project.sources.size(); ++sid) {
+    const auto &s = project.sources[sid];
+    if (!s.scene || !s.products)
+      continue;
+    const auto &blocks = s.products->blocks;
+    require(blocks.size() < none, "Presenter block index limit");
+    for (Id id = 0; id < blocks.size(); ++id) {
+      const auto &block = blocks[id];
+      auto p = std::get_if<PresenterData>(&block.value);
+      if (!p || !p->selectors_decoded || p->implicit_node_map ||
+          p->model >= s.scene->models.size())
+        continue;
+      auto it = occurrences.find({sid, p->model});
+      if (it == occurrences.end())
+        continue;
+      const auto &model = s.scene->models[p->model];
+      auto collect = [&](Kind kind, const auto &records, const auto &targets) {
+        require(records.size() < none, "Presenter record index limit");
+        for (Id r = 0; r < records.size(); ++r) {
+          const auto &entry = records[r];
+          ProductBinding b;
+          b.block = id;
+          b.record = r;
+          b.kind = kind;
+          b.node_scope = entry.node_scope;
+          Id path = none;
+          if (p->legacy_version) {
+            if (p->associations_verified && r < targets.size()) {
+              path = targets[r];
+              if (path == none)
+                b.status = ProductBindingStatus::empty;
+            }
+          } else if (entry.paths.size() == 1) {
+            path = entry.paths.front();
+            if (path == none)
+              b.status = ProductBindingStatus::empty;
+          }
+          if (path < model.paths.size()) {
+            b.path = path;
+            b.status = ProductBindingStatus::resolved;
+          }
+          for (Id owner : it->second) {
+            b.owner = owner;
+            b.node = b.status == ProductBindingStatus::resolved ? owner : none;
+            append(sid, none, *p, b);
+          }
+        }
+      };
+      collect(Kind::presenter_material, p->material_bindings,
+              p->material_targets);
+      collect(Kind::presenter_texture, p->texture_bindings, p->texture_targets);
+    }
+  }
+  std::sort(rows_.begin(), rows_.end(), [](const auto &a, const auto &b) {
+    return std::tuple{binding_key(a), a.target.owner, a.product_binding} <
+           std::tuple{binding_key(b), b.target.owner, b.product_binding};
+  });
+}
+std::span<const PresenterStudioCandidate>
+PresenterBindingIndex::candidates(const PresenterAssignment &a) const {
+  detail::require(a.first_candidate <= candidates_.size() &&
+                      a.candidate_count <=
+                          candidates_.size() - a.first_candidate,
+                  "Presenter 3DS candidate range");
+  return candidates().subspan(a.first_candidate, a.candidate_count);
+}
+std::span<const PresenterAssignment>
+PresenterBindingIndex::find(Id source, Id block, ProductBindingKind kind,
+                            Id record) const noexcept {
+  const auto key = std::tuple{source, block, kind, record};
+  auto start = std::lower_bound(
+      rows_.begin(), rows_.end(), key,
+      [](const auto &row, const auto &key) { return binding_key(row) < key; });
+  auto end = std::upper_bound(
+      start, rows_.end(), key,
+      [](const auto &key, const auto &row) { return key < binding_key(row); });
+  return {start, end};
+}
+} // namespace nwd

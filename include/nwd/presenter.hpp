@@ -1,0 +1,120 @@
+#pragma once
+#include <nwd/reader.hpp>
+
+namespace nwd {
+// LightWorks class codes. A shader's class describes its channel. The
+// type_name and argument name describe the specific operation and input.
+enum class PresenterShaderClass : uint32_t {
+  colour = 0x50001,
+  reflectance,
+  transparency,
+  displacement,
+  texture_space,
+  foreground,
+  background,
+  light,
+  reflectance_use,
+  filter,
+  all,
+  tone,
+  dictionary,
+  pipeline,
+  vertex,
+  interface_shader = 0x8c0001
+};
+std::string_view presenter_shader_class_name(uint32_t code) noexcept;
+
+// Source, block and archive IDs come from the same Project, including
+// PresenterResourceReference. No filename matching or cross-source fallback.
+const LightWorksArchive *presenter_archive(const Project &, Id source, Id block,
+                                           Id archive) noexcept;
+
+struct PresenterShader {
+  Id object = none; // definition in LightWorksArchive::objects
+  std::optional<uint32_t> class_code;
+  std::optional<std::string_view> type_name;
+  bool conflicting_fields = false;
+  std::string_view class_name() const noexcept {
+    return class_code ? presenter_shader_class_name(*class_code)
+                      : std::string_view{};
+  }
+};
+struct PresenterArgument {
+  Id slot = none, object = none; // object is none on a null Arg slot
+  std::optional<std::string_view> name;
+  const LightWorksField *value = nullptr;
+  bool conflicting_fields = false;
+};
+// Each range borrows the index. Keep the source archive alive and unchanged.
+// Shared shader definitions retain all slots, including the defining slot.
+// A shared argument can have several owners. No recursive graph expansion.
+class PresenterShaderIndex {
+  struct Node {
+    Id target = none, shader = none, argument = none;
+  };
+  struct Entry {
+    PresenterShader shader;
+    std::vector<Id> slots;
+    std::vector<PresenterArgument> arguments;
+  };
+  std::vector<Node> nodes_;
+  std::vector<Entry> entries_;
+  struct Parameter {
+    PresenterArgument argument;
+    std::vector<Id> owners;
+  };
+  std::vector<Parameter> parameters_;
+
+public:
+  explicit PresenterShaderIndex(const LightWorksArchive &,
+                                uint64_t max_objects = 1000000);
+  size_t size() const noexcept { return entries_.size(); }
+  const PresenterShader &at(size_t i) const { return entries_.at(i).shader; }
+  // All these lookups take an archive object ID, including a reference slot.
+  const PresenterShader *shader(Id object) const noexcept;
+  std::span<const Id> slots(Id shader) const noexcept;
+  std::span<const PresenterArgument> arguments(Id shader) const noexcept;
+  // Direct shader definitions containing the argument. Repetitions in a
+  // single shader are visible in arguments(), with distinct slot IDs.
+  std::span<const Id> owners(Id argument) const noexcept;
+};
+
+struct PresenterStudioCandidate {
+  Id slot = none;    // index in the saved selector's paths
+  Id binding = none; // index in Project::studio_bindings
+};
+// A saved assignment and its target in one project occurrence. Root, cloud
+// and unresolved selectors keep their distinct ProductBinding status.
+struct PresenterAssignment {
+  Id source = none; // source owning the Presenter block
+  Id product_binding =
+      none;              // Project::product_bindings for NWF, none for Scene
+  ProductBinding target; // owner is the NWF or scene model occurrence
+  // Range in PresenterBindingIndex::candidates(). Structural matches
+  // do not by themselves change target.status.
+  size_t first_candidate = 0, candidate_count = 0;
+  Id material = none, archive = none; // archive may be absent on legacy shaders
+  std::optional<bool> enabled;        // block switch, absent for early versions
+};
+class PresenterBindingIndex {
+  std::vector<PresenterAssignment> rows_;
+  std::vector<PresenterStudioCandidate> candidates_;
+
+public:
+  explicit PresenterBindingIndex(const Project &, uint64_t max_rows = 20000000,
+                                 uint64_t max_candidates = 20000000);
+  std::span<const PresenterStudioCandidate> candidates() const noexcept {
+    return candidates_;
+  }
+  std::span<const PresenterStudioCandidate>
+  candidates(const PresenterAssignment &) const;
+  std::span<const PresenterAssignment> assignments() const noexcept {
+    return rows_;
+  }
+  // Pass a record from PresenterResourceReference::binding_records.
+  // For material resources use presenter_material, for a texture binding
+  // use presenter_texture. The returned span borrows the index.
+  std::span<const PresenterAssignment>
+  find(Id source, Id block, ProductBindingKind kind, Id record) const noexcept;
+};
+} // namespace nwd

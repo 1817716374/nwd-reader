@@ -245,13 +245,20 @@ std::string_view product_namespace(std::string_view name) {
   auto split = name.rfind('\\');
   return split == name.npos ? std::string_view{} : name.substr(0, split);
 }
+// An undecoded object inside a bounded LightWorks archive need not
+// invalidate the outer Presenter dictionaries. Keep the block partial.
+bool readable_selectors(const ProductBlock &b) {
+  if (b.status == ProductStatus::decoded)
+    return true;
+  const auto *p = std::get_if<PresenterData>(&b.value);
+  return b.status == ProductStatus::partial && p && p->selectors_decoded;
+}
 template <class F>
 void product_selectors(const ProductData &products,
                        const std::vector<bool> &inactive, F callback) {
   for (Id block = 0; block < products.blocks.size(); ++block) {
     const auto &b = products.blocks[block];
-    if ((!inactive.empty() && inactive[block]) ||
-        b.status != ProductStatus::decoded)
+    if ((!inactive.empty() && inactive[block]) || !readable_selectors(b))
       continue;
     std::visit(
         [&](const auto &v) {
@@ -3420,7 +3427,7 @@ class Loader {
         for (Id block = 0; block < products->blocks.size(); ++block) {
           const auto &b = products->blocks[block];
           if ((!inactive.empty() && inactive[block]) ||
-              b.status != ProductStatus::decoded ||
+              !readable_selectors(b) ||
               product_namespace(products->chunks[block].name) != data->path_map_namespace)
             continue;
           if (texture_map && block == texture_block)

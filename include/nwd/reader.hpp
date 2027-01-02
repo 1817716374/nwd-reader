@@ -5165,6 +5165,9 @@ struct PresenterData {
   std::shared_ptr<const LegacyPathDictionary> material_map, texture_map;
   // Model-local path IDs parallel to each list after scene association.
   std::vector<Id> material_targets, texture_targets;
+  // Outer payload and both selector lists were fully consumed. Independent
+  // of archive object support and association with a source model.
+  bool selectors_decoded = false;
 };
 struct PresenterLights {
   std::vector<PresenterEntity> lights;
