@@ -268,6 +268,13 @@ struct MembershipReader {
   std::vector<SavedItemLocation> active;
   std::map<const Scene *, NodeGuidIndex> guids;
   std::map<const Scene *, NodeOverrideIndex> overrides;
+  std::optional<ProjectOverrideIndex> project_state;
+  const ProjectOverrideIndex &project_index() {
+    require(context.project && search, "project override context");
+    if (!project_state)
+      project_state.emplace(*context.project, search->max_override_records);
+    return *project_state;
+  }
   // Reuse evaluated searches in nested folders and task locators. A member
   // retains the caller's target slot even when the search itself is shared.
   std::map<std::pair<Id, Id>, SelectionMembership> cache;
@@ -782,7 +789,11 @@ struct MembershipReader {
     const NodeOverrideIndex *state = nullptr;
     if (query.uses_guid())
       ids = &guids.try_emplace(&scene, scene).first->second;
-    if (search->source_overrides && query.uses_overrides())
+    const ProjectOverrideIndex *project = nullptr;
+    if (search->project_overrides && context.project && query.uses_overrides())
+      project = &project_index();
+    else if ((search->source_overrides || search->project_overrides) &&
+             query.uses_overrides())
       state =
           &overrides.try_emplace(&scene, scene, search->max_override_records)
                .first->second;
@@ -799,7 +810,11 @@ struct MembershipReader {
       std::optional<NodeOverrideResult> flags;
       if (ids)
         guid = ids->resolve(model, path);
-      if (state)
+      if (project) {
+        const auto r = project->resolve(node, path);
+        flags = NodeOverrideResult{r.status, r.flags.value_or(0), r.block, &m,
+                                   path, none, r.path.record};
+      } else if (state)
         flags = state->resolve(model, path);
       auto hit = query.match(m, path, guid, flags);
       if (hit.status == NodeMatch::no_match)

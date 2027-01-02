@@ -19,6 +19,18 @@ struct ProjectOverrideResult {
   // before ancestor visibility, animation and saved view changes.
   std::optional<uint8_t> flags;
 };
+struct ProjectVisibility {
+  NodeOverrideStatus status = NodeOverrideStatus::unavailable;
+  // Outermost hidden or unresolved target. A generated root uses path none.
+  Id node = none, path = none;
+  Id owner = none, block = none, record = none; // effective layer and path row
+  bool operator==(const ProjectVisibility &) const = default;
+  std::optional<bool> hidden() const noexcept {
+    if (status != NodeOverrideStatus::resolved)
+      return {};
+    return node != none;
+  }
+};
 class ProjectOverrideIndex {
   struct Impl;
   std::shared_ptr<const Impl> impl_;
@@ -38,5 +50,12 @@ public:
   // Input indexes Project::product_bindings. Inspect a native cloud or
   // RFA target in its direct NWF owner. No converted base byte is assumed.
   ProjectOverrideResult native_layer(Id binding) const;
+  // Inspect the full saved chain, including aggregate NWF roots. The batch
+  // form returns one row per Model::paths entry in parent-first order and
+  // charges its work against the supplied budget.
+  ProjectVisibility visibility(Id target, Id path,
+                               uint64_t max_work = 50000000) const;
+  std::vector<ProjectVisibility>
+  visibility_paths(Id target, SelectionMemberLimits &) const;
 };
 } // namespace nwd

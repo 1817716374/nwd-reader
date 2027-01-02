@@ -1869,6 +1869,10 @@ void inspect(const nwd::Project &project, nwd::Id occurrence, nwd::Id path) {
 
 For directly referenced clouds and Revit families, enable `bind_native_cloud_paths` and `bind_native_rfa_paths` when loading. For a `node_override` row in `Project::product_bindings` with status `native_cloud` or `native_rfa`, pass its index to `native_layer(binding_index)`. This returns the owning layer's raw matches and leaves `original` and `flags` empty. Supply additional reference directories through `ProjectOptions::search_paths`.
 
+查询单个节点用 `resolve`。查询整个父链用 `visibility(occurrence, path)`，批量读取模型的每条路径用 `visibility_paths(occurrence, limits)`。批量查询扣减 `SelectionMemberLimits` 中的工作量和记录预算。结果的 `hidden()` 为空表示无法确定。若被隐藏，`node` 和 `path` 指向最外层隐藏位置，`owner`、`block`、`record` 保留覆盖来源。生成的工程根使用 `path == nwd::none`。仅保存几何的文件可能缺少路径表，请先检查 `model.paths`。
+
+Use `resolve` for a single node, `visibility(occurrence, path)` for the full ancestor chain and `visibility_paths(occurrence, limits)` for every path in one model occurrence. The batch query consumes work and record budgets in `SelectionMemberLimits`. An empty `hidden()` means unknown. For hidden paths, `node` and `path` locate the outermost hidden ancestor or the path itself. Follow `owner`, `block` and `record` to the override. Generated roots use `path == nwd::none`. Check `model.paths` before using raw instance path IDs in geometry-only files.
+
 **TimeLiner 任务、片段与外观事件 / TimeLiner tasks, fragments and appearance events**
 
 `timeliner_targets` 接受场景和任务块，或工程、引用节点和任务块。它复用选择查询，把路径子树映射到实例范围。用 `membership.task_groups[task]` 从时间线节点查组号，跳过 `none`。组内每个 `target` 的 `first/count` 指向 `instances`。同一模型的不同放置可共用实例编号，识别目标时还要保留节点、模型和转换来源。禁用任务仍保留关联，可用 `timeline.tasks[task].active` 核对。
@@ -1881,17 +1885,18 @@ Call `timeliner_targets` with a scene and task block, or a project, occurrence n
 void inspect_tasks(const nwd::Project& project, nwd::Id owner,
                    nwd::Id task_block) {
     nwd::SelectionSearchOptions options;
-    options.source_overrides = true;
+    options.project_overrides = true;
     auto map = nwd::timeliner_targets(project, owner, task_block, options);
     const nwd::TimeLinerTargetIndex index(map);
     const auto& timeline = map.membership.timeline;
     for (nwd::Id i = 0; i < index.spans().size(); ++i) {
         const auto& span = index.spans()[i];
         auto ids = std::span(map.instances).subspan(span.first, span.count);
-        auto trace = index.trace(i);
-        for (const auto& change : trace.changes) {
+        auto step = index.transition(i, std::nullopt, 0);
+        for (const auto& op : step.operations) {
+            const auto& change = step.trace.changes.at(op.change);
             const auto& event = timeline.events.at(change.event);
-            // event.node, event.state, change.offset_seconds, ids
+            // op.phase, change.write, event.node, event.state, ids
             (void)event;
         }
         (void)ids;
@@ -1899,9 +1904,17 @@ void inspect_tasks(const nwd::Project& project, nwd::Id owner,
 }
 ```
 
-`TimeLinerTargetIndex` 借用只读的 `map`。每段记录相同的选择来源和模型初始状态适用性。模型默认范围排除在裁剪日期之前已选中且有初始状态的任务目标。若选择不完整，`model_default` 可能是 `uncertain`。检查 `scope.gaps`、`index.incomplete()` 和 `index.unselected()`。开启 `source_overrides` 后，`source_visibility.hidden_by` 给出最外层隐藏路径，`hidden()` 无值表示无法判断。这里只检查源场景，工程叠加和运行时状态需另行处理。
+`TimeLinerTargetIndex` 借用只读的 `map`。每段记录相同的选择来源和模型初始状态适用性。模型默认范围排除在裁剪日期之前已选中且有初始状态的任务目标。若选择不完整，`model_default` 可能是 `uncertain`。检查 `scope.gaps`、`index.incomplete()` 和 `index.unselected()`。开启 `source_overrides` 后，`source_visibility.hidden_by` 给出最外层隐藏路径，`hidden()` 无值表示无法判断。开启 `project_overrides` 后，选择条件中的隐藏和必需标记按当前引用的节点值判断。片段范围的 `span.hidden()` 还检查祖先及工程汇总根。两项同时启用时，工程结果优先，源场景结果仍可独立查看。独立场景采用源场景标记。
 
-The index borrows the unchanged map. Each span shares a set of contributing selections and a model-default status. Task initial selections exclude fragments from the default before date clipping. Incomplete selections can leave `model_default` uncertain. Inspect `scope.gaps`, `index.incomplete()` and `index.unselected()`. With `source_overrides`, `source_visibility.hidden_by` identifies the outermost hidden path. An empty `hidden()` means unknown. This check covers source scenes only, excluding project overlays and runtime state.
+The index borrows the unchanged map. Each span shares a set of contributing selections and a model-default status. Task initial selections exclude fragments from the default before date clipping. Incomplete selections can leave `model_default` uncertain. Inspect `scope.gaps`, `index.incomplete()` and `index.unselected()`. With `source_overrides`, `source_visibility.hidden_by` identifies the outermost hidden path. An empty `hidden()` means unknown. With `project_overrides`, Hidden and Required search conditions read the current node in its placement. For fragments, `span.hidden()` also checks ancestors and aggregate roots. Enabling both options retains the source result and gives project state precedence. Standalone scenes use source flags.
+
+使用 `trace(i)` 读取该范围的所有任务变化。用 `transition(i, from, to)` 查询两个相对播放起点的整数秒之间的操作。首次定位传 `std::nullopt`。检查返回的 `status`，然后用 `op.change` 索引 `step.trace.changes`。向前跨过的事件按顺序应用，向后按逆序撤回。开启 `show_tasks_in_interval` 时，先撤回上个区间的提前事件，再处理跨过的事件，最后提前应用新位置之后、步长结束之前的普通开始事件。撤回项只标识原事件。相同秒的冲突请查 `trace.simultaneous`。
+
+Use `trace(i)` for all changes on a span. Use `transition(i, from, to)` for a move between integer seconds relative to playback start. Pass `std::nullopt` for the first position. Check `status`, then use `op.change` to index `step.trace.changes`. Forward moves apply crossed events in trace order. Backward moves undo them in reverse. With `show_tasks_in_interval`, the previous preview is first undone. After crossing events, ordinary starts strictly between the new position and the end of its step are previewed. Undo entries identify the original events. Inspect `trace.simultaneous` for equal-time conflicts.
+
+`change.write` 依据已保存状态区分可应用、因隐藏跳过、无操作和未知。未验证的族或点云转换、运行时修改、撤回时的缓存内容和冲突的最终显示结果需由调用方另行处理。
+
+`change.write` distinguishes eligible, skipped-hidden, no-operation and unknown changes using saved state. Converted family or cloud visibility can remain unknown. Live edits, cached rollback values and final conflict resolution are outside this query.
 
 `trace(i)` 按需返回初始状态和日期事件，保留模式零。先列初始阶段，再按裁剪后的整数秒列日期事件。`simultaneous` 标出同一阶段同秒的多次写入、可见性和调色板冲突或不确定状态，不指定最终优先级。动画与脚本另查 `timeline.bindings` 和 `timeline.actions`。
 

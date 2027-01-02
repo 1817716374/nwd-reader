@@ -240,6 +240,7 @@ struct TimeLinerPlayback {
   std::vector<TimeLinerMilestone> milestones;
   // Inputs to the animation and script links, not evaluated keyframes.
   std::vector<TimeLinerAnimationWindow> windows;
+  bool show_tasks_in_interval = false; // absent in older streams
 };
 TimeLinerPlayback timeliner_playback(const ProductData &, Id task_block,
                                      TimeLinerPlaybackOptions = {});

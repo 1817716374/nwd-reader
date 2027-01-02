@@ -185,6 +185,10 @@ struct SelectionSearchOptions {
   std::function<void(NodeSearchOptions &, const Scene &, Id node, Id model)>
       configure;
   ZoneSpace zone_space = ZoneSpace::disabled;
+  // Prefer saved project state for Item Hidden/Required by occurrence.
+  // With a standalone Scene, this requests source state. In a Project,
+  // source_overrides can still request a separate source visibility trace.
+  bool project_overrides = false;
 };
 struct PropertyScopeDiagnostic {
   SavedItemLocation source;

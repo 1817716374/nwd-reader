@@ -48,6 +48,45 @@ void timeline_visibility(MembershipReader &reader, TimeLinerTargets &result) {
       visibility[j] = paths.at(m.instances.at(result.instances[j]).path);
   }
 }
+void timeline_project_visibility(MembershipReader &reader,
+                                 TimeLinerTargets &result) {
+  auto &index = reader.project_index();
+  auto &runs = result.project_visibility;
+  auto &targets = result.scope.targets;
+  reader.work(targets.size());
+  require(targets.size() < none, "TimeLiner project scope limit");
+  for (Id i = 0; i < targets.size(); ++i) {
+    const auto &t = targets[i];
+    if (!t.count)
+      continue;
+    require(t.count < none - t.first &&
+                t.first + t.count <= result.instances.size(),
+            "TimeLiner project range");
+    if (t.cloud != none || t.family != none) {
+      reader.record(runs.size());
+      runs.push_back({i, t.first, t.count, {}});
+      continue;
+    }
+    const auto &n = reader.context.project->nodes.at(t.node);
+    require(t.path == 0 && n.model == t.model, "TimeLiner project occurrence");
+    const auto &m = reader.context.target(t.node)->models.at(t.model);
+    reader.work(t.count);
+    // Scratch rows die after each placement. Their work is cumulative,
+    // their storage is bounded by the remaining record budget.
+    auto scratch = reader.limits;
+    auto paths = index.visibility_paths(t.node, scratch);
+    reader.limits.max_work = scratch.max_work;
+    for (Id j = t.first; j < t.first + t.count; ++j) {
+      const auto &v = paths.at(m.instances.at(result.instances[j]).path);
+      if (j > t.first && runs.back().visibility == v)
+        ++runs.back().count;
+      else {
+        reader.record(runs.size());
+        runs.push_back({i, j, 1, v});
+      }
+    }
+  }
+}
 TimeLinerTargets timeline_targets(detail::SavedPathContext context, Id block,
                                   const SelectionSearchOptions &options,
                                   TimeLinerEventOptions events,
@@ -95,8 +134,11 @@ TimeLinerTargets timeline_targets(detail::SavedPathContext context, Id block,
   membership.groups = std::move(map.selections.groups);
   result.groups = std::move(map.groups);
   result.instances = std::move(map.instances);
-  if (ready && options.source_overrides)
+  if (ready && (options.source_overrides ||
+                (options.project_overrides && !context.project)))
     timeline_visibility(reader, result);
+  if (ready && options.project_overrides && context.project)
+    timeline_project_visibility(reader, result);
   result.stats = std::move(reader.stats);
   return result;
 }

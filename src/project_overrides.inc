@@ -271,6 +271,85 @@ struct ProjectOverrideIndex::Impl {
                      l.seen_nodes != l.rows->nodes.size()))
         l.status = Status::unavailable;
   }
+  static void charge(uint64_t &left, size_t work) {
+    require(work <= left, "project visibility work limit");
+    left -= work;
+  }
+  // Visit inner to outer for one-off queries. A visible node never erases
+  // a blocker. An unknown outer state cannot identify the first hidden path.
+  ProjectVisibility step(Id target, Id path, ProjectVisibility inner) const {
+    auto r = query(none, target, path);
+    if (r.flags && !(*r.flags & 1))
+      return inner;
+    return {r.status, target, path, r.owner, r.block, r.path.record};
+  }
+  ProjectVisibility parents(Id target, ProjectVisibility inner,
+                            uint64_t &left) const {
+    for (Id i = project.nodes[target].parent; i != none;
+         i = project.nodes[i].parent) {
+      charge(left, 1);
+      auto &n = project.nodes[i];
+      if (!sets.contains(i))
+        continue;
+      // A single reference aliases the exact partition already visited.
+      auto partition = n.root_overrides.partition_node;
+      if (partition == none || partition == i)
+        inner = step(i, none, inner);
+    }
+    return inner;
+  }
+  ProjectVisibility visibility(Id target, Id path, uint64_t &left) const {
+    require(target < occurrences.size(), "visibility target outside project");
+    ProjectVisibility result{Status::resolved};
+    if (path == none) {
+      auto partition = project.nodes[target].root_overrides.partition_node;
+      if (partition != none) {
+        require(partition < occurrences.size(),
+                "visibility partition outside project");
+        target = partition;
+        if (model(target))
+          path = 0;
+      }
+      if (path == none) {
+        charge(left, 1);
+        return parents(target, step(target, none, result), left);
+      }
+    }
+    auto m = model(target);
+    require(m && path < m->paths.size(), "visibility path outside model");
+    for (;;) {
+      charge(left, 1);
+      result = step(target, path, result);
+      if (!path)
+        break;
+      Id parent = m->paths[path].parent;
+      require(parent < path, "invalid visibility parent");
+      path = parent;
+    }
+    return parents(target, result, left);
+  }
+  std::vector<ProjectVisibility> paths(Id target,
+                                       SelectionMemberLimits &limits) const {
+    require(target < occurrences.size(),
+            "visibility occurrence outside project");
+    const auto *m = model(target);
+    require(m && m->paths.size() < none &&
+                m->paths.size() <= limits.max_records,
+            "visibility model or record limit");
+    auto root = parents(target, {Status::resolved}, limits.max_work);
+    charge(limits.max_work, m->paths.size());
+    limits.max_records -= m->paths.size();
+    std::vector<ProjectVisibility> rows(m->paths.size());
+    for (Id i = 0; i < rows.size(); ++i) {
+      auto parent = m->paths[i].parent;
+      require(i ? parent < i : parent == none, "invalid visibility parent");
+      auto outer = i ? rows[parent] : root;
+      rows[i] = outer.status == Status::resolved && outer.node == none
+                    ? step(target, i, outer)
+                    : outer;
+    }
+    return rows;
+  }
   ProjectOverrideResult query(Id owner, Id target, Id path) const {
     ProjectOverrideResult r;
     require(target < occurrences.size(), "override target outside project");
@@ -342,4 +421,15 @@ ProjectOverrideResult ProjectOverrideIndex::layer(Id owner, Id target,
 ProjectOverrideResult ProjectOverrideIndex::native_layer(Id binding) const {
   require(bool(impl_), "empty project override index");
   return impl_->native_layer(binding);
+}
+ProjectVisibility ProjectOverrideIndex::visibility(Id target, Id path,
+                                                   uint64_t max_work) const {
+  require(bool(impl_), "empty project override index");
+  return impl_->visibility(target, path, max_work);
+}
+std::vector<ProjectVisibility>
+ProjectOverrideIndex::visibility_paths(Id target,
+                                       SelectionMemberLimits &limits) const {
+  require(bool(impl_), "empty project override index");
+  return impl_->paths(target, limits);
 }

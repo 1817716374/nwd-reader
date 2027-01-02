@@ -1725,6 +1725,7 @@ TimeLinerPlayback tl_playback(const ProductData &data, Id block,
       std::get<TimeLinerSimulation>(data.blocks[out.settings.block].value);
   const auto settings = record.settings();
   out.date_override = settings.override_dates.value_or(false);
+  out.show_tasks_in_interval = settings.show_tasks_in_interval.value_or(false);
   out.view = settings.view;
   if (record.wire_version < 56 || record.module_version.value_or(8) < 7)
     out.view = V::actual;

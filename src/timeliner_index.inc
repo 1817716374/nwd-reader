@@ -13,6 +13,28 @@ TimeLinerTargetIndex::TimeLinerTargetIndex(const TimeLinerTargets &map,
   require(map.source_visibility.empty() ||
               map.source_visibility.size() == map.instances.size(),
           "TimeLiner visibility size");
+  const auto &runs = map.project_visibility;
+  std::vector<size_t> cursors;
+  if (!runs.empty()) {
+    charge_records(limits, map.scope.targets.size());
+    charge_work(limits, map.scope.targets.size());
+    charge_work(limits, runs.size());
+    cursors.resize(map.scope.targets.size());
+    size_t cursor = 0;
+    for (size_t i = 0; i < cursors.size(); ++i) {
+      const auto &t = map.scope.targets[i];
+      cursors[i] = cursor;
+      uint64_t pos = t.first, end = pos + t.count;
+      while (cursor < runs.size() && runs[cursor].scope_target == i) {
+        const auto &r = runs[cursor++];
+        require(r.count && r.first == pos && r.count <= end - pos,
+                "TimeLiner invalid visibility range");
+        pos += r.count;
+      }
+      require(pos == end, "TimeLiner incomplete visibility range");
+    }
+    require(cursor == runs.size(), "TimeLiner unexpected visibility range");
+  }
   charge_records(limits, n);
   events_.resize(n);
   // A task can lose its initial event to clipping after the selection
@@ -97,28 +119,57 @@ TimeLinerTargetIndex::TimeLinerTargetIndex(const TimeLinerTargets &map,
         s.size = static_cast<Id>(contributors_.size()) - s.begin;
         if (s.scope_target != none && model_event_ != none)
           s.model_default = coverage;
-        if (!map.source_visibility.empty()) {
+        const Id scope = s.scope_target;
+        // Contributors belong to the original interval. Visibility cuts
+        // share that list even when several paths cross the same interval.
+        auto split = [&](Id j) {
+          charge_records(limits);
+          require(spans_.size() < none - 1, "TimeLiner visibility span limit");
+          auto part = spans_.back();
+          spans_.back().count = j - part.first;
+          part.first = j;
+          part.count = next - j;
+          spans_.push_back(part);
+        };
+        if (!map.source_visibility.empty())
           charge_work(limits, next - pos);
-          s.source_visibility = map.source_visibility[pos];
-          for (Id j = pos + 1; j < next; ++j) {
-            if (map.source_visibility[j] == spans_.back().source_visibility)
-              continue;
-            charge_records(limits);
-            require(spans_.size() < none - 1,
-                    "TimeLiner visibility span limit");
-            auto part = spans_.back();
-            spans_.back().count = j - part.first;
-            part.first = j;
-            part.count = next - j;
-            part.source_visibility = map.source_visibility[j];
-            spans_.push_back(part);
+        while (pos < next) {
+          Id stop = next;
+          if (!runs.empty() && scope != none) {
+            auto &cursor = cursors[scope];
+            require(cursor < runs.size(), "TimeLiner visibility cursor");
+            if (runs[cursor].first + runs[cursor].count == pos)
+              ++cursor;
+            require(cursor < runs.size() && runs[cursor].scope_target == scope,
+                    "TimeLiner project visibility cursor");
+            auto &r = runs[cursor];
+            require(pos >= r.first && pos < r.first + r.count,
+                    "TimeLiner project visibility coverage");
+            spans_.back().project_visibility = r.visibility;
+            stop = std::min(next, r.first + r.count);
           }
+          if (!map.source_visibility.empty()) {
+            spans_.back().source_visibility = map.source_visibility[pos];
+            for (Id j = pos + 1; j < stop; ++j) {
+              if (map.source_visibility[j] == spans_.back().source_visibility)
+                continue;
+              split(j);
+              spans_.back().source_visibility = map.source_visibility[j];
+            }
+          }
+          pos = stop;
+          if (pos < next)
+            split(pos);
         }
       });
 }
 
 TimeLinerTrace TimeLinerTargetIndex::trace(Id id,
                                            SelectionMemberLimits limits) const {
+  return build_trace(id, limits);
+}
+TimeLinerTrace
+TimeLinerTargetIndex::build_trace(Id id, SelectionMemberLimits &limits) const {
   using detail::require;
   using Kind = TimeLinerEventKind;
   const auto &run = map_->membership.timeline;
@@ -129,6 +180,7 @@ TimeLinerTrace TimeLinerTargetIndex::trace(Id id,
   auto &changes = out.changes;
   auto append = [&](Id event, Id contributor) {
     charge_records(limits);
+    require(changes.size() < none - 1, "TimeLiner change limit");
     auto &e = events.at(event);
     int64_t offset = 0;
     if (e.kind == Kind::initial) {
@@ -146,7 +198,15 @@ TimeLinerTrace TimeLinerTargetIndex::trace(Id id,
       require(m.node == e.node, "TimeLiner milestone task");
       offset = m.offset_seconds;
     }
-    changes.push_back({event, contributor, offset});
+    using Write = TimeLinerWriteStatus;
+    auto write = Write::unknown;
+    if (e.state && e.state->mode == 0)
+      write = Write::no_operation;
+    else if (e.state && e.state->hide_render().has_value()) {
+      if (auto hidden = s.hidden())
+        write = *hidden ? Write::skipped_hidden : Write::eligible;
+    }
+    changes.push_back({event, contributor, offset, write});
   };
   if (s.model_default == TimeLinerDefaultCoverage::included)
     append(model_event_, none);
@@ -201,5 +261,69 @@ TimeLinerTrace TimeLinerTargetIndex::trace(Id id,
       out.simultaneous.push_back(c);
     }
   }
+  return out;
+}
+
+TimeLinerTransition
+TimeLinerTargetIndex::transition(Id id, std::optional<int64_t> from, int64_t to,
+                                 SelectionMemberLimits limits) const {
+  using detail::require;
+  using Phase = TimeLinerTransitionPhase;
+  using Status = TimeLinerTransitionStatus;
+  using Kind = TimeLinerEventKind;
+  const auto &timeline = map_->membership.timeline;
+  const auto &run = timeline.playback;
+  require(id < spans_.size(), "TimeLiner transition span");
+  TimeLinerTransition out;
+  if (run.status != TimeLinerPlaybackStatus::ready || !run.span_seconds)
+    return out;
+  auto span = *run.span_seconds;
+  require(to >= 0 && to <= span && (!from || (*from >= 0 && *from <= span)),
+          "TimeLiner transition offset");
+  if (!span || from == to) {
+    out.status = Status::unchanged;
+    return out;
+  }
+  if (run.show_tasks_in_interval &&
+      (!run.step_seconds || *run.step_seconds < 0)) {
+    out.status = Status::unknown_interval;
+    return out;
+  }
+  auto width = run.show_tasks_in_interval ? *run.step_seconds : 0;
+  out.status = Status::ready;
+  // Charge trace construction and the subsequent bounded scans to the
+  // same budgets. Its coincidence groups refer to the unchanged trace.
+  out.trace = build_trace(id, limits);
+  const auto &changes = out.trace.changes;
+  auto emit = [&](size_t i, Phase phase) {
+    charge_records(limits);
+    require(out.operations.size() < none - 1, "TimeLiner transition limit");
+    out.operations.push_back({static_cast<Id>(i), phase});
+  };
+  auto preview = [&](int64_t anchor, bool undo) {
+    if (width <= 1)
+      return;
+    charge_work(limits, changes.size());
+    for (size_t j = 0; j < changes.size(); ++j) {
+      size_t i = undo ? changes.size() - 1 - j : j;
+      auto &c = changes[i];
+      // Compare differences to avoid overflow near the end of a long span.
+      if (c.offset_seconds > anchor && c.offset_seconds - anchor < width &&
+          timeline.events[c.event].kind == Kind::start)
+        emit(i, undo ? Phase::undo_preview : Phase::preview);
+    }
+  };
+  if (from)
+    preview(*from, true);
+  auto prev = from.value_or(-1);
+  bool forward = to > prev;
+  charge_work(limits, changes.size());
+  for (size_t j = 0; j < changes.size(); ++j) {
+    const size_t i = forward ? j : changes.size() - 1 - j;
+    auto time = changes[i].offset_seconds;
+    if (time > std::min(prev, to) && time <= std::max(prev, to))
+      emit(i, forward ? Phase::apply : Phase::undo);
+  }
+  preview(to, false);
   return out;
 }
