@@ -173,7 +173,12 @@ struct PropertyLocatorIndex::Impl {
   };
   struct Numbers {
     std::vector<DecimalRow> rows;
-    std::map<std::pair<std::string, uint64_t>, Values> labels;
+    struct Group {
+      double representative;
+      Values value;
+    };
+    using Label = std::pair<std::string, uint64_t>;
+    std::multimap<Label, Group> labels;
 
     const Values *find(std::string_view text, uint64_t expected,
                        uint64_t weight = 1) const {
@@ -183,13 +188,13 @@ struct PropertyLocatorIndex::Impl {
         return nullptr;
       auto next = std::next(first);
       if (next == labels.end() || next->first.first != text)
-        return &first->second; // Keep the actual count for mismatch diagnostics.
+        return &first->second.value; // Keep the actual count for mismatch diagnostics.
       if (expected % weight == 0) {
-        auto exact = labels.find({label, expected / weight});
-        if (exact != labels.end())
-          return &exact->second;
+        auto [a, b] = labels.equal_range({label, expected / weight});
+        if (a != b && std::next(a) == b)
+          return &a->second.value;
       }
-      // Several different counts and no matching suffix.
+      // Multiple matches, or several counts and no matching suffix.
       static const Values conflict{true, false, 0, {}, {}};
       return &conflict;
     }
@@ -610,10 +615,8 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
         }
         for (auto &[number, value] : groups) {
           auto key = std::pair{std::move(value.key), value.occurrences};
-          auto [it, unique] =
-              numbers.labels.try_emplace(std::move(key), std::move(value));
-          if (!unique)
-            it->second.ambiguous = true;
+          numbers.labels.emplace(
+              std::move(key), Impl::Numbers::Group{number, std::move(value)});
         }
       }
   }
@@ -741,6 +744,26 @@ PropertyLocatorIndex::resolve_named(const SelectionLocatorPath &path,
     hit.result.records = {};
   }
   return hit.result;
+}
+std::vector<PropertyNumericGroup> PropertyLocatorIndex::numeric_candidates(
+    const SelectionLocatorPath &path, PropertyLocatorKeys keys,
+    uint64_t max_groups) const {
+  auto hit = lookup(path, keys);
+  std::vector<PropertyNumericGroup> groups;
+  if (!hit.numbers)
+    return groups;
+  auto text = std::string_view(path.parts[2]);
+  split_count(text);
+  const auto &numbers = *hit.numbers;
+  const auto [first, last] =
+      numbers.labels.equal_range({std::string(text), *hit.expected});
+  for (auto it = first; it != last; ++it) {
+    detail::require(groups.size() < max_groups, "numeric candidate limit");
+    const auto &group = it->second;
+    groups.push_back({numbers.rows.front().tag, group.representative,
+                      group.value.occurrences, group.value.records});
+  }
+  return groups;
 }
 PropertyLocatorBatch PropertyLocatorIndex::resolve_across(
     std::span<const PropertyLocatorIndex> indexes,

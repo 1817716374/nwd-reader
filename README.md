@@ -4393,13 +4393,13 @@ std::optional<std::string> display_value(const nwd::Value &value) {
 }
 ```
 
-按顺序提供输入长度单位、显示长度单位、小数位数（0–15）、输入和显示角度单位（0 度、1 弧度）及小数分隔符（`.` 或 `,`）。参数来自实际使用的应用设置。上例将 1.25 米显示为 `1250.00 mm`。查询条件的 `modern_numeric` 和属性索引的 `decimals` 独立设置。
+按顺序提供输入长度单位、显示长度单位、小数位数（0–17）、输入和显示角度单位（0 度、1 弧度）及小数分隔符（`.` 或 `,`）。参数来自实际使用的应用设置。上例将 1.25 米显示为 `1250.00 mm`。查询条件的 `modern_numeric` 和属性索引的 `decimals` 独立设置。
 
-Supply the input and display linear unit IDs, decimal places (0–15), input and display angle units (0 degrees, 1 radians) and decimal separator (`.` or `,`) in that order. Use the actual application settings. The example displays 1.25 metres as `1250.00 mm`. Configure `modern_numeric` for search conditions and `decimals` for the property index independently.
+Supply the input and display linear unit IDs, decimal places (0–17), input and display angle units (0 degrees, 1 radians) and decimal separator (`.` or `,`) in that order. Use the actual application settings. The example displays 1.25 metres as `1250.00 mm`. Configure `modern_numeric` for search conditions and `decimals` for the property index independently.
 
-`PropertyDecimalFormat::label` 返回不含次数的普通数值、长度、角度、面积、体积和三维点标签。可将资源表指针作为构造器第二个参数，替换单位缩写。极小值可增加小数位。英制组合、分数和度分秒格式需自行提供标签。自定义格式化回调保留精确值分组。
+`PropertyDecimalFormat::label` 返回不含次数的普通数值、长度、角度、面积、体积和三维点标签。可将资源表指针作为构造器第二个参数，替换单位缩写。极小值可增加小数位。自定义格式化回调保留精确值分组。
 
-`PropertyDecimalFormat::label` returns the base label for numbers, lengths, angles, areas, volumes and XYZ points. Pass a resource table pointer as the second constructor argument to override unit abbreviations. Small magnitudes can use extra decimal places. Supply custom labels for compound imperial units, fractions or degrees/minutes/seconds. Custom formatters retain exact grouping.
+`PropertyDecimalFormat::label` returns the base label for numbers, lengths, angles, areas, volumes and XYZ points. Pass a resource table pointer as the second constructor argument to override unit abbreviations. Small magnitudes can use extra decimal places. Custom formatters retain exact grouping.
 
 计数模式按首次所属路径和字段顺序处理同类型浮点标量，先按容差选择代表值，再格式化。低于容差的值精确比较。三维点按完整坐标区分。相同显示文本可用次数区分，文本和次数均相同则返回 `ambiguous`。同一字段内混合多种浮点标签或包含非有限标量时返回 `unsupported_value`。
 
@@ -4408,6 +4408,54 @@ Counted locators process same-tag floating scalars in first-owner path and field
 跨模型使用相同的单位和精度设置，并按预期遍历顺序传入索引。多模型浮点字段会按该顺序重新分组，重复放置仅增加权重。`resolve_weighted` 可通过最后一个参数限制重放记录数。读取返回的记录视图期间需保留索引和 `PropertyLocatorBatch`，并先检查整体状态。
 
 Use consistent units and precision across models. Pass indexes in traversal order. For a floating field spanning models, the batch replays the field in that order. Repeated placements only increase the weight. The last argument to `resolve_weighted` limits replayed records. Check the combined status and keep both the indexes and the `PropertyLocatorBatch` alive while using record views.
+
+## 组合单位与同名数值 / Compound units and numeric candidates
+
+```cpp
+#include <nwd/search.hpp>
+
+void inspect_width(const nwd::Model &model) {
+    nwd::PropertyIndexOptions options;
+    options.counted_values = true;
+    // Input in feet and degrees. Display fractional inches and DMS.
+    options.decimals = nwd::PropertyDecimalOptions::from_display_units(
+        3, 0, 11, 1, 2, 3);
+    nwd::PropertyLocatorIndex index(model, options);
+    nwd::SelectionLocatorPath path{
+        "lcop_property_tree", {"Parts", "Size", "1ft 1in 1/2 [2]"}};
+    const auto match = index.resolve(path);
+    for (const auto &group : index.numeric_candidates(path)) {
+        const double raw = group.representative;
+        for (const auto &row : group.records) {
+            const auto paths = index.owners(row.attribute);
+            // Inspect raw, group.tag, group.occurrences, row and paths here.
+            (void)raw;
+            (void)paths;
+        }
+    }
+    (void)match;
+}
+```
+
+`from_display_units` 按顺序接收输入长度单位、输入角度单位、应用长度格式、应用角度格式、小数位数、分数精度，以及可选的小数分隔符。长度格式编号与模型单位编号分开使用。应用角度格式 0、1、2 分别表示度、度分秒和弧度。分数精度 0–7 对应分母 2–256，示例中的 3 表示 1/16 英寸。请传入实际显示偏好。
+
+Pass input length and angle units, application length and angle formats, decimal places, fractional precision and an optional decimal separator to `from_display_units`. Length format IDs differ from model unit IDs. Angle formats 0, 1 and 2 select degrees, degrees/minutes/seconds and radians. Fractional precision 0–7 selects denominators from 2 to 256. The example uses 3 for sixteenths of an inch. Supply the actual display preferences.
+
+| 格式 / Format | 显示 / Display |
+| --- | --- |
+| 0, 1, 2, 3, 4 | km, m, cm, mm, µm |
+| 5, 7, 9, 12, 14, 15 | mi, yd, ft, in, mil, µin |
+| 6, 8, 11, 13 | mi yd ft in, yd ft in, ft in, in（分数英寸 / fractional inches） |
+| 10 | 英尺和十进制英寸 / feet and decimal inches, e.g. `1ft 1.50` |
+| 16 | 新版建筑标注 / modern architectural notation, e.g. `1' - 1.50"` |
+
+面积和体积按主单位的平方和立方显示。标签保留分量的符号和进位规则，可能出现 `12in`、负分或负英寸进位后的 `-0in`。计算请读取原始数值。上例传入已解码的路径分量，序列化路径中的分数斜线需写成 `?1`。
+
+Areas and volumes use the square and cube of the primary unit. Component signs and rounding can produce `12in`, negative minutes or `-0in` after rounding negative fractional inches. Use the raw values for calculations. The example uses decoded components. Escape a fraction slash as `?1` in serialized paths.
+
+`numeric_candidates` 在单个索引中按显示值和次数返回所有匹配的标量组。每组保留未经换算的首个代表值和源记录。记录视图依赖索引的生命周期。类别或属性重名时，请向 `resolve_named` 和 `numeric_candidates` 传入相同的内部键。前缀有歧义或缺少数值显示设置时，候选列表为空。检查定位状态后再决定是否使用结果。
+
+`numeric_candidates` returns all scalar groups matching the label and count in one index. Each group retains its first unconverted value and a view of the source records. Keep the index alive while using the views. For duplicate category or property names, pass the same internal keys to `resolve_named` and `numeric_candidates`. An ambiguous prefix or missing numeric settings yields an empty list. Check the resolution status before using a match.
 
 ## 属性值计数 / Counted property values
 

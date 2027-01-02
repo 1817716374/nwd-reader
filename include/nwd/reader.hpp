@@ -6017,13 +6017,27 @@ public:
   std::optional<std::string_view> display(std::string_view key) const;
   std::optional<std::string_view> linear_unit(uint32_t unit) const;
 };
-// Explicit application preferences for decimal property-tree values.
+// Values after decoding the application's linear_format preference.
+enum class PropertyLinearStyle : uint32_t {
+  decimal, feet_inches, feet_fractional_inches, fractional_inches,
+  yards_feet_inches, miles_yards_feet_inches, architectural
+};
+// Explicit application preferences for property-tree values.
 // Unit IDs follow the scene unit fields. Supply the units of the input values.
 struct PropertyDecimalOptions {
   uint32_t world_units, display_units;
-  uint32_t decimal_places;
+  uint32_t decimal_places; // 0..17
   uint32_t world_angles = 1, display_angles = 0; // 0 degrees, 1 radians
   char decimal_separator = '.';
+  PropertyLinearStyle linear_style = PropertyLinearStyle::decimal;
+  bool degrees_minutes_seconds = false;
+  uint32_t fractional_precision = 7; // denominator = 2 << precision, 0..7
+  // The application format IDs are distinct from the scene's unit IDs.
+  // Linear formats 0..15 are shared, 16 is the modern architectural style.
+  static PropertyDecimalOptions from_display_units(
+      uint32_t world_units, uint32_t world_angles, uint32_t linear_format,
+      uint32_t angular_format, uint32_t decimal_places,
+      uint32_t fractional_precision, char decimal_separator = '.');
   bool operator==(const PropertyDecimalOptions &) const = default;
 };
 // Reusable converter for numbers, lengths, angles, areas, volumes and XYZ.
@@ -6034,6 +6048,13 @@ class PropertyDecimalFormat {
   double angle_scale_;
   uint32_t places_;
   char separator_;
+  PropertyLinearStyle style_;
+  bool dms_;
+  uint32_t denominator_;
+  std::array<std::optional<std::string>, 4> parts_; // miles to inches
+  bool append_decimal(std::string &, double, bool adaptive) const;
+  bool append_compound(std::string &, double) const;
+  bool append_dms(std::string &, double) const;
 
 public:
   explicit PropertyDecimalFormat(PropertyDecimalOptions,
@@ -6069,7 +6090,7 @@ struct PropertyIndexOptions {
   bool boolean_values = false;
   // Optional localized labels for stored names and Boolean values.
   std::optional<NameResources> resources;
-  // Decimal linear and angular formats. Counted scalar values use modern
+  // Explicit linear and angular formats. Counted scalar values use modern
   // tolerances in first-owner order. Custom formatters retain exact grouping.
   std::optional<PropertyDecimalOptions> decimals;
 };
@@ -6095,6 +6116,15 @@ struct PropertyLocatorResult {
 // An empty string matches an allocated empty name, never a null field.
 struct PropertyLocatorKeys {
   std::optional<std::string_view> category, property;
+};
+// A counted scalar group retains the exact, unconverted first value.
+// Records are borrowed from the index. Separate candidates may have identical
+// display text and counts. Never infer which one a saved locator intended.
+struct PropertyNumericGroup {
+  uint32_t tag;
+  double representative;
+  uint64_t occurrences;
+  std::span<const PropertyReference> records;
 };
 struct PropertyLocatorBatch {
   PropertyLocatorStatus status = PropertyLocatorStatus::missing;
@@ -6122,6 +6152,12 @@ public:
   PropertyLocatorResult resolve(const SelectionLocatorPath &) const;
   PropertyLocatorResult resolve_named(const SelectionLocatorPath &,
                                       PropertyLocatorKeys) const;
+  // Inspect all scalar groups matching the full counted label and keys in
+  // this index. Empty for an unresolved prefix or missing numeric context.
+  // This does not merge candidates or select a winner.
+  std::vector<PropertyNumericGroup>
+  numeric_candidates(const SelectionLocatorPath &, PropertyLocatorKeys = {},
+                     uint64_t max_groups = 1000000) const;
   // Compare names at every prefix and typed values across independently
   // indexed models. Keep all indexes alive while using their record spans.
   static PropertyLocatorBatch

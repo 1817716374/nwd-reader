@@ -239,13 +239,44 @@ double linear_ratio(uint32_t from, uint32_t to) {
     scale = std::nextafter(scale, std::numeric_limits<double>::infinity());
   return scale;
 }
+using Style = PropertyLinearStyle;
+constexpr uint32_t style_units[] = {none, 3, 3, 4, 5, 7, 3};
+bool valid_settings(const PropertyDecimalOptions &o) {
+  const auto style = static_cast<uint32_t>(o.linear_style);
+  return o.decimal_places <= 17 && o.fractional_precision <= 7 &&
+         (o.decimal_separator == '.' || o.decimal_separator == ',') &&
+         o.world_units <= 10 && o.display_units <= 10 && o.world_angles < 2 &&
+         o.display_angles < 2 && (!o.degrees_minutes_seconds || !o.display_angles) &&
+         style < std::size(style_units) &&
+         (!style || style_units[style] == o.display_units);
+}
 } // namespace
+PropertyDecimalOptions PropertyDecimalOptions::from_display_units(
+    uint32_t world, uint32_t angles, uint32_t linear_format,
+    uint32_t angular_format, uint32_t places, uint32_t precision, char separator) {
+  struct Format {
+    uint32_t unit;
+    Style style = Style::decimal;
+  };
+  static constexpr Format formats[] = {
+      {6}, {0}, {1}, {2}, {8}, {7}, {7, Style::miles_yards_feet_inches},
+      {5}, {5, Style::yards_feet_inches}, {3}, {3, Style::feet_inches},
+      {3, Style::feet_fractional_inches}, {4}, {4, Style::fractional_inches},
+      {9}, {10}, {3, Style::architectural}};
+  detail::require(linear_format < std::size(formats) && angular_format <= 2,
+                  "unknown property display format");
+  const auto &f = formats[linear_format];
+  PropertyDecimalOptions o{world, f.unit, places, angles, angular_format == 2,
+                           separator, f.style, angular_format == 1, precision};
+  detail::require(valid_settings(o), "invalid property display settings");
+  return o;
+}
 PropertyDecimalFormat::PropertyDecimalFormat(PropertyDecimalOptions o,
                                              const NameResources *names)
-    : places_(o.decimal_places), separator_(o.decimal_separator) {
-  detail::require(places_ <= 15 && (separator_ == '.' || separator_ == ',') &&
-                      o.world_angles < 2 && o.display_angles < 2,
-                  "invalid decimal property settings");
+    : places_(o.decimal_places), separator_(o.decimal_separator),
+      style_(o.linear_style), dms_(o.degrees_minutes_seconds) {
+  detail::require(valid_settings(o), "invalid property display settings");
+  denominator_ = 2u << o.fractional_precision;
   const double scale = linear_ratio(o.world_units, o.display_units);
   for (size_t i = 0; i < scales_.size(); ++i)
     scales_[i] = std::pow(scale, static_cast<double>(i));
@@ -271,10 +302,138 @@ PropertyDecimalFormat::PropertyDecimalFormat(PropertyDecimalOptions o,
   static constexpr std::string_view units[] = {
       "m", "cm", "mm", "ft", "in", "yd", "km", "mi", "um", "mil", "ui"};
   linear_ = suffix(keys[o.display_units], units[o.display_units]);
+  if (style_ != Style::decimal && style_ != Style::architectural) {
+    constexpr unsigned ids[] = {7, 5, 3, 4};
+    for (size_t i = 0; i < parts_.size(); ++i)
+      parts_[i] = suffix(keys[ids[i]], units[ids[i]]);
+  }
   angular_ = o.display_angles ? suffix("LcOaUnitRadiansAbbrev", "rad")
                               : suffix("LcOaUnitDegreesAbbrev", "\xc2\xb0");
   if (o.display_angles && angular_)
     angular_->insert(0, " ");
+}
+bool PropertyDecimalFormat::append_decimal(std::string &text, double x,
+                                           bool adaptive) const {
+  // The decimal printer extends small nonzero magnitudes, then trims at
+  // most the original number of places.
+  unsigned precision = places_;
+  bool extended = false;
+  const double magnitude = std::abs(x);
+  if (adaptive && magnitude > 1e-14 && places_ < 10) {
+    double limit = 1;
+    for (unsigned j = 0; j < places_; ++j)
+      limit *= 0.1;
+    while (precision < 20 - places_ && limit > magnitude) {
+      extended = true;
+      limit *= 0.1;
+      ++precision;
+    }
+    if (extended)
+      precision = precision - 1 + places_;
+  }
+  char buf[352];
+  auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), x,
+                                 std::chars_format::fixed, int(precision));
+  if (ec != std::errc{})
+    return false;
+  if (extended)
+    for (unsigned j = 0; j < places_ && end > buf && end[-1] == '0'; ++j)
+      --end;
+  if (separator_ != '.')
+    std::replace(buf, end, '.', separator_);
+  text.append(buf, end);
+  return true;
+}
+bool PropertyDecimalFormat::append_compound(std::string &text,
+                                            double value) const {
+  // The first component is truncated toward zero. Remainders are absolute.
+  const double whole = std::trunc(value);
+  if (whole < INT32_MIN || whole > INT32_MAX)
+    return false;
+  auto first = static_cast<int32_t>(whole);
+  double remainder = std::abs(value - whole);
+  if (style_ == Style::feet_inches || style_ == Style::architectural) {
+    const bool symbols = style_ == Style::architectural;
+    if (!symbols && !parts_[2])
+      return false;
+    if (!first && value < 0)
+      text += '-';
+    text += std::to_string(first);
+    if (symbols)
+      text += "' - ";
+    else {
+      text += *parts_[2];
+      text += ' ';
+    }
+    if (!append_decimal(text, remainder * 12, symbols || !first))
+      return false;
+    if (symbols)
+      text += '"';
+    return true;
+  }
+
+  // Miles, yards and feet are retained even when zero. A rounded fraction
+  // carries into the inch component only. Keep the native printed components
+  // separate from the exact magnitude in the source record.
+  unsigned start = style_ == Style::miles_yards_feet_inches ? 0
+                   : style_ == Style::yards_feet_inches ? 1
+                   : style_ == Style::feet_fractional_inches ? 2 : 3;
+  static constexpr double bases[] = {1760, 3, 12};
+  int32_t parts[4]{};
+  parts[start] = first;
+  for (unsigned j = start; j < 3; ++j) {
+    remainder *= bases[j];
+    parts[j + 1] = static_cast<int32_t>(remainder);
+    remainder -= parts[j + 1];
+  }
+  auto denominator = denominator_;
+  auto numerator = static_cast<uint32_t>(std::floor(remainder * denominator + 0.5));
+  if (numerator == denominator) {
+    if (parts[3] == INT32_MAX)
+      return false;
+    // Fractional inches use the positive magnitude even for negative input.
+    ++parts[3];
+    numerator = 0;
+  }
+  if (!parts[start] && value < 0)
+    text += '-';
+  for (unsigned j = start; j < 4; ++j) {
+    if (!parts_[j])
+      return false;
+    if (j != start)
+      text += ' ';
+    text += std::to_string(parts[j]);
+    text += *parts_[j];
+  }
+  if (numerator) {
+    while (!(numerator & 1)) {
+      numerator /= 2;
+      denominator /= 2;
+    }
+    text += ' ';
+    text += std::to_string(numerator);
+    text += '/';
+    text += std::to_string(denominator);
+  }
+  return true;
+}
+bool PropertyDecimalFormat::append_dms(std::string &text, double x) const {
+  const double whole = std::trunc(x);
+  if (whole < INT32_MIN || whole > INT32_MAX)
+    return false;
+  const auto degrees = static_cast<int32_t>(whole);
+  const double rest = (x - whole) * 60;
+  const auto minutes = static_cast<int32_t>(rest);
+  // The display uses signed minutes and absolute seconds. In particular
+  // the sign of a negative sub-degree value also prefixes the zero degrees.
+  if (!degrees && x < 0)
+    text += '-';
+  text += std::to_string(degrees);
+  text += "\xc2\xb0";
+  text += std::to_string(minutes);
+  text += '\'';
+  return append_decimal(text, std::abs((rest - minutes) * 60),
+                        !degrees && !minutes);
 }
 std::optional<std::string> PropertyDecimalFormat::label(const Value &v) const {
   if (!floating(v.tag) && v.tag != 12)
@@ -282,7 +441,8 @@ std::optional<std::string> PropertyDecimalFormat::label(const Value &v) const {
   const bool angle = v.tag == 7, point = v.tag == 12;
   const unsigned power = v.tag == 10 ? 2 : v.tag == 11 ? 3 :
                          v.tag == 6 || point ? 1 : 0;
-  if ((angle && !angular_) || (power && !linear_))
+  if ((angle && !dms_ && !angular_) ||
+      (power && (power > 1 || style_ == Style::decimal) && !linear_))
     return {};
   const double scale = angle ? angle_scale_ : scales_[power];
   std::string text;
@@ -296,34 +456,18 @@ std::optional<std::string> PropertyDecimalFormat::label(const Value &v) const {
       x = 0;
     if (i)
       text += ", ";
-    // The decimal printer extends small nonzero magnitudes, then trims at
-    // most the original number of places. Angles use fixed precision.
-    unsigned precision = places_;
-    bool extended = false;
-    const double magnitude = std::abs(x);
-    if (!angle && magnitude > 1e-14 && places_ < 10) {
-      double limit = 1;
-      for (unsigned j = 0; j < places_; ++j)
-        limit *= 0.1;
-      while (precision < 20 - places_ && limit > magnitude) {
-        extended = true;
-        limit *= 0.1;
-        ++precision;
-      }
-      if (extended)
-        precision = precision - 1 + places_;
+    if (angle && dms_) {
+      if (!append_dms(text, x))
+        return {};
+      continue;
     }
-    char buf[352];
-    auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), x,
-                                   std::chars_format::fixed, int(precision));
-    if (ec != std::errc{})
+    if (power == 1 && style_ != Style::decimal) {
+      if (!append_compound(text, x))
+        return {};
+      continue;
+    }
+    if (!append_decimal(text, x, !angle))
       return {};
-    if (extended)
-      for (unsigned j = 0; j < places_ && end > buf && end[-1] == '0'; ++j)
-        --end;
-    if (separator_ != '.')
-      std::replace(buf, end, '.', separator_);
-    text.append(buf, end);
     if (power) {
       text += ' ';
       text += *linear_;
