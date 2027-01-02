@@ -2569,6 +2569,48 @@ void print_materials(const nwd::Project &project, nwd::Id source,
 - Check the channel status for direct shaders, nested entities, skipped or absent channels, incomplete data and conflicts. Inline and archive channel orders differ. Convert with `presenter_inline_class` and `presenter_inline_slot`. Material flag bit 28 explicitly disables units scaling when set. A clear bit leaves the setting unspecified.
 - `images(entity.object)` returns preview slots. Resolve each definition before calling `decode_lightworks_image`. For a date/time argument, use `presenter_time_date` on its class 68 child and check `valid()`. The signed zone is preserved as stored.
 
+**灯光、变换与图元 / Lights, transforms and primitives**
+
+从 `PresenterLights::lights` 取得归档编号或早期着色器。灯光查询按原值提供位置、目标点、颜色、强度、锥角、阴影和太阳参数。字段缺失时不填渲染默认值。`other_arguments` 统计其他参数，可在原着色器中查看。
+
+Start with the archive ID or legacy shader in each `PresenterLights::lights` record. The light view exposes saved positions, targets, colours, intensities, cone angles, shadow and sun parameters. Missing values stay unset. Inspect the original shader for the arguments counted by `other_arguments`.
+
+```cpp
+#include <nwd/presenter.hpp>
+#include <iostream>
+
+void print_lights(const nwd::PresenterLights &block) {
+    for (const auto &record : block.lights) {
+        if (record.legacy_shader) {
+            auto light = nwd::presenter_legacy_light(*record.legacy_shader);
+            std::cout << light.type_name.value_or("") << '\n';
+            continue;
+        }
+        if (record.archive == nwd::none) continue;
+        nwd::PresenterArchiveIndex index(block.archives.at(record.archive));
+        for (const auto &entity : index.entities()) {
+            auto light = index.light(entity.object);
+            if (!light || light->incomplete || light->conflicting) continue;
+            std::cout << light->type_name.value_or("") << '\n';
+            if (auto t = index.transform(light->transform.object);
+                t && !t->incomplete && !t->conflicting && !t->matrix.empty())
+                std::cout << "translation X = " << t->matrix[12] << '\n';
+            if (auto p = index.primitive(light->primitive.object);
+                p && !p->incomplete && !p->conflicting && p->properties)
+                for (auto code : *p->properties)
+                    std::cout << code << ' ' << nwd::presenter_property_name(code) << '\n';
+        }
+    }
+}
+```
+
+- `transform` 和 `primitive` 链接分别保留标志位声明、原始槽位和定义编号。检查灯光及目标各自的 `incomplete` 与 `conflicting`。`matrix` 按文件顺序提供 16 个数，平移分量位于下标 12 至 14。`members` 保留变换列表的出现顺序，递归遍历时需检查当前路径上的循环引用。
+- `properties` 列出图元、面、边和顶点的属性编号。用 `presenter_property_code` 取分组与索引。未知编号的名称为空。具体属性值和拓扑需另查原始子对象。保留归档和索引的生命周期。
+- Both links retain the expected flag, physical slot and definition ID. Check `incomplete` and `conflicting` separately on the light and its targets. A linear `matrix` holds 16 values in file order with translation at indices 12 through 14. List `members` preserve occurrence order. Check the current path for cycles when recursing.
+- `properties` lists property codes for primitives, polygons, edges and vertices. Use `presenter_property_code` for the group and index. Unknown codes have empty names. Inspect the child objects separately for property values and topology. Keep the archive and index alive while using borrowed views.
+- 对图元的直接子槽调用 `index.primitive_batch(slot)` 可查询顶点、面和边。`elements` 按出现顺序保留槽位。`arrays` 按属性号及分量数提供 `reals` 或 `words` 视图。例如 `0x401` 是三分量世界坐标，`0x40a` 是双分量纹理坐标。单对象写法可以没有批量列。遇到未支持的布局或列不匹配时不返回推测的属性列。
+- Call `index.primitive_batch(slot)` on a direct child slot of a primitive to inspect vertices, polygons or edges. `elements` preserves occurrence order. Each entry in `arrays` identifies a property code, component count and a borrowed `reals` or `words` view. For example, `0x401` holds three world coordinates and `0x40a` holds two texture coordinates. Individual objects may omit batch arrays. Unsupported layouts or mismatched columns leave the array list empty.
+
 `PresenterData::selectors_decoded` 只表示外层记录和选择表已读完。内部归档可能仍为部分解析。检查 `ProductBlock::status`、`LightWorksArchive::complete` 和目标状态，分别判断记录、归档和关联是否完整。
 
 `PresenterData::selectors_decoded` indicates that the outer payload and selector lists were consumed. An inner archive may remain partial. Check `ProductBlock::status`, `LightWorksArchive::complete` and the target status independently.

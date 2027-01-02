@@ -176,6 +176,77 @@ struct PresenterArchiveEntity {
   }
 };
 
+// Slots preserve physical occurrences. Objects are archive-local definitions.
+// A flagged link without a usable definition is incomplete. An unflagged
+// child or multiple children of the same role indicate a conflict.
+struct PresenterLightLink {
+  Id slot = none, object = none;
+  bool expected = false, conflicting = false;
+};
+struct PresenterLight {
+  Id entity = none, shader = none;
+  std::optional<std::string_view> type_name;
+  std::optional<uint32_t> flags, usage, mode, shadow_type;
+  std::optional<bool> shadows;
+  std::optional<std::array<double, 3>> location, to, colour;
+  std::optional<double> intensity, cone_angle, altitude, azimuth,
+      latitude, longitude;
+  std::optional<PresenterTimeDate> time;
+  PresenterLightLink transform, primitive;
+  bool incomplete = false, conflicting = false;
+  // Unknown names stay in the original shader. No renderer defaults.
+  size_t other_arguments = 0;
+};
+PresenterLight presenter_legacy_light(const LegacyShader &);
+PresenterLight presenter_legacy_light(const LegacyShader &&) = delete;
+
+struct PresenterTransform {
+  Id object = none, payload = none, matrix_slot = none;
+  std::optional<uint32_t> flags;
+  // Native order. Translation components occupy indices 12 to 14.
+  std::span<const double> matrix;
+  // Physical child slots of TransformList. References may form cycles.
+  std::span<const Id> members;
+  bool incomplete = false, conflicting = false;
+};
+struct PresenterPrimitive {
+  Id object = none;
+  std::optional<uint32_t> flags;
+  std::optional<uint32_t> kind() const noexcept {
+    if (flags)
+      return *flags & 15u;
+    return {};
+  }
+  // Property descriptors, not the property values themselves.
+  std::optional<std::span<const uint32_t>> properties;
+  bool incomplete = false, conflicting = false;
+};
+// Groups 1 to 4 are primitive, polygon, edge and vertex respectively.
+// The lookup returns an empty view for unrecognized property codes.
+std::string_view presenter_property_name(uint32_t code) noexcept;
+struct PresenterPropertyCode {
+  uint32_t group, index;
+};
+constexpr PresenterPropertyCode presenter_property_code(uint32_t code) noexcept {
+  return {(code >> 8) & 7u, code & 255u};
+}
+
+// Ordered property arrays attached to PrimVerts, PrimPolys or PrimEdges.
+// A batch is interpreted in its enclosing primitive's property context.
+struct PresenterPropertyArray {
+  Id slot = none, object = none;
+  uint32_t code = 0, components = 0;
+  std::span<const double> reals;
+  std::span<const uint32_t> words;
+};
+struct PresenterPrimitiveBatch {
+  Id slot = none, object = none;
+  std::optional<uint32_t> count, coverts;
+  std::span<const Id> elements;
+  std::vector<PresenterPropertyArray> arrays;
+  bool incomplete = false, conflicting = false;
+};
+
 // Borrows one immutable archive. Child lists preserve wire slots, including
 // nulls and references. Query a reference to inspect its definition's children.
 class PresenterArchiveIndex {
@@ -196,6 +267,11 @@ public:
   std::span<const Id> images(Id entity) const noexcept;
   // Shader slots on this payload or its ShaderDesc, excluding nested entities.
   std::span<const Id> shader_slots(Id entity) const noexcept;
+  // Queries are shallow and resolve a reference before reading its fields.
+  std::optional<PresenterLight> light(Id entity) const;
+  std::optional<PresenterTransform> transform(Id slot) const;
+  std::optional<PresenterPrimitive> primitive(Id slot) const;
+  std::optional<PresenterPrimitiveBatch> primitive_batch(Id slot) const;
 };
 
 struct PresenterStudioCandidate {

@@ -620,6 +620,498 @@ std::span<const Id> PresenterArchiveIndex::shader_slots(Id slot) const noexcept 
   return impl_->attached[id].shaders;
 }
 
+std::string_view presenter_property_name(uint32_t code) noexcept {
+  // Only label exact built-in codes. Extension bits and user-declared
+  // properties retain their original number.
+  switch (code) {
+  case 0x101:
+    return "contents";
+  case 0x102:
+    return "flags";
+  case 0x104:
+    return "id";
+  case 0x105:
+    return "next";
+  case 0x106:
+    return "polys";
+  case 0x107:
+    return "parent";
+  case 0x109:
+    return "npolys";
+  case 0x10a:
+    return "verts";
+  case 0x10b:
+    return "bounds";
+  case 0x10c:
+    return "edges";
+  case 0x10d:
+    return "nverts";
+  case 0x10e:
+    return "nedges";
+  case 0x124:
+    return "prefs";
+  case 0x125:
+    return "nprefs";
+  case 0x127:
+    return "procclass";
+  case 0x128:
+    return "procdata";
+  case 0x129:
+    return "retained";
+  case 0x12b:
+    return "line_width";
+  case 0x144:
+    return "ancestors";
+  case 0x145:
+    return "tag";
+  case 0x14f:
+    return "internal_flags";
+  case 0x201:
+    return "prim";
+  case 0x202:
+    return "vrefs";
+  case 0x203:
+    return "vrefsclip";
+  case 0x204:
+    return "next";
+  case 0x205:
+    return "nverts";
+  case 0x206:
+    return "plane";
+  case 0x207:
+    return "planeptr";
+  case 0x208:
+    return "prev";
+  case 0x209:
+    return "area";
+  case 0x20a:
+    return "centre";
+  case 0x20b:
+    return "flags";
+  case 0x211:
+    return "edges";
+  case 0x215:
+    return "sqrtarea";
+  case 0x216:
+    return "angle";
+  case 0x301:
+    return "next";
+  case 0x302:
+    return "flags";
+  case 0x303:
+    return "vrefs";
+  case 0x304:
+    return "polys";
+  case 0x305:
+    return "length";
+  case 0x306:
+    return "centre";
+  case 0x307:
+    return "edges";
+  case 0x308:
+    return "vrefsclip";
+  case 0x401:
+    return "world";
+  case 0x402:
+    return "next";
+  case 0x403:
+    return "screen";
+  case 0x404:
+    return "colour";
+  case 0x405:
+    return "covert";
+  case 0x406:
+    return "normal";
+  case 0x407:
+    return "parametriccoords";
+  case 0x408:
+    return "parametricchange";
+  case 0x409:
+    return "parametricderivs";
+  case 0x40a:
+    return "texcoords";
+  case 0x40b:
+    return "transparency";
+  case 0x40c:
+    return "flags";
+  case 0x413:
+    return "parametricderivs2";
+  case 0x414:
+    return "gaussian_curvature";
+  case 0x415:
+    return "mean_curvature";
+  case 0x416:
+    return "absolute_curvature";
+  case 0x417:
+    return "minimum_curvature";
+  case 0x418:
+    return "maximum_curvature";
+  default:
+    return {};
+  }
+}
+
+namespace {
+struct LightArguments {
+  PresenterLight &out;
+  uint32_t seen = 0;
+
+  template <class T>
+  void read(unsigned i, std::optional<T> &dest, std::optional<T> value) {
+    const uint32_t mask = 1u << i;
+    if (seen & mask) {
+      out.conflicting = true;
+      dest.reset();
+      return;
+    }
+    seen |= mask;
+    dest = value;
+    if (!dest)
+      out.incomplete = true;
+  }
+
+  void add(std::string_view name, uint32_t type, const LightWorksValue *value,
+           std::optional<PresenterTimeDate> time = {}) {
+    auto word = [&](uint32_t wanted) -> std::optional<uint32_t> {
+      if (type == wanted && value)
+        if (auto p = std::get_if<uint32_t>(value))
+          return *p;
+      return {};
+    };
+    auto number = [&]() -> std::optional<double> {
+      if (type == 3 && value)
+        if (auto p = std::get_if<double>(value))
+          return *p;
+      return {};
+    };
+    auto triple = [&](uint32_t wanted) -> std::optional<std::array<double, 3>> {
+      if (type == wanted && value)
+        if (auto v = std::get_if<std::vector<double>>(value); v && v->size() == 3)
+          return std::array<double, 3>{(*v)[0], (*v)[1], (*v)[2]};
+      return {};
+    };
+    if (name == "location")
+      read(0, out.location, triple(9));
+    else if (name == "to")
+      read(1, out.to, triple(9));
+    else if (name == "colour")
+      read(2, out.colour, triple(7));
+    else if (name == "intensity")
+      read(3, out.intensity, number());
+    else if (name == "cone angle")
+      read(4, out.cone_angle, number());
+    else if (name == "altitude")
+      read(5, out.altitude, number());
+    else if (name == "azimuth")
+      read(6, out.azimuth, number());
+    else if (name == "latitude")
+      read(7, out.latitude, number());
+    else if (name == "longitude")
+      read(8, out.longitude, number());
+    else if (name == "mode")
+      read(9, out.mode, word(39));
+    else if (name == "shadow type")
+      read(10, out.shadow_type, word(5));
+    else if (name == "shadows") {
+      auto v = word(6);
+      std::optional<bool> enabled;
+      if (v && *v <= 1)
+        enabled = *v != 0;
+      read(11, out.shadows, enabled);
+    } else if (name == "time") {
+      read(12, out.time, time);
+      if (time && !time->valid())
+        out.incomplete = true;
+    } else
+      ++out.other_arguments;
+  }
+};
+} // namespace
+
+PresenterLight presenter_legacy_light(const LegacyShader &shader) {
+  PresenterLight out;
+  out.type_name = shader.name;
+  LightArguments args{out};
+  for (const auto &arg : shader.arguments)
+    args.add(arg.name, arg.type, &arg.value);
+  return out;
+}
+
+std::optional<PresenterLight> PresenterArchiveIndex::light(Id id) const {
+  const auto &objects = impl_->archive.objects;
+  auto e = entity(id);
+  if (!e || e->payload == none || objects[e->payload].type != 1507350)
+    return {};
+  PresenterLight out;
+  out.entity = e->object;
+  out.flags = e->light_flags;
+  out.usage = e->light_usage;
+  out.incomplete = e->incomplete;
+  out.conflicting = e->conflicting;
+
+  auto link = [&](PresenterLightLink &result, Id type, uint32_t bit) {
+    result.expected = (out.flags.value_or(0) & bit) != 0;
+    for (Id slot : children(e->payload)) {
+      if (objects[slot].type != type)
+        continue;
+      if (!result.expected || result.slot != none) {
+        result.conflicting = out.conflicting = true;
+        result.object = none;
+      } else {
+        result.object = definition(slot);
+      }
+      if (result.slot == none)
+        result.slot = slot;
+    }
+    if (result.expected && result.object == none)
+      out.incomplete = true;
+  };
+  link(out.transform, 0xf0001, 0x10000);
+  link(out.primitive, 0x20001, 0x20000);
+
+  auto slots = shader_slots(id);
+  if (slots.size() != 1) {
+    out.incomplete = true;
+    out.conflicting |= slots.size() > 1;
+    return out;
+  }
+  const auto *s = shaders().shader(slots.front());
+  if (!s || !s->class_code || s->conflicting_fields) {
+    out.incomplete = true;
+    out.conflicting |= s && s->conflicting_fields;
+    return out;
+  }
+  if (*s->class_code != static_cast<uint32_t>(PresenterShaderClass::light)) {
+    out.conflicting = true;
+    return out;
+  }
+  out.shader = s->object;
+  out.type_name = s->type_name;
+  if (!out.type_name)
+    out.incomplete = true;
+  LightArguments args{out};
+  for (const auto &arg : shaders().arguments(out.shader)) {
+    if (!arg.name || arg.conflicting_fields) {
+      out.incomplete = true;
+      out.conflicting |= arg.conflicting_fields;
+      if (!arg.name)
+        continue;
+    }
+    std::optional<PresenterTimeDate> time;
+    auto v = arg.conflicting_fields ? nullptr : arg.value;
+    if (*arg.name == "time") {
+      const auto parts = children(arg.object);
+      if (v || parts.size() > 1)
+        out.conflicting = true;
+      else if (parts.size() == 1 && !arg.conflicting_fields)
+        if (Id o = definition(parts.front()); o != none)
+          time = presenter_time_date(objects[o]);
+    }
+    args.add(*arg.name, v ? v->type : 0, v ? &v->value : nullptr, time);
+  }
+  return out;
+}
+
+std::optional<PresenterTransform> PresenterArchiveIndex::transform(Id slot) const {
+  const auto &a = impl_->archive;
+  Id id = definition(slot);
+  if (id == none || a.objects[id].type != 0xf0001)
+    return {};
+  PresenterTransform out;
+  out.object = id;
+  out.incomplete = !a.complete;
+  ArchiveFields fields{a.objects[id], out.conflicting};
+  out.flags = fields.word(1, "flags", 39);
+  auto parts = children(id);
+  if (!out.flags) {
+    out.incomplete = true;
+    return out;
+  }
+  const uint32_t kind = *out.flags & 3u;
+  if (!kind) {
+    out.conflicting |= !parts.empty();
+    return out;
+  }
+  if (kind == 2 || parts.size() != 1) {
+    out.incomplete = true;
+    out.conflicting |= parts.size() > 1;
+    return out;
+  }
+  out.payload = definition(parts.front());
+  if (out.payload == none) {
+    out.incomplete = true;
+    return out;
+  }
+  if (a.objects[out.payload].type != (kind == 1 ? 0xf0002u : 0xf0003u)) {
+    out.conflicting = true;
+    return out;
+  }
+  auto nested = children(out.payload);
+  if (kind == 3) {
+    out.members = nested;
+    for (Id member : nested) {
+      if (definition(member) == none)
+        out.incomplete = true;
+      if (a.objects[member].type != 0xf0001)
+        out.conflicting = true;
+    }
+    return out;
+  }
+  if (nested.size() != 1) {
+    out.incomplete = true;
+    out.conflicting |= nested.size() > 1;
+    return out;
+  }
+  out.matrix_slot = nested.front();
+  Id matrix = definition(out.matrix_slot);
+  if (matrix != none && a.objects[matrix].type == 97) {
+    auto field = unique_field(a.objects[matrix], 0, "", out.conflicting);
+    if (field && field->type == 26)
+      if (auto v = std::get_if<std::vector<double>>(&field->value);
+          v && v->size() == 16)
+        out.matrix = *v;
+  } else if (matrix != none)
+    out.conflicting = true;
+  if (out.matrix.empty())
+    out.incomplete = true;
+  return out;
+}
+
+std::optional<PresenterPrimitive> PresenterArchiveIndex::primitive(Id slot) const {
+  const auto &a = impl_->archive;
+  Id id = definition(slot);
+  if (id == none || a.objects[id].type != 0x20001)
+    return {};
+  PresenterPrimitive out;
+  out.object = id;
+  out.incomplete = !a.complete;
+  const auto &obj = a.objects[id];
+  out.flags = ArchiveFields{obj, out.conflicting}.word(1, "prim_flags", 39);
+  if (auto f = unique_field(obj, 2, "props", out.conflicting)) {
+    if (auto v = std::get_if<std::vector<uint32_t>>(&f->value);
+        v && f->type == 24)
+      out.properties = *v;
+    else
+      out.conflicting = true;
+  }
+  if (out.flags.has_value() != out.properties.has_value())
+    out.incomplete = true;
+  return out;
+}
+
+std::optional<PresenterPrimitiveBatch>
+PresenterArchiveIndex::primitive_batch(Id slot) const {
+  const auto &a = impl_->archive;
+  Id id = definition(slot);
+  if (id == none)
+    return {};
+  const auto &obj = a.objects[id];
+  const Id type = obj.type;
+  if (type < 0x20008 || type > 0x2000a)
+    return {};
+  auto prim = primitive(a.objects[slot].parent);
+  if (!prim)
+    return {};
+  PresenterPrimitiveBatch out;
+  out.slot = slot;
+  out.object = id;
+  out.incomplete = prim->incomplete;
+  out.conflicting = prim->conflicting;
+  const bool vertices = type == 0x20008, edges = type == 0x20009;
+  ArchiveFields fields{obj, out.conflicting};
+  out.count = fields.word(1, vertices ? "verts" : edges ? "edges" : "polys", 2);
+  if (vertices)
+    out.coverts = fields.word(2, "coverts", 2);
+  if (!out.count || (vertices && !out.coverts)) {
+    out.incomplete = true;
+    return out;
+  }
+  const uint64_t total = uint64_t(*out.count) + out.coverts.value_or(0);
+  const auto parts = children(slot);
+  const Id element = vertices ? 0x20004 : edges ? 0x20005 : 0x20006;
+  if (total > parts.size()) {
+    out.incomplete = true;
+    return out;
+  }
+  out.elements = parts.first(static_cast<size_t>(total));
+  for (Id child : out.elements) {
+    if (a.objects[child].type != element)
+      out.conflicting = true;
+    if (definition(child) == none)
+      out.incomplete = true;
+  }
+  if (out.conflicting || out.incomplete || total == parts.size())
+    return out;
+  // Non-batched writers can store a single object without any arrays.
+  // Once arrays start, their roles depend on the enclosing contents mask.
+  if (!prim->properties || !*out.count || out.coverts.value_or(0)) {
+    out.incomplete = true;
+    return out;
+  }
+  struct Layout {
+    uint32_t code, width;
+    bool integer = false;
+  };
+  static constexpr Layout vertex_order[]{
+      {0x401, 3}, {0x403, 4}, {0x404, 3}, {0x406, 3},
+      {0x407, 2}, {0x408, 2}, {0x409, 6}, {0x40a, 2},
+      {0x40b, 3}, {0x40c, 1, true}, {0x413, 9}, {0x414, 1},
+      {0x415, 1}, {0x416, 1}, {0x417, 1}, {0x418, 1}};
+  static constexpr Layout polygon_order[]{
+      {0x205, 1, true}, {0x206, 4}, {0x209, 1}, {0x20a, 3},
+      {0x20b, 1, true}, {0x215, 1}, {0x216, 1}};
+  static constexpr Layout edge_order[]{
+      {0x302, 1, true}, {0x305, 1}, {0x306, 3}};
+  std::span<const Layout> order = vertex_order;
+  if (edges)
+    order = edge_order;
+  else if (!vertices)
+    order = polygon_order;
+  auto arrays = parts.subspan(out.elements.size());
+  size_t cursor = 0;
+  for (const auto &layout : order) {
+    auto codes = *prim->properties;
+    if (std::find(codes.begin(), codes.end(), layout.code) == codes.end())
+      continue;
+    if (cursor >= arrays.size()) {
+      out.incomplete = true;
+      break;
+    }
+    auto &v = out.arrays.emplace_back();
+    v.slot = arrays[cursor++];
+    v.object = definition(v.slot);
+    v.code = layout.code;
+    v.components = layout.width;
+    if (v.object == none) {
+      out.incomplete = true;
+      break;
+    }
+    const auto &array = a.objects[v.object];
+    if (array.type != (layout.integer ? 115u : 117u)) {
+      out.conflicting = true;
+      break;
+    }
+    const auto *f = unique_field(array, 0, "", out.conflicting);
+    if (f && f->type == 24 && layout.integer) {
+      if (auto p = std::get_if<std::vector<uint32_t>>(&f->value))
+        v.words = *p;
+    } else if (f && f->type == 25 && !layout.integer) {
+      if (auto p = std::get_if<std::vector<double>>(&f->value))
+        v.reals = *p;
+    }
+    if (v.words.size() + v.reals.size() != total * v.components) {
+      out.incomplete = true;
+      break;
+    }
+  }
+  if (!out.incomplete && cursor != arrays.size())
+    out.conflicting = true;
+  // A displaced or omitted column can shift all following roles.
+  if (out.conflicting || out.incomplete)
+    out.arrays.clear();
+  return out;
+}
+
 namespace {
 auto binding_key(const PresenterAssignment &a) {
   const auto &b = a.target;
