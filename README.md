@@ -1475,6 +1475,38 @@ void inspect_resources(const nwd::Project& project) {
 }
 ```
 
+**图纸对象与引用 / Drawing objects and references**
+
+每个源模型只需构建一次 `nwd::PlotIndex`。用 `path(path_id)` 查看结构树路径直接挂载的图纸属性，用 `geometry(geometry_id)` 查图纸路径或文字，包括广告板内的图形。用 `outgoing(record)` 逐层查找图形、外观、裁剪、笔刷和字体，检查每条边的 `status`。下面的例子从图片或字体反查直接引用它的对象。
+
+Build one `nwd::PlotIndex` per source model. Use `path(path_id)` for drawing attributes attached directly to a hierarchy path and `geometry(geometry_id)` for path or text representations, including billboard children. Follow `outgoing(record)` through shapes, appearances, clips, brushes and fonts, checking each edge's `status`. This example finds direct references to an image or font.
+
+```cpp
+#include <nwd/plot.hpp>
+#include <iostream>
+
+void image_or_font_users(const nwd::Project &project, nwd::Id file_id) {
+  const auto &file = project.plot_resources.at(file_id);
+  nwd::PlotIndex index(project, file.source, file.model);
+  if (auto *resource = index.resource(file_id)) {
+    for (auto edge_id : index.incoming(resource->record)) {
+      const auto &edge = index.edges()[edge_id];
+      std::cout << static_cast<unsigned>(edge.from.scope) << ' '
+                << edge.from.index << ' ' << edge.from.object << ' '
+                << static_cast<unsigned>(edge.role) << '\n';
+    }
+  }
+}
+```
+
+`incoming` 返回已解析引用在 `edges()` 中的下标。`attached` 返回 `attachments()` 中的下标。跨页引用需保留完整的 `ModelRecord`。重复槽位各自保留，递归遍历时应检查循环。指针和区间依赖索引及原工程的生命周期。
+
+`incoming` returns indices of resolved references in `edges()`. `attached` returns indices in `attachments()`. Keep the full `ModelRecord` across pages. Repeated slots remain distinct. Check for cycles on recursive walks. Keep the index and unchanged project alive while using pointers and spans.
+
+`plot_arc` 返回绘图变换前的端点和有符号扫角，角度以弧度计。方向 1 对应角度增大，方向 0 对应角度减小。超出一次整圈调整范围或方向不明时返回空值。`point_complexity` 与 `point_complexity_2013` 是两代读取器的工作量估计，2013 规则不计首段贝塞尔曲线。它们不能用于分配三角形缓冲区。`text_complexity` 按 UTF-16 码元计。原生图纸对象在实际导出文件中的覆盖仍有限。
+
+`plot_arc` returns endpoints before drawing transforms and a signed sweep in radians. Code 1 increases the angle and code 0 decreases it. Unknown directions or angles outside a single wrap return no result. `point_complexity` and `point_complexity_2013` estimate reader workload. The 2013 rule excludes the first Bézier span. Neither value sizes a triangle buffer. `text_complexity` counts UTF-16 code units. Coverage of native drawing records in real exports remains limited.
+
 **几何节点与属性引用 / Geometry nodes and attribute references**
 
 用 `geometry_node_type(node.type)` 识别几何叶节点。类型 22 和 99 共用节点布局，`Object::type` 保留各自的编号。保存版本低于 31 时，`legacy_geometry_node_fields(node)` 返回文件记录的包围盒和图元计数。低于 22 时，节点尾部的名称和类名仍可通过 `name` 和 `class_name` 读取。
@@ -2605,6 +2637,8 @@ void inspect_texture(const nwd::PresenterTextureIndex &textures,
   const auto fragment = textures.fragment(model_node, instance);
   if (fragment.has_uv.has_value())
     std::cout << "UV " << *fragment.has_uv << '\n';
+  if (!fragment.path_bound)
+    return;
   const auto sources = textures.parameters(model_node, fragment.path);
   if (sources.saved && sources.saved->origin && !sources.saved->conflict)
     std::cout << "Origin X " << sources.saved->origin->at(0) << '\n';
@@ -2612,6 +2646,10 @@ void inspect_texture(const nwd::PresenterTextureIndex &textures,
     std::cout << attr.slot << ' ' << attr.attribute.object << '\n';
 }
 ```
+
+结构树缺失时，`fragment_view` 保留片段中的原始路径编号，`path_object.object` 为 `nwd::none`。`textures.fragment` 仍返回几何编号和 `properties` 的已知通道位。此时 `path_bound` 为假，不推断节点映射。图纸路径和文字的颜色来自绘图记录，须单独检查笔刷和线段。
+
+Without a hierarchy, `fragment_view` retains the raw fragment path ID and leaves `path_object.object` at `nwd::none`. `textures.fragment` still reports geometry and known channel bits in `properties`. In this case `path_bound` is false and no node mapping is inferred. For drawing paths and text, inspect brushes and segment colors separately.
 
 `fragment` 逐实例区分保存的投影、自带 UV 和局部自动轴向映射。可用 `presenter_vertex_properties(model, geometry)` 读取法线、颜色和 UV 的位掩码及已知位。`parameters` 按需分别返回产品绑定与类型 98 的内联参数，保留源单位及方向。检查 `incomplete`、`conflict` 与可选字段。映射编号 4 的语义尚未确认。这里的映射与 NWF SceneSet 的 `TextureMapping` 分开处理。
 

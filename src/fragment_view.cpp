@@ -32,7 +32,8 @@ FragmentView fragment_view(const Project &p, Id node, Id instance) {
   out.source = n.source;
   out.model = n.model;
   out.path = i.path;
-  if (i.path != none) {
+  if (i.path != none && !m.paths.empty() &&
+      (i.path || !m.missing_partition() || m.hierarchy_root_alias != none)) {
     out.path_object = path_reference(m, i.path);
     (void)resolve_object(m, out.path_object);
   }

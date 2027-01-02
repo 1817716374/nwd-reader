@@ -2263,6 +2263,8 @@ PresenterImageIndex::PresenterImageIndex(const Project &p, uint64_t max_rows,
   auto target_key = [&](Id node, Id path) {
     const auto &n = p.nodes[node];
     const auto &m = p.sources[n.source].scene->models[n.model];
+    if (!path && m.missing_partition() && m.hierarchy_root_alias == none)
+      return std::tuple{node, none, none};
     auto ref = path_reference(m, path);
     return std::tuple{node, ref.graph, ref.object};
   };
@@ -2503,6 +2505,11 @@ struct PresenterDictionary {
       require(node < p.nodes.size() && node >= b.owner &&
                   node < occurrences[b.owner].end,
               "Presenter target outside owner");
+      if ((occurrences[node].model && occurrences[node].model->paths.empty()) ||
+          (b.node_scope && missing_root(node, path))) {
+        c.status = Status::incomplete;
+        continue;
+      }
       entries[key(node, path, b.node_scope)].push_back(i);
     }
     for (Id i = 0; i < p.nodes.size(); ++i) {
@@ -2534,6 +2541,13 @@ struct PresenterDictionary {
     collect(p.presenter_resources, &Files::external);
     collect(p.inline_presenter_resources, &Files::inlined);
   }
+  bool missing_root(Id node, Id path) const {
+    if (path || node >= occurrences.size())
+      return false;
+    auto m = occurrences[node].model;
+    return m && !m->paths.empty() && m->missing_partition() &&
+           m->hierarchy_root_alias == none;
+  }
   Key key(Id node, Id path, bool shared) const {
     detail::require(node < occurrences.size(), "Presenter query node");
     const auto *m = occurrences[node].model;
@@ -2549,6 +2563,8 @@ struct PresenterDictionary {
     return {node, true, ref.graph, ref.object};
   }
   std::span<const Id> exact(Id node, Id path, bool shared) const {
+    if (shared && missing_root(node, path))
+      return {};
     auto it = entries.find(key(node, path, shared));
     if (it == entries.end())
       return {};
@@ -2726,6 +2742,10 @@ Props vertex_properties(const Model &m, const Geometry &g, uint64_t &budget) {
   case 104:
   case 105:
     return {Props::normal, all};
+  case 172:
+  case 175:
+    // Drawing brushes and point-segment colors belong to the plot graph.
+    return geometry->plot ? Props{0, all} : Props{};
   case 181:
     if (geometry->external && geometry->external->payload_decoded)
       return {geometry->external->flags & all, all};
@@ -2773,10 +2793,8 @@ struct PresenterTextureIndex::Impl : detail::PresenterDictionary {
     Table table;
     auto &result = table.paths;
     result.resize(m.paths.size());
-    if (result.empty())
-      return table;
     std::vector<Id> first;
-    require(m.hierarchy_graph < m.graphs.size() || result.size() == 1,
+    require(m.hierarchy_graph < m.graphs.size() || result.size() <= 1,
             "Presenter texture hierarchy");
     if (result.size() > 1) {
       auto n = m.graphs[m.hierarchy_graph].objects.size();
@@ -2784,11 +2802,11 @@ struct PresenterTextureIndex::Impl : detail::PresenterDictionary {
       first.resize(n, none);
     }
     bool complete = !m.inline_partition && !m.inline_projection;
-    if (m.inline_projection && m.inline_partition) {
+    if (!result.empty() && m.inline_projection && m.inline_partition) {
       texture_work(work, m.inline_projection->instances.size());
       complete = detail::validate_inline_instances(m) == 0;
     }
-    if (m.legacy_fragments) {
+    if (!result.empty() && m.legacy_fragments) {
       const auto &legacy = *m.legacy_fragments;
       complete &= legacy.hierarchy_loaded &&
                   legacy.instance_ordinals.size() == m.instances.size();
@@ -2818,7 +2836,12 @@ struct PresenterTextureIndex::Impl : detail::PresenterDictionary {
     cache.resize(m.geometries.size());
     std::vector<bool> visited(cache.size());
     for (const auto &instance : m.instances) {
-      require(instance.path < result.size(), "Presenter texture fragment path");
+      const bool bound = instance.path < result.size();
+      if (!bound) {
+        require(result.empty() || instance.path == none,
+                "Presenter texture fragment path");
+        complete = false;
+      }
       UV value = UV::missing;
       if (instance.geometry_reference != none) {
         require(instance.geometry_reference < m.geometry_references.size(),
@@ -2836,7 +2859,8 @@ struct PresenterTextureIndex::Impl : detail::PresenterDictionary {
                                             : UV::missing;
         }
       }
-      result[instance.path].add(value, 1);
+      if (bound)
+        result[instance.path].add(value, 1);
     }
     for (size_t i = result.size(); i-- > 1;) {
       auto &parent = result[m.paths[i].parent];
@@ -2884,6 +2908,8 @@ struct PresenterTextureIndex::Impl : detail::PresenterDictionary {
     default:
       return out;
     }
+    if (missing_root(node, path))
+      return out;
     auto list = exact(node, path, true);
     if (!list.empty()) {
       const auto &a = bindings.assignments()[list.front()];
@@ -2932,7 +2958,9 @@ PresenterFragmentTexture PresenterTextureIndex::fragment(Id node, Id id) const {
   const auto &i = m.instances[id];
   PresenterFragmentTexture out;
   out.path = i.path;
-  out.node_mapping = impl_->resolve(node, i.path);
+  out.path_bound = i.path < m.paths.size();
+  if (out.path_bound)
+    out.node_mapping = impl_->resolve(node, i.path);
   if (i.geometry_reference == none)
     return out;
   out.geometry = m.geometry_references[i.geometry_reference].geometry;
@@ -2940,8 +2968,11 @@ PresenterFragmentTexture PresenterTextureIndex::fragment(Id node, Id id) const {
     return out;
   const auto &cache = impl_->by_node[node]->geometry;
   const auto &props = cache[out.geometry];
+  out.properties = props;
   if (props.known & Props::uv)
     out.has_uv = (props.mask & Props::uv) != 0;
+  if (!out.path_bound || impl_->missing_root(node, i.path))
+    return out;
   const auto &match = out.node_mapping;
   if (match.status == PresenterTextureStatus::bound &&
       match.mapping != PresenterMapping::explicit_uv)
@@ -3094,6 +3125,10 @@ PresenterTextureSources PresenterTextureIndex::parameters(
   if (result.match.binding)
     bound_parameters(result.saved.emplace(), impl_->project, result.match, work);
   const auto &m = *impl_->occurrences[node].model;
+  if (impl_->missing_root(node, path)) {
+    result.missing_attributes = true;
+    return result;
+  }
   const auto &attributes = path_object(m, path).attributes;
   detail::require(attributes.size() < none, "Presenter attribute slot limit");
   texture_work(work, attributes.size());

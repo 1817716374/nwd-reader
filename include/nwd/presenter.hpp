@@ -509,6 +509,10 @@ struct PresenterFragmentTexture {
   Id path = none, geometry = none;
   std::optional<bool> has_uv;
   PresenterFragmentSpace space = PresenterFragmentSpace::unavailable;
+  // Raw path IDs can be present even without a hierarchy. In that case
+  // geometry and vertex properties are independent of any mapping.
+  bool path_bound = false;
+  PresenterVertexProperties properties;
 };
 // Original units and directions, without normalization or shader defaults.
 // Tag 9 is a point and tag 8 a direction for these named arguments only.

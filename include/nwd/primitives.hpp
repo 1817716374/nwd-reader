@@ -239,7 +239,9 @@ struct FragmentView {
   std::span<const AssetTextureUse> texture_uses;
 };
 // Borrows a loaded, unchanged project. No array expansion or transformation.
-// Absent paths and geometry references keep none. Invalid stored IDs throw.
+// Raw path IDs are retained even when the hierarchy was not stored or
+// loaded. path_object is empty for an absent path, tree or root alias.
+// An out-of-range ID in a loaded hierarchy throws.
 FragmentView fragment_view(const Project &, Id node, Id instance);
 FragmentView fragment_view(Project &&, Id, Id) = delete;
 // Replay type 60 from geometry-local XYZ slots. The owner is none.
