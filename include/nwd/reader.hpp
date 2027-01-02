@@ -5995,14 +5995,35 @@ struct PresenterMappingIndexOptions {
   std::string property_display;
   std::array<std::optional<std::string>, 6> value_display{};
 };
+// Immutable UTF-8 .name resource table. Each input is the complete text of
+// one file in the same locale. No file access, process locale or DLL lookup.
+struct NameResourceLimits {
+  uint64_t max_input_bytes = 32ull << 20;
+  uint64_t max_entries = 200000;
+  uint64_t max_expanded_bytes = 64ull << 20;
+  uint32_t max_depth = 64;
+};
+class NameResources {
+  struct Impl;
+  std::shared_ptr<const Impl> impl_;
+
+public:
+  explicit NameResources(std::span<const std::string_view> files,
+                         NameResourceLimits = {});
+  size_t size() const noexcept;
+  // Views borrow the shared table. A raw entry without a resolved display
+  // has a missing substitution. Literal percent placeholders are preserved.
+  std::optional<std::string_view> raw(std::string_view key) const;
+  std::optional<std::string_view> display(std::string_view key) const;
+  std::optional<std::string_view> linear_unit(uint32_t unit) const;
+};
 struct PropertyIndexOptions {
   bool include_internal = false;
   uint64_t max_entries = 20000000;
   // Limits owned name, display-label and typed-value-key bytes, not allocator
   // overhead or allocations made inside the caller's formatter.
   uint64_t max_label_bytes = 256ull << 20;
-  // Without a callback, only legacy string labels (CR/LF replaced by spaces)
-  // are known. Return nullopt when the display context cannot format a value.
+  // Overrides built-in vector labels. Return nullopt for missing context.
   std::function<std::optional<std::string>(const Model &, PropertyReference)>
       format_value;
   // format_value only receives vector fields. Scalar labels are derived
@@ -6010,8 +6031,8 @@ struct PropertyIndexOptions {
   std::optional<ScalarIndexOptions> scalars;
   std::optional<SchemaIndexOptions> schema;
   std::optional<PresenterMappingIndexOptions> presenter_mapping;
-  // Use tag-8 name displays as labels, preserving both name components for
-  // identity across pages. An explicit formatter still controls the label.
+  // Use tag-8 name displays. Counted values group by display, while
+  // uncounted names retain both fields. Custom labels still take precedence.
   bool name_values = false;
   // Decimal labels for signed/unsigned 32/64-bit integer fields. Custom
   // formatters still supply the entire base label when configured.
@@ -6020,6 +6041,11 @@ struct PropertyIndexOptions {
   // Require the modern " [n]" suffix on value locators and verify the total
   // across placements. No application plugins or tolerance merging.
   bool counted_values = false;
+  // Built-in Boolean labels use LcOaDataBooleanTrue/False with Yes/No
+  // fallbacks. Counted mode compares nonzero values as true.
+  bool boolean_values = false;
+  // Optional localized labels for stored names and Boolean values.
+  std::optional<NameResources> resources;
 };
 enum class PropertyLocatorStatus {
   resolved,

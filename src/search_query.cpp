@@ -161,7 +161,17 @@ struct NodeQuery::Impl {
   // Only the modern name profile supplies type-specific default categories.
   std::vector<Name> defaults;
   enum class NameUse { item_category, category, property };
-  Name normalize(Name input) const {
+  Name normalize(Name input, bool explicit_label = false) const {
+    if (options.resources && input.value.internal) {
+      const auto key = *input.value.internal;
+      if (auto label = options.resources->display(key)) {
+        if (!explicit_label)
+          input.value.display = label;
+        input.value.flags = input.value.flags.value_or(0) | 1u;
+        input.display_known = true;
+      } else if (!explicit_label && options.resources->raw(key))
+        input.display_known = false;
+    }
     if (options.resolve_name) {
       auto resolved = options.resolve_name(input.value);
       if (!resolved)
@@ -365,6 +375,9 @@ struct NodeQuery::Impl {
         if (unit == *file->linear_units)
           return generated_string(
               c, text ? std::optional<std::string_view>(*text) : std::nullopt);
+      if (options.resources)
+        if (auto text = options.resources->linear_unit(*file->linear_units))
+          return generated_string(c, text);
       return result(Status::name_context);
     }
     if (item == 8 || item == 13) {
@@ -709,7 +722,7 @@ NodeQuery::NodeQuery(const ObjectGraph &graph,
       n.value.display = label->second;
       n.display_known = true;
     }
-    return out->normalize(n);
+    return out->normalize(n, n.display_known);
   };
   auto enum_labels = [&](Id size, auto key_at, Impl::EnumLabels &resolved) {
     if (out->options.values.profile == SearchValueProfile::modern_2026) {
@@ -730,14 +743,19 @@ NodeQuery::NodeQuery(const ObjectGraph &graph,
     for (Id j = 0; j < size; ++j) {
       auto key = key_at(j);
       auto label = labels.find(key);
-      if (label == labels.end())
+      std::optional<std::string_view> display;
+      if (label != labels.end())
+        display = label->second;
+      else if (out->options.resources)
+        display = out->options.resources->display(key);
+      if (!display)
         continue;
       if (!graph) {
         graph = std::make_unique<ObjectGraph>();
         graph->objects.resize(size);
       }
       auto n = static_cast<Id>(graph->strings.size());
-      graph->strings.emplace_back(label->second);
+      graph->strings.emplace_back(*display);
       graph->strings.emplace_back(key);
       graph->objects[j].type = 52;
       graph->objects[j].strings = {n, n + 1};

@@ -4287,6 +4287,43 @@ nwd::PropertyLocatorIndex index(model, options);
 - In node queries, `stored_fields_only` excludes generated fields. Modern name matching supplies known internal category names only when an explicit class is absent. Supply localized labels via `standard_display_names`. Check for `name_context` or `property_context` when names are unavailable or missing format settings can change a match.
 - The property tree indexes scalars only for explicit categories and configured field labels. With `SelectionSearchOptions::property_tree`, each model uses its owning scene's version. Generated fields set `PropertyReference::property` to `none`. Read `scalar` to identify the field and `attribute` to locate its source.
 
+## 属性树和保存搜索的显示资源 / Display resources for property trees and saved searches
+
+将同一语言的 `.name` 文件按字节读入内存。示例中的每个视图对应一个完整文件。查询和属性索引共用一张只读表，构造后即可释放输入。库不附带语言包，也不加载产品 DLL。
+
+Read each `.name` file for one locale into memory. Pass one view per complete file. Queries and indexes share an immutable table that owns its data after construction. The library ships no language packs and loads no product DLLs.
+
+```cpp
+#include <nwd/search.hpp>
+
+nwd::SelectionSearchOptions localized_search(
+    std::span<const std::string_view> files) {
+    nwd::NameResources names(files);
+    nwd::SelectionSearchOptions options;
+    options.query.resources = names;
+    options.query.name_profile = nwd::NodeNameProfile::modern_2026;
+    options.query.values.profile = nwd::SearchValueProfile::modern_2026;
+    auto &index = options.property_tree.emplace();
+    index.resources = names;
+    index.boolean_values = true;
+    index.name_values = true;
+    index.counted_values = true;
+    return options;
+}
+```
+
+支持带 `$utf8` 标记的 UTF-8 文本、可选 BOM、`#` 注释行、`key=` 下一行的值、`key={` 到单独 `}` 行的多行值和 `${key}` 引用。`raw()` 返回展开前的值。缺少引用时 `display()` 返回空选项。返回的视图需要保留至少一份资源表。重复键、循环、无效输入或超过 `NameResourceLimits` 的数据会抛出 `nwd::Error`。
+
+The supported UTF-8 subset uses a `$utf8` marker, optional BOM, `#` comment lines, a value on the line after `key=`, multiline values between `key={` and a standalone `}`, and `${key}` references. Use `raw()` for the unexpanded value. Missing dependencies leave `display()` unset. Keep a copy of the table alive while using returned views. Duplicate keys, cycles, malformed input and configured limit violations raise `nwd::Error`.
+
+查询用内部键查找资源。命中时设置名称标志的最低位。缺少键时保留已有信息，必要时返回 `name_context`。显式标准名称和单位标签优先，`resolve_name` 可进一步调整名称。`linear_unit(id)` 返回单位全名。文件分区身份和单位编号仍需由调用方提供。
+
+Queries look up internal keys and set the low name flag on a hit. A missing key preserves existing information and may leave a query in `name_context`. Explicit standard and unit labels take priority. The `resolve_name` callback can further adjust names. `linear_unit(id)` returns the full unit label. Supply the file partition identity and unit ID separately.
+
+启用 `boolean_values` 后，属性树用 `LcOaDataBooleanTrue` 和 `LcOaDataBooleanFalse` 查找标签，缺键时用 `Yes` 和 `No`。计数模式按零与非零分组布尔值，按显示名分组名称值，区分空指针和空字符串。类别和字段仍保留内部键。同名字段可用 `resolve_named` 区分。标签 9 和 13 仍需自定义格式化。
+
+Enable `boolean_values` to use `LcOaDataBooleanTrue` and `LcOaDataBooleanFalse`, with `Yes` and `No` as fallbacks for absent keys. Counted locators group Booleans by zero versus nonzero and names by display text, keeping null and empty text distinct. Categories and fields retain their internal keys. Use `resolve_named` to disambiguate fields. Tags 9 and 13 still need custom formatting.
+
 ## 保存搜索的名称值和布尔值 / Name and Boolean values in saved searches
 
 ```cpp
@@ -4422,9 +4459,9 @@ void find_planes(const nwd::Model& model) {
 }
 ```
 
-`name_values` 让名称型属性值按显示名和内部名共同区分，保留各属性记录及其所属路径。自定义 `format_value` 可覆盖已存属性值的标签。同一属性中有未提供标签的值时，值级定位返回 `display_context_required`。不同值共用同一标签时返回 `ambiguous`。保存的选择集也可通过 `SelectionSearchOptions::property_tree` 使用这些选项。
+启用 `name_values` 时，未计数的名称值按显示名和内部名共同区分，计数模式只比较显示名。两种模式都保留源记录和所属路径。自定义 `format_value` 可覆盖已存属性值的标签。同一属性中有未提供标签的值时，值级定位返回 `display_context_required`。不同值共用同一标签时返回 `ambiguous`。保存的选择集也可通过 `SelectionSearchOptions::property_tree` 使用这些选项。
 
-With `name_values`, stored name values use both display and internal names for identity. Source records and owner paths remain distinct. A custom `format_value` overrides the label for stored values. Supply labels for every mapping present in a property to avoid `display_context_required` on value lookups. Distinct values sharing a label yield `ambiguous`. Saved selections accept the same options through `SelectionSearchOptions::property_tree`.
+With `name_values`, uncounted names use both display and internal names for identity. Counted names use the display alone. Source records and owner paths remain distinct. A custom `format_value` overrides the label for stored values. Supply labels for every mapping present in a property to avoid `display_context_required` on value lookups. Distinct values sharing a label yield `ambiguous`. Saved selections accept the same options through `SelectionSearchOptions::property_tree`.
 
 ## 结构化属性定位与 GUID / Schema properties and GUIDs
 

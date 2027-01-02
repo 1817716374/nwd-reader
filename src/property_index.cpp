@@ -19,9 +19,6 @@ Name encode_name(const MetadataName &value) {
     internal.append(*value.internal);
   return {std::string(value.display.value_or("")), std::move(internal)};
 }
-Name property_name(const ObjectGraph &g, Id id) {
-  return encode_name(metadata_name(g, id));
-}
 Name generated_name(std::string display, std::string_view internal) {
   return {std::move(display), std::string(1, '\0').append(internal)};
 }
@@ -85,6 +82,8 @@ std::optional<std::string> value_key(const ObjectGraph &g, const Value &v,
                                      bool counted) {
   // The modern value cache compares integer magnitudes across signedness
   // and width. Preserve the original tags in the source records.
+  if (counted && v.tag == 3)
+    return string_key(3, v.integer != 0, {});
   if (counted && integer_tag(v.tag))
     return string_key(2, false, decimal(v));
   if (v.tag == 4 || v.tag == 9)
@@ -144,7 +143,7 @@ struct PropertyLocatorIndex::Impl {
     std::map<Name, PropertyGroup> properties;
     bool incomplete_names = false;
   };
-  bool counted = false;
+  bool counted = false, incomplete_categories = false;
   uint64_t entries = 0, bytes = 0;
   std::map<Key, std::vector<Id>> owners;
   std::map<Name, Category> categories;
@@ -153,6 +152,49 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
                                            PropertyIndexOptions options) {
   auto out = std::make_shared<Impl>();
   out->counted = options.counted_values;
+  auto resource = [&](std::string_view key) -> std::optional<std::string_view> {
+    return options.resources ? options.resources->display(key) : std::nullopt;
+  };
+  auto unresolved = [&](std::string_view key) {
+    return options.resources && options.resources->raw(key) && !resource(key);
+  };
+  auto localized = [&](const ObjectGraph &graph, Id id) {
+    auto n = metadata_name(graph, id);
+    if (n.internal)
+      if (auto text = resource(*n.internal))
+        n.display = *text;
+    return n;
+  };
+  std::array<std::optional<std::string_view>, 2> booleans;
+  if (options.boolean_values) {
+    for (unsigned i = 0; i < 2; ++i) {
+      auto key = i ? "LcOaDataBooleanTrue" : "LcOaDataBooleanFalse";
+      if (!unresolved(key))
+        booleans[i] = resource(key).value_or(i ? "Yes" : "No");
+    }
+  }
+  auto fill = [&](std::optional<std::string> &label, std::string_view key) {
+    if (!label)
+      if (auto text = resource(key))
+        label.emplace(*text);
+  };
+  if (options.resources) {
+    if (auto &s = options.scalars) {
+      fill(s->text_display, "LcOaTextAttributeText");
+      fill(s->nat64_display, "LcOaNat64AttributeValue");
+    }
+    if (auto &s = options.schema)
+      fill(s->default_category_display, default_attribute_category(184, s->profile));
+    if (auto &p = options.presenter_mapping) {
+      fill(p->default_category_display, default_attribute_category(98, p->profile));
+      if (p->property_display.empty())
+        if (auto text = resource(presenter_mapping_property))
+          p->property_display = *text;
+      for (size_t i = 0; i < p->value_display.size(); ++i)
+        fill(p->value_display[i],
+             presenter_mapping_key(static_cast<PresenterMapping>(i)));
+    }
+  }
   const auto &schema = options.schema;
   std::string_view default_category;
   if (schema) {
@@ -192,7 +234,7 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
   };
   auto category_of = [&](const ObjectGraph &g, const Object &a) {
     if (a.class_name != none)
-      return metadata_name(g, a.class_name);
+      return localized(g, a.class_name);
     MetadataName name;
     if (a.type == 98) {
       name.display = *mapping->default_category_display;
@@ -262,7 +304,12 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
     Reference ref{id.first, id.second};
     const auto &g = m.graphs[ref.graph];
     const auto &a = g.objects[ref.object];
-    auto category_name = encode_name(category_of(g, a));
+    auto cls = category_of(g, a);
+    if (a.class_name != none && cls.internal && unresolved(*cls.internal)) {
+      out->incomplete_categories = true;
+      continue;
+    }
+    auto category_name = encode_name(cls);
     if (out->categories.find(category_name) == out->categories.end())
       charge_name(category_name);
     auto &category = out->categories[std::move(category_name)];
@@ -316,7 +363,9 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
       const auto &label = mapping->value_display[static_cast<size_t>(mode)];
       std::optional<std::string> typed;
       if (label)
-        typed = name_key(generated_name(*label, presenter_mapping_key(mode)));
+        typed = out->counted
+                    ? string_key(8, false, *label)
+                    : name_key(generated_name(*label, presenter_mapping_key(mode)));
       add(property, label, std::move(typed));
       continue;
     }
@@ -333,7 +382,9 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
             if (detail::valid_schema_key(key)) {
               if (schema->display_name)
                 display = schema->display_name(key);
-              else if (detail::ascii_schema_key(key))
+              else if (auto text = resource(key))
+                display.emplace(*text);
+              else if (!unresolved(key) && detail::ascii_schema_key(key))
                 display = key;
             }
             if (!display) {
@@ -349,6 +400,8 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
               label = schema->format_value(m, source, p);
             else if (p.tag == 4)
               label = string_label(p.text.value_or(""));
+            else if (p.tag == 3)
+              label = booleans[p.value().integer != 0];
             else if (options.integer_values && integer_tag(p.tag))
               label = decimal(detail::schema_numeric_value(p));
             if (label) {
@@ -387,10 +440,18 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
       if (p.name == none)
         continue;
       PropertyReference source{ref, i};
-      auto &property = group(source, property_name(g, p.name));
+      auto field = localized(g, p.name);
+      if (field.internal && unresolved(*field.internal)) {
+        charge();
+        category.incomplete_names = true;
+        continue;
+      }
+      auto &property = group(source, encode_name(field));
       std::optional<std::string> label;
       if (options.format_value)
         label = options.format_value(m, source);
+      else if (p.value.tag == 3)
+        label = booleans[p.value.integer != 0];
       else if (p.value.tag == 4)
         label = string_label(resolve_string(g, p.value.string));
       else if (options.integer_values && integer_tag(p.value.tag))
@@ -404,11 +465,15 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
           typed = string_key(8, true, {});
         } else {
           resolve_object(m, target);
-          auto name = property_name(m.graphs[target.graph], target.object);
-          if (!options.format_value)
-            label = name.first;
+          auto name = localized(m.graphs[target.graph], target.object);
+          if (name.internal && unresolved(*name.internal))
+            label.reset();
+          else if (!options.format_value)
+            label.emplace(name.display.value_or(""));
           if (label)
-            typed = name_key(name);
+            typed = out->counted
+                        ? string_key(8, !name.display, name.display.value_or(""))
+                        : name_key(encode_name(name));
         }
         add(property, std::move(label), std::move(typed));
         continue;
@@ -477,6 +542,8 @@ PropertyLocatorIndex::lookup(const SelectionLocatorPath &path,
       match.result.status = Status::ambiguous;
     return it;
   };
+  if (impl_->incomplete_categories)
+    return finish(Status::display_context_required);
   auto category = find(impl_->categories, path.parts[0], keys.category);
   if (category == impl_->categories.end() ||
       match.result.status == Status::ambiguous)

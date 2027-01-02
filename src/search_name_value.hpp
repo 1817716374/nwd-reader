@@ -38,13 +38,21 @@ inline SearchNameLabel search_name_label(SearchValueView v, uint64_t limit,
   if ((o.type != 52 && o.type != 82) || o.strings.size() != 2)
     return {NodeMatch::unsupported_value, {}};
   const auto n = metadata_name(g, ref.object);
+  NodeNameView name{n.display, n.internal, {}};
+  if (options && options->resources && n.internal) {
+    if (auto label = options->resources->display(*n.internal)) {
+      name.display = label;
+      name.flags = 1;
+    } else if (!options->resolve_name && options->resources->raw(*n.internal))
+      return {NodeMatch::name_context, {}};
+  }
   if (options && options->resolve_name) {
-    auto resolved = options->resolve_name({n.display, n.internal, {}});
+    auto resolved = options->resolve_name(name);
     if (!resolved)
       return {NodeMatch::name_context, {}};
     return search_label(resolved->display, limit);
   }
-  return search_label(n.display, limit);
+  return search_label(name.display, limit);
 }
 // Logical collation breaks folded ties with a case-sensitive pass. For
 // equality this reduces to exact text, including leading zeroes in digit runs.

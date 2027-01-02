@@ -130,6 +130,9 @@ struct NodeSearchOptions {
   // Value formatting is independent of the name comparison profile.
   // Without a profile, only unambiguous scalar results are used.
   std::optional<MetadataRegistry> scalar_profile;
+  // Optional resource table used before resolve_name. Explicit standard and
+  // unit labels take precedence. Missing keys do not imply runtime flags.
+  std::optional<NameResources> resources;
 };
 struct NodePathText {
   NodeMatch status = NodeMatch::match;
