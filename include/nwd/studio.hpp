@@ -104,6 +104,7 @@ struct StudioMesh {
   std::vector<std::array<uint16_t, 3>> faces;
   std::vector<std::array<float, 2>> uv;
   std::vector<uint16_t> vertex_flags;
+  bool uncounted_vertex_flags = false; // exact 4111 payload without count
 };
 // Area-weighted normals in the same local frame as the projected geometry.
 // One triple per source face in corner order. A zero vector denotes a
@@ -121,6 +122,61 @@ struct StudioKey {
   std::array<float, 5> spline{};
   std::array<float, 4> value{}; // xyz or rotation angle followed by axis
 };
+struct StudioExtra {
+  uint16_t parent = 0, tag = 0;
+  std::vector<uint8_t> bytes;
+};
+struct StudioMorphKey {
+  StudioKey key; // frame, spline flags and values
+  std::string name;
+  Id mesh = none; // only a matching vertex count resolves the target
+};
+struct StudioLight {
+  struct Shadow {
+    float bias = 0, filter = 0;
+    int16_t size = 0;
+  };
+  struct Spot {
+    std::array<float, 3> target{};
+    float hotspot = 0, falloff = 0;
+    std::optional<float> roll, aspect, ray_bias;
+    std::optional<std::string> projector;
+    std::optional<Shadow> shadow;
+    bool shadowed = false, ray_shadows = false, show_cone = false,
+         rectangular = false, overshoot = false;
+  };
+  struct Exclusion {
+    std::string name;
+    Id mesh = none;
+  };
+  std::string name;
+  std::array<float, 3> position{};
+  StudioColor color;
+  std::optional<float> inner_range, outer_range, multiplier;
+  bool off = false, attenuate = false;
+  std::optional<Spot> spot;
+  std::vector<Exclusion> exclusions;
+  std::vector<StudioExtra> extra;
+};
+struct StudioLightTrack {
+  enum class Kind { ambient, point, target, spot };
+  Kind kind = Kind::ambient;
+  std::string name;
+  Id id = none, parent = none;
+  std::array<uint16_t, 2> flags{};
+  std::vector<StudioKey> position, color, hotspot, falloff, roll;
+  std::optional<StudioTrackHeader> position_header, color_header,
+      hotspot_header, falloff_header, roll_header;
+  Id light = none; // index in light_records for a unique compatible source
+};
+// File order across all keyframe node types. Parent and record are
+// vector indices. The typed records retain the original B030/B010 IDs.
+struct StudioKeyframeNode {
+  uint16_t tag = 0; // B002 nodes, B003/B004 camera_tracks, others light_tracks
+  Id record = none, parent = none;
+  Id path = none; // projected model path if this node owns a geometry branch
+  std::vector<StudioExtra> extra;
+};
 struct StudioNode {
   Id id = none, parent = none; // saved IDs, not vector offsets
   Id mesh = none, path = none;
@@ -131,12 +187,21 @@ struct StudioNode {
   std::optional<std::array<float, 6>> bounds; // B014, min then max
   std::optional<StudioTrackHeader> position_header, rotation_header,
       scale_header;
+  std::optional<float> morph_smoothing;
+  std::vector<StudioMorphKey> morph;
+  std::vector<StudioKey> hide; // toggles, no numeric value
+  std::optional<StudioTrackHeader> morph_header, hide_header;
+  // Static projection uses the stored mesh frame when the source has
+  // no object tracks or an ancestor outside the object hierarchy.
+  bool uses_mesh_frame = false;
 };
 struct StudioCamera {
   std::string name;
   std::array<float, 3> position{}, target{};
   float bank = 0, lens = 0;
   std::optional<std::array<float, 2>> ranges;
+  bool show_cone = false;
+  std::vector<StudioExtra> extra;
 };
 struct StudioCameraTrack {
   std::string name;
@@ -145,6 +210,7 @@ struct StudioCameraTrack {
   std::vector<StudioKey> position, fov, roll;
   std::array<uint16_t, 2> flags{};
   std::optional<StudioTrackHeader> position_header, fov_header, roll_header;
+  Id camera = none; // index in cameras for a unique name
 };
 struct StudioKeyframeHeader {
   uint16_t revision = 0;
@@ -172,6 +238,12 @@ struct StudioData {
   std::optional<std::array<int32_t, 2>> segment;
   bool has_current_frame = false;
   std::vector<StudioShape> shapes; // sorted by model path, includes empty slots
+  std::vector<StudioLight> light_records; // lights remains the count
+  std::vector<StudioLightTrack> light_tracks;
+  std::optional<StudioColor> ambient;
+  std::vector<StudioExtra> ambient_extra;
+  std::vector<StudioKeyframeNode> keyframe_nodes;
+  bool implicit_node_ids = false; // no saved IDs, parents use file order
   const StudioShape *shape_at(Id path) const noexcept;
 };
 } // namespace nwd

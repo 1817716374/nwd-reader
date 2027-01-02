@@ -933,7 +933,12 @@ For an NWF cloud reference, `loaded` means the index is readable. For an `lcldrc
 
 ### NWF 引用的 3DS 网格 / 3DS mesh references in NWF
 
-`load_project()` 支持由 `lcodp3ds0` 引用、保存了单位与变换覆盖并带关键帧层级的 3DS 文件。通过 `ProjectSource::scene` 读取共享三角网格、实例、材质和 UV，通过 `project_world_matrix()` 取每次引用的米制变换。包含 [nwd/studio.hpp](include/nwd/studio.hpp) 后，可从 `ProjectSource::studio` 读取原始节点编号、材质分组、面标志、平滑组、纹理通道、相机和关键帧。场景使用第一组关键帧。名称保留源文件的字节编码，3DS 光源目前只统计数量。
+`load_project()` 支持由 `lcodp3ds0` 引用、保存了单位与变换覆盖的 3DS 文件。通过 `ProjectSource::scene` 读取共享三角网格、实例、材质和 UV，通过 `project_world_matrix()` 取每次引用的米制变换。包含 [nwd/studio.hpp](include/nwd/studio.hpp) 后，可从 `ProjectSource::studio` 读取原始节点编号、材质分组、面标志、平滑组、纹理通道、相机和关键帧。名称保留源文件的字节编码。
+
+- `light_records` 提供点光源、聚光灯、颜色、衰减范围、强度、投影文件名、阴影和排除对象。`lights` 仍为数量。`ambient` 保存环境光颜色。`light_tracks` 包含环境光、点光源、聚光灯及其目标的关键帧，按原始帧号读取位置、颜色、锥角和滚转。
+- `keyframe_nodes` 按文件顺序保留跨类型层级。`parent` 索引该表，`record` 按 `tag` 索引 `nodes`（B002）、`camera_tracks`（B003、B004）或 `light_tracks`（B001、B005 至 B007）。`path` 只在投影到模型结构树时有效。各类型记录保留原始编号。没有可用编号时，`implicit_node_ids` 表示父索引采用文件顺序。
+- 相机和灯光轨道的 `camera`、`light` 仅在名称唯一且类型相符时指向源记录，未绑定时为 `nwd::none`。对象的 `hide` 保留可见性切换，`morph` 保留目标名称和顶点数相符的网格索引。可从相机、灯光和关键帧节点的 `extra` 读取未知子块。
+- 静态场景通常采用首组变换关键帧。缺少对象轨道时按网格建立静态节点。网格没有对象轨道或位于相机、灯光等非对象节点下时，`uses_mesh_frame` 表示投影采用文件中的网格坐标系。读取器不执行动画插值、形变或隐藏操作。`uncounted_vertex_flags` 标明无数量前缀的顶点标志数组。
 
 设置 `options.reader.products = true` 可读取保存的选择器。对内部版本 72 的工程，`Project::studio_bindings` 按层级、同级序号、类别、名称和变换后的局部包围盒列出唯一候选，每个边界分量的容差为 0.005 个工程单位。
 
@@ -946,7 +951,12 @@ For an NWF cloud reference, `loaded` means the index is readable. For an `lcldrc
 
 两种方式均可处理长三角带、共享顶点和 UV 接缝。重算时跳过含重合顶点的面，同一组三个位置和对应 UV 完全相同的面保留最后一个。三个不同点共线时使用零法线。上述处理不改变源网格或调用方读取的几何。没有可用面、去重后同一条边关联超过 64 个面、分组超过 8 轮、空间划分超过 32 层或超出计算预算时，重算值为空。转换方式的差异可能导致校验不符，校验一致也无法证明内容完全相同。设置 `options.accept_studio_bounds = true` 将额外接受校验缺失或不符的结构候选。NWD/NWC 校验规则保持不变。
 
-`load_project()` reads 3DS mesh references from `lcodp3ds0` with saved unit and transform overrides and a keyframe hierarchy. Use `ProjectSource::scene` for shared triangles, occurrences, materials and UVs. Use `project_world_matrix()` for metric placement. Include [nwd/studio.hpp](include/nwd/studio.hpp) to inspect `ProjectSource::studio` for node IDs, face groups, smoothing masks, texture channels, cameras and keys. `strip_faces` and `palette_vertices` map geometry slots back to source IDs. The scene uses the first keys. Names retain their original bytes. Only the count of 3DS lights is available.
+`load_project()` reads 3DS mesh references from `lcodp3ds0` with saved unit and transform overrides. Use `ProjectSource::scene` for shared triangles, occurrences, materials and UVs. Use `project_world_matrix()` for metric placement. Include [nwd/studio.hpp](include/nwd/studio.hpp) to inspect `ProjectSource::studio` for node IDs, face groups, smoothing masks, texture channels, cameras and keys. `strip_faces` and `palette_vertices` map geometry slots back to source IDs. Names retain their original bytes.
+
+- `light_records` exposes point lights, spotlights, colors, attenuation ranges, intensity, projector filenames, shadows and exclusions. `lights` remains the count. `ambient` holds the ambient color. Inspect `light_tracks` for ambient, point, spot and target keys, including position, color, cone angles and roll at the stored frames.
+- `keyframe_nodes` preserves file order across node types. `parent` indexes this table. Depending on `tag`, `record` indexes `nodes` (B002), `camera_tracks` (B003 and B004) or `light_tracks` (B001 and B005 through B007). Only branches projected into the model tree have a `path`. The typed records retain the saved IDs. When usable IDs are absent, `implicit_node_ids` indicates that parent indices use file order.
+- Track fields `camera` and `light` identify a source only for a unique, type-compatible name. Unbound indices are `nwd::none`. Object tracks retain visibility toggles in `hide` and target names in `morph`, with mesh indices for targets of matching vertex count. Camera, light and keyframe records retain unknown subchunks in `extra`.
+- The static scene normally uses the first transform keys. Without object tracks the reader creates static nodes per mesh. For unkeyed meshes or descendants of non-object nodes such as cameras and lights, `uses_mesh_frame` indicates placement from the stored mesh frame. The reader does not interpolate animation, deform meshes or apply hide toggles. `uncounted_vertex_flags` identifies a vertex flag array without a count prefix.
 
 Set `options.reader.products = true` to read saved selectors. For wire version 72, `Project::studio_bindings` lists unique matches by hierarchy, sibling slot, class, name and transformed local bounds (0.005 project units per component).
 
