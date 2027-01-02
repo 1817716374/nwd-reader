@@ -68,7 +68,8 @@ SavedMaterialMap saved_materials(const Scene &, Id block,
 SavedMaterialMap saved_materials(const Project &, Id owner, Id block,
                                  SelectionMemberLimits = {},
                                  std::span<const AnimatorFamily> = {},
-                                 std::span<const AnimatorCloud> = {});
+                                 std::span<const AnimatorCloud> = {},
+                                 std::span<const AnimatorFbx> = {});
 
 // Numeric evidence only. Test raw and converted source projections separately.
 // A matching edit pattern does not identify the operation or its origin.

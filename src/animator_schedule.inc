@@ -173,7 +173,8 @@ struct ScheduledRange {
   Id order, group, target;
   const AnimatorTarget *value;
   auto scope() const {
-    return std::tie(value->node, value->model, value->family, value->cloud);
+    return std::tie(value->node, value->model, value->family, value->cloud,
+                    value->fbx);
   }
 };
 void charge_work(SelectionMemberLimits &limits, size_t n) {
@@ -184,8 +185,9 @@ void charge_records(SelectionMemberLimits &limits, size_t n = 1) {
   detail::require(n <= limits.max_records, "selection range record limit");
   limits.max_records -= n;
 }
-void add_ranges(std::vector<ScheduledRange> &ranges, const AnimatorGroup &source,
-                Id i, Id group, size_t instances, SelectionMemberLimits &limits) {
+void add_ranges(std::vector<ScheduledRange> &ranges,
+                const AnimatorGroup &source, Id i, Id group, size_t instances,
+                SelectionMemberLimits &limits) {
   using detail::require;
   auto &targets = source.targets;
   charge_work(limits, targets.size());
@@ -287,7 +289,8 @@ std::vector<ScheduledRange> scheduled_ranges(const AnimatorMap &map,
       charge_records(limits);
       incomplete.push_back(track);
     }
-    add_ranges(ranges, map.groups[group], i, group, map.instances.size(), limits);
+    add_ranges(ranges, map.groups[group], i, group, map.instances.size(),
+               limits);
   }
   sort_ranges(ranges);
   return ranges;
@@ -319,7 +322,7 @@ AnimatorOverlapReport animator_overlaps(const AnimatorMap &map,
       out.overlaps.push_back(
           {t.node, t.model, t.family, t.first, std::min(end, stop) - t.first,
            schedule.tracks[a->order].track, schedule.tracks[b->order].track,
-           a->target, b->target, t.cloud});
+           a->target, b->target, t.cloud, t.fbx});
     }
     active.emplace(end, &r);
   }
@@ -332,17 +335,18 @@ AnimatorTransformIndex::AnimatorTransformIndex(const AnimatorMap &map,
   auto ranges = scheduled_ranges(map, schedule, limits, incomplete_);
   charge_records(limits, schedule.tracks.size());
   schedule_ = schedule;
-  sweep_ranges(ranges, limits, [&](const AnimatorTarget &t, Id pos, Id next,
-                                   const auto &active) {
-    charge_records(limits, 1 + active.size());
-    detail::require(active.size() < none - contributors_.size(),
-                    "Animator contributor limit");
-    spans_.push_back({t.node, t.model, t.family, pos, next - pos,
-                      static_cast<Id>(contributors_.size()),
-                      static_cast<Id>(active.size()), t.cloud});
-    for (auto &[slot, r] : active)
-      contributors_.push_back({slot, r->group, r->target});
-  });
+  sweep_ranges(
+      ranges, limits,
+      [&](const AnimatorTarget &t, Id pos, Id next, const auto &active) {
+        charge_records(limits, 1 + active.size());
+        detail::require(active.size() < none - contributors_.size(),
+                        "Animator contributor limit");
+        spans_.push_back({t.node, t.model, t.family, pos, next - pos,
+                          static_cast<Id>(contributors_.size()),
+                          static_cast<Id>(active.size()), t.cloud, t.fbx});
+        for (auto &[slot, r] : active)
+          contributors_.push_back({slot, r->group, r->target});
+      });
 }
 
 AnimatorTransforms

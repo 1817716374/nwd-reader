@@ -100,6 +100,7 @@ TimeLinerTargetIndex::TimeLinerTargetIndex(const TimeLinerTargets &map,
         s.model = t.model;
         s.family = t.family;
         s.cloud = t.cloud;
+        s.fbx = t.fbx;
         s.first = pos;
         s.count = next - pos;
         s.begin = static_cast<Id>(contributors_.size());

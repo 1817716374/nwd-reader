@@ -5,11 +5,13 @@ struct AnimatorReader {
   MembershipReader &reader;
   std::span<const AnimatorFamily> families;
   std::span<const AnimatorCloud> clouds;
+  std::span<const AnimatorFbx> fbxs;
   AnimatorMap out;
   AnimatorReader(MembershipReader &reader,
                  std::span<const AnimatorFamily> families,
-                 std::span<const AnimatorCloud> clouds)
-      : reader(reader), families(families), clouds(clouds) {}
+                 std::span<const AnimatorCloud> clouds,
+                 std::span<const AnimatorFbx> fbxs)
+      : reader(reader), families(families), clouds(clouds), fbxs(fbxs) {}
   struct Range {
     Id first = 0, count = 0;
   };
@@ -277,6 +279,51 @@ struct AnimatorReader {
       g.targets.back().cloud_fragment = id;
     }
   }
+  struct FbxIndex {
+    Id input = none;
+    std::vector<Range> intervals;
+  };
+  std::map<Id, FbxIndex> fbx_nodes;
+  void fbx_file(AnimatorGroup &g, Id member, Id node) {
+    auto it = fbx_nodes.find(node);
+    if (it == fbx_nodes.end())
+      return gap(g, Reason::missing_conversion, member, node);
+    auto &index = it->second;
+    const auto &input = fbxs[index.input];
+    auto &c = *input.conversion;
+    if (!c.complete())
+      return gap(g, Reason::unverified_group, member, node);
+    const auto &m = input.merged->models.at(c.model);
+    reader.work(c.groups.size());
+    if (index.intervals.empty()) {
+      require(!c.groups.empty() && c.groups.size() <= reader.limits.max_records,
+              "animation FBX group limit");
+      index.intervals.reserve(c.groups.size());
+      Id previous = none;
+      for (const auto &group : c.groups) {
+        require(group.fbx_node < c.nodes.size() &&
+                    (previous == none || previous < group.fbx_node) &&
+                    group.path < m.paths.size() &&
+                    c.nodes[group.fbx_node].path == group.path &&
+                    !group.instances.empty(),
+                "animation FBX group identity");
+        previous = group.fbx_node;
+        reader.work(group.instances.size());
+        for (Id id : group.instances)
+          require(id < m.instances.size() && m.instances[id].path == group.path,
+                  "animation FBX fragment identity");
+        auto first = static_cast<Id>(out.instances.size());
+        append(group.instances);
+        index.intervals.push_back(
+            {first, static_cast<Id>(group.instances.size())});
+      }
+    }
+    for (Id i = 0; i < c.groups.size(); ++i) {
+      target(g, member, node, c.model, c.groups[i].path, index.intervals[i]);
+      g.targets.back().fbx = index.input;
+      g.targets.back().fbx_group = i;
+    }
+  }
   void all(AnimatorGroup &g, Id member, const SavedItems &saved, Id item) {
     SavedItemLocation source{out.block, item};
     if (!reader.active_namespace(source, saved))
@@ -298,6 +345,8 @@ struct AnimatorReader {
       auto &s = reader.context.source(node);
       if (s.rfa)
         family(g, member, node, none);
+      else if (s.fbx)
+        fbx_file(g, member, node);
       else if (s.rcs || s.rcp)
         cloud(g, member, {NativeCloudTarget::Kind::file, node});
       else
@@ -370,6 +419,23 @@ struct AnimatorReader {
       require(fresh, "duplicate animation cloud");
       it->second.input = i;
     }
+    reader.work(fbxs.size());
+    require(fbxs.size() < none, "animation FBX count");
+    for (Id i = 0; i < fbxs.size(); ++i) {
+      auto &input = fbxs[i];
+      require(input.conversion && input.merged && reader.context.project &&
+                  input.conversion->groups.size() < none,
+              "animation FBX input");
+      auto &c = *input.conversion;
+      auto &p = *reader.context.project;
+      require(c.node < p.nodes.size() && p.nodes[c.node].parent == out.owner &&
+                  reader.context.source(c.node).fbx &&
+                  (!c.complete() || c.refers_to(p, *input.merged)),
+              "animation FBX occurrence");
+      auto [it, fresh] = fbx_nodes.try_emplace(c.node);
+      require(fresh, "duplicate animation FBX");
+      it->second.input = i;
+    }
   }
   void finish_targets() {
     for (auto &batch : pending)
@@ -427,19 +493,21 @@ struct AnimatorReader {
 AnimatorMap targets(detail::SavedPathContext context, Id block,
                     const SelectionSearchOptions &options,
                     std::span<const AnimatorFamily> families,
-                    std::span<const AnimatorCloud> clouds) {
+                    std::span<const AnimatorCloud> clouds,
+                    std::span<const AnimatorFbx> fbxs) {
   MembershipReader reader(context, options.limits);
   reader.search = &options;
-  return AnimatorReader{reader, families, clouds}.run(block);
+  return AnimatorReader{reader, families, clouds, fbxs}.run(block);
 }
 } // namespace
 AnimatorMap animator_targets(const Scene &scene, Id block,
                              const SelectionSearchOptions &o) {
-  return targets({&scene}, block, o, {}, {});
+  return targets({&scene}, block, o, {}, {}, {});
 }
 AnimatorMap animator_targets(const Project &project, Id owner, Id block,
                              const SelectionSearchOptions &o,
                              std::span<const AnimatorFamily> families,
-                             std::span<const AnimatorCloud> clouds) {
-  return targets({nullptr, &project, owner}, block, o, families, clouds);
+                             std::span<const AnimatorCloud> clouds,
+                             std::span<const AnimatorFbx> fbxs) {
+  return targets({nullptr, &project, owner}, block, o, families, clouds, fbxs);
 }

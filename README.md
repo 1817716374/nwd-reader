@@ -897,6 +897,40 @@ void inspect_placement(const nwd::Project& project, nwd::Id occurrence) {
 
 With a corresponding NWD or NWC, call `match_fbx_partition(fbx, model, index, partition_path, fbx_world_to_model, tolerance)`. Supply the same model’s `ModelIndex`, its file path ID, a column-major affine from native FBX world coordinates to model units, and the maximum error per component. Index results by FBX node. Descent requires an identical sequence of sibling names. Check `children_aligned`, `unsupported` and individual face states. Paths are structural candidates. Only mutually unique triangles with matching winding return `instance`, `triangle` and `first_corner`. Use the instance for converted appearance and the mesh and node for source material slots. Repeated positions, non-triangles, ambiguities and misses have separate states. Project bindings remain unchanged.
 
+对于 NWF 直接引用的 FBX，加载工程及对应的合并场景时启用 `reader.products`。两者须使用相同的工程坐标系。`fbx_conversion` 按引用 GUID 定位唯一的文件分区，把加载单位和引用放置换算到合并模型单位，再核对静态层级和三角形。容差以米为单位，默认 `1e-6`。若只匹配了一部分，可从 `nodes` 查看逐面结果。仅当 `complete()` 为真时才提供片段组。`collapsed` 单独统计带重合顶点的源三角形。材质、UV、蒙皮及动画变形需要另行核对。
+
+For a direct FBX reference in an NWF, enable `reader.products` on both the project and the corresponding merged scene. Use the same project coordinate frame. `fbx_conversion` locates a unique file partition by reference GUID, converts the loader scale and reference placement into merged model units, and checks the static hierarchy and triangles. The tolerance is in metres and defaults to `1e-6`. Inspect `nodes` for per-face results even on a partial match. Fragment groups require `complete()`. The `collapsed` count tracks source triangles with coincident corners. Check materials, UVs, skinning and animated deformation separately.
+
+```cpp
+#include <nwd/animator.hpp>
+#include <nwd/project_overrides.hpp>
+
+void inspect_fbx(const nwd::Project& project, nwd::Id node,
+                 const nwd::Scene& merged, nwd::Id model, nwd::Id block) {
+    auto links = nwd::fbx_conversion(project, node, merged, model);
+    if (!links.complete())
+        return; // Inspect links.status and links.nodes for diagnostics.
+    const nwd::AnimatorFbx inputs[] = {{&merged, &links}};
+    auto owner = project.nodes.at(node).parent;
+    auto map = nwd::animator_targets(project, owner, block, {}, {}, {}, inputs);
+    nwd::SelectionMemberLimits limits;
+    auto state = nwd::ProjectOverrideIndex(project).converted(merged, links, limits);
+    for (const auto& group : map.groups)
+        for (const auto& target : group.targets) {
+            if (target.fbx != 0)
+                continue;
+            const auto& match = links.groups.at(target.fbx_group);
+            const auto* row = state.find(match.path);
+            if (row && row->visibility.hidden() == false)
+                (void)match.instances; // IDs in merged.models[model]
+        }
+}
+```
+
+保持工程、合并场景和转换结果不变。`animator_targets`、`saved_materials` 和 `timeliner_targets` 的工程重载在族和点云参数之后接受 `AnimatorFbx` 数组。全选和工程根选择可以展开为片段。用 `target.fbx` 找输入，用 `target.fbx_group` 找组，再以 `fbx_node` 查源节点。共享网格的多次放置分别保留。单独保存的 FBX 子路径仍需独立的路径证据。
+
+Keep the project, merged scene and conversion unchanged. The project overloads of `animator_targets`, `saved_materials` and `timeliner_targets` accept an `AnimatorFbx` array after the family and cloud inputs. Select-all and project-root selections can expand to fragments. Use `target.fbx` for the input, `target.fbx_group` for the group and `fbx_node` for the source node. Placements of a shared mesh remain distinct. Individually saved FBX subpaths still require separate path evidence.
+
 在 `compare_fbx_uvs(fbx, model, links, compression, max_passes)` 中传入上述面匹配结果，压缩参数可取自存在的 `*model.geometry_compression`。每个有匹配面的实例返回一条记录。检查 `material_slot`、`material` 和 `diffuse_texture`，它们分别索引节点材质表、FBX 材质表和纹理表。若匹配面跨多个材质槽，`mixed_slots` 为真，请按面读取。只有三角形和 UV 槽完整对应时才检验 UV。逐层尝试 `(u,v)`、`(u,1-v)`、`(v,1-u)` 和 1 到 `max_passes` 轮编码。候选必须同时匹配边界、位宽、调色板字节和槽索引。检查 `status` 并遍历 `candidates`。轮数不能确定保存历史。
 
 Pass the face results to `compare_fbx_uvs(fbx, model, links, compression, max_passes)`. Use `*model.geometry_compression` when available. Each instance with matched faces gets a result. The fields `material_slot`, `material` and `diffuse_texture` index the node material table, FBX materials and textures respectively. Read individual faces if `mixed_slots` is true. UV comparison requires complete triangle and slot coverage. For each layer it tests `(u,v)`, `(u,1-v)` and `(v,1-u)` over one through `max_passes` encoding cycles. Candidates must reproduce bounds, bit widths, palette bytes and slot indices together. Check `status` and iterate `candidates`. Cycle counts cannot establish save history.
@@ -1920,9 +1954,9 @@ The index borrows the unchanged map. Each span shares a set of contributing sele
 
 Use `trace(i)` for all changes on a span. Use `transition(i, from, to)` for a move between integer seconds relative to playback start. Pass `std::nullopt` for the first position. Check `status`, then use `op.change` to index `step.trace.changes`. Forward moves apply crossed events in trace order. Backward moves undo them in reverse. With `show_tasks_in_interval`, the previous preview is first undone. After crossing events, ordinary starts strictly between the new position and the end of its step are previewed. Undo entries identify the original events. Inspect `trace.simultaneous` for equal-time conflicts.
 
-`change.write` 依据已保存状态区分可应用、因隐藏跳过、无操作和未知。未验证的族或点云转换、运行时修改、撤回时的缓存内容和冲突的最终显示结果需由调用方另行处理。
+`change.write` 依据已保存状态区分可应用、因隐藏跳过、无操作和未知。未验证的族、点云或 FBX 转换、运行时修改、撤回时的缓存内容和冲突的最终显示结果需由调用方另行处理。
 
-`change.write` distinguishes eligible, skipped-hidden, no-operation and unknown changes using saved state. Converted family or cloud visibility can remain unknown. Live edits, cached rollback values and final conflict resolution are outside this query.
+`change.write` distinguishes eligible, skipped-hidden, no-operation and unknown changes using saved state. Converted family, cloud or FBX visibility can remain unknown. Live edits, cached rollback values and final conflict resolution are outside this query.
 
 `trace(i)` 按需返回初始状态和日期事件，保留模式零。先列初始阶段，再按裁剪后的整数秒列日期事件。`simultaneous` 标出同一阶段同秒的多次写入、可见性和调色板冲突或不确定状态，不指定最终优先级。动画与脚本另查 `timeline.bindings` 和 `timeline.actions`。
 
@@ -2139,7 +2173,7 @@ void inspect_transforms(const nwd::AnimatorTimeline& timeline,
             if (!values.matrices[i])
                 continue;
             auto ids = std::span(targets.instances).subspan(range.first, range.count);
-            // Use range.node, range.model, range.family and range.cloud for identity.
+            // Use range.node, range.model, range.family, range.cloud and range.fbx for identity.
             (void)ids;
             (void)*values.matrices[i];
             (void)values.overrides[i];
@@ -2800,12 +2834,12 @@ void list_materials(const nwd::Scene &scene, nwd::Id block) {
 ```
 
 - `selectors.members` 保留重复、空值、父子路径及旧版私有路径表中的原始编号。`target.member` 指向组内选择项。重叠子树共享实例区间，逐项遍历可能多次访问同一实例。检查 `selectors.issues` 和 `fragments.gaps`，尤其是未绑定的内联形状、缺失分区或未提供转换的原生文件。组的完整性只描述显式选择项。
-- NWF 使用 `saved_materials(project, owner, block)`，启用 `ProjectOptions::index_nwf_paths`。保留目标的 `node` 以区分同一文件的多次引用。可按 `animator_targets` 的约定提供族和点云转换。外观内的材质与资产编号属于保存块，不能用来索引模型表。
+- NWF 使用 `saved_materials(project, owner, block)`，启用 `ProjectOptions::index_nwf_paths`。保留目标的 `node` 以区分同一文件的多次引用。可按 `animator_targets` 的约定提供族、点云和 FBX 转换。外观内的材质与资产编号属于保存块，不能用来索引模型表。
 - 默认操作的范围由 `project_root` 或 `model` 与 `partition_path` 表示，两者都缺失时范围未知。`record.plan(options)` 使用调用方指定的运行时选项。位 0 为零时替换默认外观或全部重置。置位时叠加或清除临时层，若同时置位 1，再恢复颜色和透明度，然后依次处理各组。`overlay()` 提供临时层的漫反射色、透明度和多边形模式输入。`tail_object` 和 `tail_type` 保留原编号和类型。普通材质（54）、Protein 资产（182、185）不能充当默认外观，会按无默认值处理。其他无法判断的尾对象返回 `Base::unknown`。
 - `material_edit_pattern(before, after, after_appearance)` 比较 14 个材质值。可将下一节的两种投影分别与片段对照。颜色修改要求结果的环境色和漫反射色相同。只有禁用顶点色且差异限于颜色或透明度才标记相应通道。数值匹配无法证明某视点曾经启用，也无法恢复运行时的原始外观。
 
 - `selectors.members` retains repeats, nulls, overlapping paths and original IDs from private legacy tables. Each target's `member` indexes that group. Shared ranges can visit the same instance more than once. Inspect `selectors.issues` and `fragments.gaps` for incomplete bindings, unbound inline shapes, missing partitions or native files without conversions. Group completeness covers explicit selectors only.
-- For NWF, enable `ProjectOptions::index_nwf_paths` and call `saved_materials(project, owner, block)`. Keep each target's `node` to distinguish repeated references. Optional family and cloud conversions follow the conventions of `animator_targets`. Material and asset IDs inside a saved appearance refer to the saved block's object graph.
+- For NWF, enable `ProjectOptions::index_nwf_paths` and call `saved_materials(project, owner, block)`. Keep each target's `node` to distinguish repeated references. Optional family, cloud and FBX conversions follow the conventions of `animator_targets`. Material and asset IDs inside a saved appearance refer to the saved block's object graph.
 - The default scope is `project_root` or the pair `model` and `partition_path`. If neither is available the scope is unknown. Pass runtime options to `record.plan(options)`. With bit 0 clear, apply the default appearance or reset all channels. With bit 0 set, apply or clear the temporary layer. If bit 1 is also set, restore color and transparency before processing groups in order. `overlay()` exposes the diffuse, transparency and polygon mode inputs. `tail_object` and `tail_type` retain the saved ID and type. A material (54) or Protein asset (182, 185) leaves the default empty. Unrecognized tails yield `Base::unknown`.
 - `material_edit_pattern(before, after, after_appearance)` compares 14 components. Test both projections in the next section separately. Color edits require equal resulting ambient and diffuse colors. Channel flags require disabled vertex colors and differences confined to color or transparency. Matching values cannot establish which view was active or recover the original runtime appearance.
 
@@ -2840,11 +2874,11 @@ void inspect_view(const nwd::Scene &scene, nwd::Id block, nwd::Id model,
 }
 ```
 
-- `use` 索引 `map.uses`。同一组的祖先和子路径同时命中时，只记录一次操作。`trace.targets` 从 `op.first` 起的 `op.count` 项保留全部命中，分别索引 `map.groups[op.group].fragments.targets`。默认操作没有组。工程查询用 `index.trace(project, node, instance, steps)` 区分引用。族或点云转换用 `trace_converted(group, target, steps)` 查询已匹配的转换行。
+- `use` 索引 `map.uses`。同一组的祖先和子路径同时命中时，只记录一次操作。`trace.targets` 从 `op.first` 起的 `op.count` 项保留全部命中，分别索引 `map.groups[op.group].fragments.targets`。默认操作没有组。工程查询用 `index.trace(project, node, instance, steps)` 区分引用。族、点云或 FBX 转换用 `trace_converted(group, target, steps)` 查询已匹配的转换行。
 - `base`、`reset_color_transparency`、`material` 和 `polygon` 指向 `actions`，缺省为 `none`。完整替换或重置更新基础层，临时层保留到清除为止。临时材质一起写入漫反射和透明度，多边形模式可独立写入。`raw` 保留最后的写入值。`filtered()` 忽略三个分量均为 −1 的颜色、负透明度和 `UINT32_MAX` 多边形模式，不回退到更早的覆盖。临时层存在时请求禁用顶点颜色。
 - `over(base)` 只把临时颜色写入给定材质的环境色与漫反射，并应用临时透明度。调用方需先确定基础材质。检查 `issues` 中的未知范围、未知尾类型和未完整解析的组。结果只描述给定顺序下的路径操作，无法确定实际活动视点、运行时原始外观备份或跨路径的缓存复用。
 
-- `use` indexes `map.uses`. An ancestor and child matching in one group produce one action. The `op.count` entries starting at `op.first` in `trace.targets` retain every match as an index into `map.groups[op.group].fragments.targets`. Defaults have no group. Use `index.trace(project, node, instance, steps)` for a reference occurrence or `trace_converted(group, target, steps)` for an identified family or cloud conversion row.
+- `use` indexes `map.uses`. An ancestor and child matching in one group produce one action. The `op.count` entries starting at `op.first` in `trace.targets` retain every match as an index into `map.groups[op.group].fragments.targets`. Defaults have no group. Use `index.trace(project, node, instance, steps)` for a reference occurrence or `trace_converted(group, target, steps)` for an identified family, cloud or FBX conversion row.
 - `base`, `reset_color_transparency`, `material` and `polygon` index `actions` or hold `none`. Full replacement and reset operate on the base. Temporary entries persist until cleared. Diffuse and transparency are written together, polygon mode independently. `raw` keeps the last writes. `filtered()` skips an all −1 color, negative transparency and polygon mode `UINT32_MAX` without reviving older overrides. An active entry requests disabled vertex color.
 - `over(base)` applies only temporary color to ambient and diffuse, and temporary transparency, to a material you have already resolved. Check `issues` for unknown scopes, unknown tail types and incomplete groups. This path-local trace cannot establish the active view, original runtime backups or cache sharing across paths.
 

@@ -673,17 +673,16 @@ unsigned comparison_axis(std::span<const ConvertedTriangle> rows) {
   return axis;
 }
 } // namespace
-std::vector<FbxConvertedNode>
-match_fbx_partition(const FbxData &fbx, const Model &m, const ModelIndex &index,
-                    Id partition, const MatchMatrix &placement,
-                    double tolerance, const Options &opts) {
+static std::vector<FbxConvertedNode>
+match_partition(const FbxData &fbx, const Model &m, const ModelIndex &index,
+                Id partition, const MatchMatrix &placement, double tolerance,
+                Budget &budget) {
   using detail::require;
   using Status = FbxConvertedFace::Status;
   require(std::isfinite(tolerance) && tolerance >= 0,
           "invalid FBX comparison tolerance");
   check_affine(placement);
   require(path_object(m, partition).type == 32, "expected converted file path");
-  Budget budget{opts.max_objects, opts.max_decoded_chunk};
   auto work = [&](size_t n) {
     require(n <= budget.count, "FBX comparison work limit");
     budget.count -= n;
@@ -841,6 +840,145 @@ match_fbx_partition(const FbxData &fbx, const Model &m, const ModelIndex &index,
       part.matched += face.status == Status::matched;
   }
   return result;
+}
+
+std::vector<FbxConvertedNode>
+match_fbx_partition(const FbxData &fbx, const Model &m, const ModelIndex &index,
+                    Id partition, const MatchMatrix &placement,
+                    double tolerance, const Options &opts) {
+  Budget budget{opts.max_objects, opts.max_decoded_chunk};
+  return match_partition(fbx, m, index, partition, placement, tolerance,
+                         budget);
+}
+
+bool FbxConversion::refers_to(const Project &p, const Scene &s) const noexcept {
+  if (node >= p.nodes.size() || model >= s.models.size())
+    return false;
+  const auto source = p.nodes[node].source;
+  return &p.nodes[node] == occurrence_ && source < p.sources.size() &&
+         source_ && p.sources[source].fbx.get() == source_ &&
+         &s.models[model] == merged_;
+}
+
+FbxConversion fbx_conversion(const Project &p, Id node, const Scene &scene,
+                             Id model, double tolerance_meters,
+                             const Options &options) {
+  using detail::require;
+  using S = FbxConversion::Status;
+  using F = FbxConvertedFace::Status;
+  require(tolerance_meters >= 0 && std::isfinite(tolerance_meters),
+          "invalid FBX tolerance");
+  FbxConversion out;
+  out.node = node;
+  out.model = model;
+  const auto &occ = p.nodes.at(node);
+  const auto &m = scene.models.at(model);
+  if (occ.status != "loaded" || occ.source == none || occ.parent == none ||
+      occ.reference == none || !occ.placement_supported || !scene.products ||
+      m.paths.empty() || m.missing_partition() || m.inline_projection ||
+      !(m.meters_per_unit > 0 && std::isfinite(m.meters_per_unit)))
+    return out;
+  auto &fbx = p.sources.at(occ.source).fbx;
+  const auto &owner = p.sources.at(p.nodes.at(occ.parent).source).nwf;
+  if (!fbx || !owner)
+    return out;
+  const auto &ref = owner->references.at(occ.reference);
+  if (ref.plugin != "LcNwcLoaderPlugin:lcldfbx" || !ref.partition.empty())
+    return out;
+  out.occurrence_ = &occ;
+  out.source_ = fbx.get();
+  out.merged_ = &m;
+  Budget budget{options.max_objects, options.max_decoded_chunk};
+  auto take = [&](size_t count, size_t bytes) {
+    require(count <= budget.count && count <= budget.bytes_left / bytes,
+            "FBX conversion index limit");
+    budget.count -= count;
+    budget.bytes_left -= count * bytes;
+  };
+  take(m.paths.size(), 8 * sizeof(Id));
+  take(m.instances.size(), sizeof(Id));
+  take(scene.models.size(), 128);
+  take(scene.products->chunks.size(), 64);
+  NodeGuidIndex guids(scene);
+  ModelIndex index(m);
+  for (Id path : index.children(0)) {
+    if (path_object(m, path).type != 32)
+      continue;
+    auto g = guids.resolve(model, path);
+    if (!g.guid || *g.guid == std::array<uint8_t, 16>{} ||
+        (*g.guid != ref.source_guid && *g.guid != ref.reference_guid))
+      continue;
+    if (out.file_path != none) {
+      out.file_path = none;
+      out.status = S::ambiguous_file;
+      return out;
+    }
+    out.file_path = path;
+  }
+  if (out.file_path == none) {
+    out.status = S::missing_file;
+    return out;
+  }
+  auto scale = detail::matrix4::identity();
+  scale[0] = scale[5] = scale[10] =
+      fbx_loader_units(fbx->centimeters_per_unit).meters_per_unit;
+  auto mat = detail::matrix4::multiply(occ.to_parent, scale);
+  for (unsigned i = 0; i < 16; ++i)
+    if (i % 4 != 3)
+      mat[i] /= m.meters_per_unit;
+  check_affine(mat);
+  (void)detail::matrix4::inverse(mat);
+  out.to_model = mat;
+  out.nodes = match_partition(*fbx, m, index, out.file_path, mat,
+                              tolerance_meters / m.meters_per_unit, budget);
+  out.status = S::partial;
+  // Structural candidates alone cannot authorize an entire file target.
+  // Preserve zero-area source faces with coincident corners as diagnostics.
+  // Every nonempty merged fragment must be reached by a unique match.
+  std::vector<uint8_t> seen;
+  budget.reserve(seen, m.instances.size());
+  seen.resize(m.instances.size());
+  bool verified = true;
+  size_t groups = 0;
+  for (const auto &part : out.nodes) {
+    out.triangles += part.triangles;
+    out.matched += part.matched;
+    if (!part.children_aligned || part.path == none || part.unsupported ||
+        part.triangles != part.matched)
+      verified = false;
+    for (const auto &face : part.faces) {
+      if (face.status == F::collapsed)
+        ++out.collapsed;
+      else if (face.status == F::matched)
+        seen.at(face.instance) = 1;
+      else
+        verified = false;
+    }
+    if (part.path == none)
+      continue;
+    auto ids = index.instances(part.path);
+    if (!ids.empty())
+      ++groups;
+    for (Id id : ids)
+      if (!seen.at(id))
+        verified = false;
+  }
+  if (!verified || !out.triangles)
+    return out;
+  budget.reserve(out.groups, groups);
+  for (Id id = 0; id < out.nodes.size(); ++id) {
+    auto path = out.nodes[id].path;
+    auto ids = index.instances(path);
+    if (ids.empty())
+      continue;
+    auto &group = out.groups.emplace_back();
+    group.fbx_node = id;
+    group.path = path;
+    budget.reserve(group.instances, ids.size());
+    group.instances.assign(ids.begin(), ids.end());
+  }
+  out.status = S::verified;
+  return out;
 }
 
 std::vector<FbxUvComparison>

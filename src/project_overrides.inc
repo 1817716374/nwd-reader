@@ -610,3 +610,15 @@ ProjectOverrideIndex::converted(const Project &merged, const CloudConversion &c,
         return k.domain == 2 ? hits.front().scan_path : hits.front().path;
       });
 }
+
+ConvertedOverrides
+ProjectOverrideIndex::converted(const Scene &scene, const FbxConversion &c,
+                                SelectionMemberLimits &limits) const {
+  require(bool(impl_), "empty project override index");
+  if (!c.complete() || !c.refers_to(impl_->project, scene))
+    return {};
+  // No FBX-specific PathMap keys are inferred. A key we cannot map
+  // invalidates the projection. Aggregate NWF keys still apply.
+  return impl_->project_file(scene, c.node, c.model, c.file_path, limits,
+                             [](Impl::Key) { return none; });
+}

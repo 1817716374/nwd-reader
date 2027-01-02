@@ -2,6 +2,7 @@
 #include <nwd/rfa_conversion.hpp>
 #include <nwd/cloud_conversion.hpp>
 #include <nwd/search.hpp>
+#include <nwd/fbx.hpp>
 #include <nwd/timeliner.hpp>
 
 namespace nwd {
@@ -18,6 +19,12 @@ struct AnimatorCloud {
   const Project *merged = nullptr;
   const CloudConversion *conversion = nullptr;
 };
+// One static conversion per direct FBX reference. Used for file-wide
+// selections and scope only. Keep the original inputs unchanged.
+struct AnimatorFbx {
+  const Scene *merged = nullptr;
+  const FbxConversion *conversion = nullptr;
+};
 struct AnimatorTrack {
   Id item = none, use = none; // SavedItems and BlockSearchResult::uses
   // Direct type-40 children in file order, even in superseded lists.
@@ -33,6 +40,7 @@ struct AnimatorTarget {
   // When present, model/path/instances belong to this input's merged scene.
   Id family = none, conversion_group = none;
   Id cloud = none, cloud_fragment = none; // AnimatorCloud and conversion row
+  Id fbx = none, fbx_group = none; // AnimatorFbx and FbxConversion::groups
 };
 struct AnimatorGap {
   enum class Reason {
@@ -90,7 +98,8 @@ AnimatorMap animator_targets(const Scene &, Id block,
 AnimatorMap animator_targets(const Project &, Id owner, Id block,
                              const SelectionSearchOptions & = {},
                              std::span<const AnimatorFamily> = {},
-                             std::span<const AnimatorCloud> = {});
+                             std::span<const AnimatorCloud> = {},
+                             std::span<const AnimatorFbx> = {});
 
 struct AnimatorTimeScale {
   double source = 0, target = 0; // positive source, nonnegative target
@@ -190,6 +199,7 @@ struct AnimatorOverlap {
   Id left = none, right = none; // SavedItems track IDs, in scheduled order
   Id left_target = none, right_target = none; // within respective groups
   Id cloud = none;                            // AnimatorCloud input
+  Id fbx = none;                              // AnimatorFbx input
 };
 struct AnimatorOverlapReport {
   std::vector<AnimatorOverlap> overlaps;
@@ -252,6 +262,7 @@ struct AnimatorSpan {
   Id first = 0, count = 0;
   Id begin = 0, size = 0; // subspan of contributors
   Id cloud = none;        // AnimatorCloud input
+  Id fbx = none;          // AnimatorFbx input
 };
 struct AnimatorOverride {
   // Last scheduled writer per channel. Raw temporary values converted

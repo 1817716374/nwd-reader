@@ -49,7 +49,8 @@ TimeLinerTargets timeliner_targets(const Project &, Id owner, Id task_block,
                                    const SelectionSearchOptions & = {},
                                    TimeLinerEventOptions = {},
                                    std::span<const AnimatorFamily> = {},
-                                   std::span<const AnimatorCloud> = {});
+                                   std::span<const AnimatorCloud> = {},
+                                   std::span<const AnimatorFbx> = {});
 
 enum class TimeLinerDefaultCoverage : uint8_t {
   unavailable,
@@ -69,6 +70,7 @@ struct TimeLinerSpan {
   TimeLinerDefaultCoverage model_default{};
   TimeLinerVisibility source_visibility;
   std::optional<ProjectVisibility> project_visibility;
+  Id fbx = none; // AnimatorFbx input
   // Project visibility takes precedence when requested. Unknown state
   // never implies that a write will be applied.
   std::optional<bool> hidden() const noexcept {

@@ -12,7 +12,7 @@ void timeline_visibility(MembershipReader &reader, TimeLinerTargets &result) {
   visibility.resize(result.instances.size());
   std::map<const Model *, std::pair<Id, Id>> seen;
   for (const auto &t : result.scope.targets) {
-    if (!t.count || t.family != none || t.cloud != none)
+    if (!t.count || t.family != none || t.cloud != none || t.fbx != none)
       continue;
     auto &scene = *reader.context.target(t.node);
     auto &m = scene.models.at(t.model);
@@ -51,7 +51,8 @@ void timeline_visibility(MembershipReader &reader, TimeLinerTargets &result) {
 void timeline_project_visibility(MembershipReader &reader,
                                  TimeLinerTargets &result,
                                  std::span<const AnimatorFamily> families,
-                                 std::span<const AnimatorCloud> clouds) {
+                                 std::span<const AnimatorCloud> clouds,
+                                 std::span<const AnimatorFbx> fbxs) {
   std::map<Id, ConvertedOverrides> converted;
   auto &index = reader.project_index();
   auto &runs = result.project_visibility;
@@ -65,7 +66,7 @@ void timeline_project_visibility(MembershipReader &reader,
     require(t.count < none - t.first &&
                 t.first + t.count <= result.instances.size(),
             "TimeLiner project range");
-    if (t.cloud != none || t.family != none) {
+    if (t.cloud != none || t.family != none || t.fbx != none) {
       auto [it, fresh] = converted.try_emplace(t.node);
       if (fresh) {
         auto project = [&](const auto &input) {
@@ -75,7 +76,10 @@ void timeline_project_visibility(MembershipReader &reader,
           return index.converted(*input.merged, *input.conversion,
                                  reader.limits);
         };
-        if (t.cloud != none) {
+        if (t.fbx != none) {
+          require(t.fbx < fbxs.size(), "TimeLiner FBX input");
+          it->second = project(fbxs[t.fbx]);
+        } else if (t.cloud != none) {
           require(t.cloud < clouds.size(), "TimeLiner cloud input");
           it->second = project(clouds[t.cloud]);
         } else {
@@ -118,7 +122,8 @@ TimeLinerTargets timeline_targets(detail::SavedPathContext context, Id block,
                                   const SelectionSearchOptions &options,
                                   TimeLinerEventOptions events,
                                   std::span<const AnimatorFamily> families,
-                                  std::span<const AnimatorCloud> clouds) {
+                                  std::span<const AnimatorCloud> clouds,
+                                  std::span<const AnimatorFbx> fbxs) {
   MembershipReader reader(context, options.limits);
   reader.search = &options;
   TimeLinerTargets result;
@@ -126,7 +131,7 @@ TimeLinerTargets timeline_targets(detail::SavedPathContext context, Id block,
   auto &membership = result.membership;
   auto &timeline = membership.timeline;
   const auto &saved = std::get<SavedItems>(reader.data.blocks.at(block).value);
-  AnimatorReader expansion(reader, families, clouds);
+  AnimatorReader expansion(reader, families, clouds, fbxs);
   auto &map = expansion.out;
   result.owner = map.owner = context.owner;
   result.block = map.block = block;
@@ -165,7 +170,7 @@ TimeLinerTargets timeline_targets(detail::SavedPathContext context, Id block,
                 (options.project_overrides && !context.project)))
     timeline_visibility(reader, result);
   if (ready && options.project_overrides && context.project)
-    timeline_project_visibility(reader, result, families, clouds);
+    timeline_project_visibility(reader, result, families, clouds, fbxs);
   result.stats = std::move(reader.stats);
   return result;
 }
@@ -173,13 +178,14 @@ TimeLinerTargets timeline_targets(detail::SavedPathContext context, Id block,
 TimeLinerTargets timeliner_targets(const Scene &scene, Id block,
                                    const SelectionSearchOptions &options,
                                    TimeLinerEventOptions events) {
-  return timeline_targets({&scene}, block, options, events, {}, {});
+  return timeline_targets({&scene}, block, options, events, {}, {}, {});
 }
 TimeLinerTargets timeliner_targets(const Project &project, Id owner, Id block,
                                    const SelectionSearchOptions &options,
                                    TimeLinerEventOptions events,
                                    std::span<const AnimatorFamily> families,
-                                   std::span<const AnimatorCloud> clouds) {
+                                   std::span<const AnimatorCloud> clouds,
+                                   std::span<const AnimatorFbx> fbxs) {
   return timeline_targets({nullptr, &project, owner}, block, options, events,
-                          families, clouds);
+                          families, clouds, fbxs);
 }

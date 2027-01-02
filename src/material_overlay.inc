@@ -68,17 +68,21 @@ SavedMaterialIndex::SavedMaterialIndex(const SavedMaterialMap &map,
                     v.count <= map.instances.size() - v.first &&
                     v.model != none && v.path != none &&
                     (v.node == none) == (map.owner == none) &&
-                    (v.family == none || v.cloud == none) &&
+                    ((v.family != none) + (v.cloud != none) + (v.fbx != none) <=
+                     1) &&
+                    (v.fbx == none) == (v.fbx_group == none) &&
                     (v.family == none) == (v.conversion_group == none) &&
                     (v.cloud == none) == (v.cloud_fragment == none),
                 "material target");
         if (!v.count)
           continue;
         material_row(limits, rows_.size());
-        rows_.push_back(
-            {{id, v.node, v.model, v.path, v.family, v.cloud,
-              v.family != none ? v.conversion_group : v.cloud_fragment},
-             {g, t}});
+        rows_.push_back({{id, v.node, v.model, v.path, v.family, v.cloud,
+                          v.family != none ? v.conversion_group
+                          : v.fbx != none  ? v.fbx_group
+                                           : v.cloud_fragment,
+                          v.fbx},
+                         {g, t}});
       }
     }
   }
@@ -125,10 +129,13 @@ SavedMaterialIndex::trace_converted(Id group, Id target,
   auto &targets = map_->groups[group].fragments.targets;
   require(target < targets.size(), "material conversion target");
   auto &v = targets[target];
-  require(v.count && (v.family != none || v.cloud != none),
+  require(v.count && (v.family != none || v.cloud != none || v.fbx != none),
           "expected converted material target");
   return resolve({none, v.node, v.model, v.path, v.family, v.cloud,
-                  v.family != none ? v.conversion_group : v.cloud_fragment},
+                  v.family != none ? v.conversion_group
+                  : v.fbx != none  ? v.fbx_group
+                                   : v.cloud_fragment,
+                  v.fbx},
                  nullptr, steps, limits);
 }
 SavedMaterialTrace

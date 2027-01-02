@@ -49,6 +49,7 @@ struct SavedMaterialTrace {
 class SavedMaterialIndex {
   struct Key {
     Id record, node, model, path, family, cloud, row;
+    Id fbx = none;
     auto operator<=>(const Key &) const = default;
   };
   struct Match {
@@ -80,8 +81,8 @@ public:
   SavedMaterialTrace trace(const Project &, Id node, Id instance,
                            std::span<const SavedMaterialStep>,
                            SelectionMemberLimits = {}) const;
-  // Identify a converted family group or cloud fragment by a target in the
-  // same map. Only exact conversion rows share identity across groups.
+  // Identify a converted family group, FBX group or cloud fragment by a target
+  // in the same map. Only exact conversion rows share identity across groups.
   SavedMaterialTrace trace_converted(Id group, Id target,
                                      std::span<const SavedMaterialStep>,
                                      SelectionMemberLimits = {}) const;

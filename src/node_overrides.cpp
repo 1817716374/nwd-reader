@@ -1,5 +1,6 @@
 #include "internal.hpp"
 #include <nwd/project_overrides.hpp>
+#include <nwd/fbx.hpp>
 #include <nwd/cloud_conversion.hpp>
 #include <nwd/rfa_conversion.hpp>
 #include <tuple>

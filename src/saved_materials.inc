@@ -3,7 +3,8 @@ namespace {
 SavedMaterialMap material_map(detail::SavedPathContext context, Id block,
                               SelectionMemberLimits limits,
                               std::span<const AnimatorFamily> families,
-                              std::span<const AnimatorCloud> clouds) {
+                              std::span<const AnimatorCloud> clouds,
+                              std::span<const AnimatorFbx> fbxs) {
   MembershipReader reader(context, limits);
   auto &data = reader.data;
   require(block < data.blocks.size(), "saved material block ID");
@@ -12,7 +13,7 @@ SavedMaterialMap material_map(detail::SavedPathContext context, Id block,
   require(saved && b.status == ProductStatus::decoded &&
               saved->items.size() < none,
           "expected decoded saved items");
-  AnimatorReader expansion(reader, families, clouds);
+  AnimatorReader expansion(reader, families, clouds, fbxs);
   SavedMaterialMap out;
   out.owner = expansion.out.owner = context.owner;
   out.block = expansion.out.block = block;
@@ -180,13 +181,15 @@ SavedMaterialMap material_map(detail::SavedPathContext context, Id block,
 } // namespace
 SavedMaterialMap saved_materials(const Scene &scene, Id block,
                                  SelectionMemberLimits limits) {
-  return material_map({&scene}, block, limits, {}, {});
+  return material_map({&scene}, block, limits, {}, {}, {});
 }
 SavedMaterialMap saved_materials(const Project &p, Id owner, Id block,
                                  SelectionMemberLimits limits,
                                  std::span<const AnimatorFamily> families,
-                                 std::span<const AnimatorCloud> clouds) {
-  return material_map({nullptr, &p, owner}, block, limits, families, clouds);
+                                 std::span<const AnimatorCloud> clouds,
+                                 std::span<const AnimatorFbx> fbxs) {
+  return material_map({nullptr, &p, owner}, block, limits, families, clouds,
+                      fbxs);
 }
 SavedMaterialPlan SavedMaterialRecord::plan(uint32_t options) const noexcept {
   using Base = SavedMaterialPlan::Base;

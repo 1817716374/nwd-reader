@@ -275,6 +275,45 @@ match_fbx_partition(const FbxData &, const Model &, const ModelIndex &,
                     const std::array<double, 16> &fbx_world_to_model,
                     double tolerance, const Options & = {});
 
+// A direct NWF reference compared with a separately loaded merged scene.
+// The node table is also the input to compare_fbx_uvs. "complete" covers
+// converted triangle occurrences only, not deformation, materials or UVs.
+struct FbxConversion {
+  enum class Status {
+    unavailable,
+    missing_file,
+    ambiguous_file,
+    partial,
+    verified
+  };
+  Status status = Status::unavailable;
+  Id node = none, model = none, file_path = none;
+  std::array<double, 16> to_model{}; // FBX world to merged model units
+  std::vector<FbxConvertedNode> nodes;
+  struct Group {
+    Id fbx_node = none, path = none; // source occurrence, merged path
+    std::vector<Id> instances;       // direct fragments, in ModelIndex order
+  };
+  std::vector<Group> groups; // nonempty, verified conversion only
+  uint64_t triangles = 0, matched = 0, collapsed = 0;
+  bool complete() const noexcept { return status == Status::verified; }
+  // Retain both inputs unchanged while using the conversion for queries.
+  bool refers_to(const Project &, const Scene &) const noexcept;
+
+private:
+  const ProjectNode *occurrence_ = nullptr;
+  const FbxData *source_ = nullptr;
+  const Model *merged_ = nullptr;
+  friend FbxConversion fbx_conversion(const Project &, Id, const Scene &, Id,
+                                      double, const Options &);
+};
+// Uses the direct owner's coordinate frame and the merged model's units.
+// Tolerance is in metres. A changed placement must pass the same oriented
+// face comparison. For other frames use match_fbx_partition explicitly.
+FbxConversion fbx_conversion(const Project &, Id node, const Scene &merged,
+                             Id model, double tolerance_meters = 1e-6,
+                             const Options & = {});
+
 // Compare complete converted triangle occurrences with native UV layers.
 // Passes count simulated encode/decode cycles, never a file save history.
 struct FbxUvCandidate {

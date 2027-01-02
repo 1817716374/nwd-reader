@@ -33,6 +33,7 @@ struct ProjectVisibility {
 };
 struct RfaConversion;
 struct CloudConversion;
+struct FbxConversion;
 struct ConvertedOverridePath {
   Id path = none; // merged model path, including the file partition
   ProjectOverrideResult state;
@@ -65,12 +66,14 @@ public:
   // Input indexes Project::product_bindings. Inspect a native cloud or
   // RFA target in its direct NWF owner. No converted base byte is assumed.
   ProjectOverrideResult native_layer(Id binding) const;
-  // Pass the unchanged inputs used for rfa_conversion or cloud_conversion.
+  // Pass the unchanged inputs used for the corresponding conversion.
   // Evaluate the NWF layer on original bytes from that conversion only.
   // The merged document's own overrides, parent root and siblings are ignored.
   ConvertedOverrides converted(const Scene &, const RfaConversion &,
                                SelectionMemberLimits &) const;
   ConvertedOverrides converted(const Project &, const CloudConversion &,
+                               SelectionMemberLimits &) const;
+  ConvertedOverrides converted(const Scene &, const FbxConversion &,
                                SelectionMemberLimits &) const;
   // Inspect the full saved chain, including aggregate NWF roots. The batch
   // form returns one row per Model::paths entry in parent-first order and
