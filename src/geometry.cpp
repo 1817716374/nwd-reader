@@ -1,5 +1,7 @@
 #include "internal.hpp"
 #include "geometry_stream.hpp"
+#include "nwd/geometry_store.hpp"
+#include <zlib.h>
 #include <type_traits>
 namespace nwd::detail {
 template <class T = int32_t>
@@ -420,7 +422,11 @@ static Geometry geometry_record(std::span<const uint8_t> data,
   if (g.type == 181) {
     auto e = std::make_shared<ExternalGeometry>();
     read_external_header(r, *e);
-    auto payload = r.raw(r.data.size() - r.pos);
+    auto payload = r.data.subspan(r.pos);
+    if (context && context->schemas) {
+      read_external_body(r, *e, *context->schemas, context->version);
+      r.exact();
+    }
     e->unparsed_payload.assign(payload.begin(), payload.end());
     g.external = std::move(e);
     return g;
@@ -620,11 +626,17 @@ std::vector<uint32_t> triangle_indices(const Geometry &g) {
 }
 } // namespace nwd
 namespace nwd::detail {
-void read_geometry(Model &model, std::span<const uint8_t> file, const Chunk &c,
-                   const Options &o, const GeometryStreamContext *context,
-                   uint32_t wire_version, bool use_shared_nodes) {
+namespace {
+struct PageIndex {
+  uint32_t width = 0;
+  std::vector<GeometryBlock> blocks;
+  std::vector<uint64_t> offsets;
+  bool fixed = false;
+};
+PageIndex geometry_index(std::span<const uint8_t> file, const Chunk &c,
+                         const Options &o) {
   require(c.flags == 1, "unsupported geometry chunk encoding");
-  require(c.prefix_bytes && c.index_bytes &&
+  require(c.prefix_bytes && c.prefix_bytes < c.size && c.index_bytes &&
               c.index_bytes < c.size - c.prefix_bytes,
           "geometry requires block index");
   auto index = inflate_one(
@@ -634,51 +646,89 @@ void read_geometry(Model &model, std::span<const uint8_t> file, const Chunk &c,
           "geometry index stream length mismatch");
   Cursor r(index.bytes, "geometry block index");
   uint32_t count = r.u32(), nb = r.u32();
-  require(count <= o.max_objects && nb <= 10000000,
+  require(count < none && count <= o.max_objects && nb <= 10000000,
           "geometry index resource limit");
   require(uint64_t(count) + nb <= (r.data.size() - r.pos) / 4,
           "geometry index table truncated");
-  std::vector<uint32_t> block_sizes(nb), record_sizes(count);
-  uint64_t compressed = 0, decoded = 0;
-  for (auto &n : block_sizes) {
-    n = r.u32();
-    compressed += n;
+  PageIndex out;
+  if (c.prefix_bytes == 4)
+    out.width = Cursor(file.subspan(c.offset, 4)).u32();
+  out.blocks.resize(nb);
+  uint64_t pos = c.offset + c.prefix_bytes;
+  for (auto &block : out.blocks) {
+    block.file_offset = pos;
+    block.compressed_size = r.u32();
+    require(block.compressed_size, "empty geometry block");
+    pos += block.compressed_size;
   }
-  for (auto &n : record_sizes) {
-    n = r.u32();
-    decoded += n;
+  require(pos == c.offset + c.size - c.index_bytes,
+          "geometry block table size mismatch");
+  out.offsets.reserve(size_t(count) + 1);
+  out.offsets.push_back(0);
+  for (Id i = 0; i < count; ++i) {
+    auto size = r.u32();
+    require(size, "empty geometry record");
+    out.offsets.push_back(out.offsets.back() + size);
   }
   r.exact();
-  require(compressed + c.prefix_bytes + c.index_bytes == c.size,
-          "geometry block table size mismatch");
+  auto decoded = out.offsets.back();
   require(decoded <= o.max_decoded_chunk, "geometry output resource limit");
-  std::vector<uint64_t> offsets(nb + 1);
-  offsets[0] = c.offset + c.prefix_bytes;
-  for (size_t i = 0; i < nb; ++i)
-    offsets[i + 1] = offsets[i] + block_sizes[i];
-  std::vector<Bytes> blocks(nb);
-  parallel_for(nb, o.threads, [&](size_t i) {
-    auto x = inflate_one(file.subspan(offsets[i], block_sizes[i]),
-                         o.max_decoded_chunk);
-    require(x.consumed == block_sizes[i], "geometry block compressed boundary");
-    blocks[i] = std::move(x.bytes);
-  });
+  out.fixed = out.width && (decoded + out.width - 1) / out.width == nb;
+  if (out.fixed)
+    for (auto &block : out.blocks) {
+      block.decoded_size =
+          static_cast<uint32_t>(std::min<uint64_t>(decoded, out.width));
+      decoded -= block.decoded_size;
+    }
+  return out;
+}
+
+void inflate_block(std::span<const uint8_t> file, const GeometryBlock &b,
+                   uint8_t *dst) {
+  uLong source = b.compressed_size;
+  uLongf size = b.decoded_size;
+  int rc = uncompress2(dst, &size, file.data() + b.file_offset, &source);
+  require(rc == Z_OK && source == b.compressed_size && size == b.decoded_size,
+          "geometry compressed or decoded block boundary mismatch");
+}
+Bytes inflate_pages(std::span<const uint8_t> file, const PageIndex &index,
+                    unsigned threads) {
+  const auto decoded = index.offsets.back();
   Bytes bytes;
-  bytes.reserve(static_cast<size_t>(decoded));
-  for (auto &b : blocks) {
-    bytes.insert(bytes.end(), b.begin(), b.end());
-    Bytes().swap(b);
+  if (index.fixed) {
+    bytes.resize(decoded);
+    parallel_for(index.blocks.size(), threads, [&](size_t i) {
+      inflate_block(file, index.blocks[i], bytes.data() + i * index.width);
+    });
+  } else {
+    // Nonstandard prefixes cannot predict offsets. Bound the aggregate
+    // output even if the index understates the decoded stream length.
+    bytes.reserve(decoded);
+    for (auto &b : index.blocks) {
+      auto x = inflate_one(file.subspan(b.file_offset, b.compressed_size),
+                           decoded - bytes.size());
+      require(x.consumed == b.compressed_size,
+              "geometry block compressed boundary");
+      bytes.insert(bytes.end(), x.bytes.begin(), x.bytes.end());
+    }
+    require(bytes.size() == decoded, "geometry decoded size mismatch");
   }
-  require(bytes.size() == decoded, "geometry decoded size mismatch");
-  std::vector<size_t> record_offsets(count + 1);
-  for (size_t i = 0; i < count; ++i)
-    record_offsets[i + 1] = record_offsets[i] + record_sizes[i];
+  return bytes;
+}
+} // namespace
+void read_geometry(Model &model, std::span<const uint8_t> file, const Chunk &c,
+                   const Options &o, const GeometryStreamContext *context,
+                   uint32_t wire_version, bool use_shared_nodes) {
+  auto index = geometry_index(file, c, o);
+  auto bytes = inflate_pages(file, index, o.threads);
+  const auto &record_offsets = index.offsets;
+  const auto count = record_offsets.size() - 1;
   model.geometries.resize(count);
   auto parse = [&](unsigned bits, bool raw = false) {
     parallel_for(count, o.threads, [&](size_t i) {
       try {
-        auto data =
-            std::span(bytes).subspan(record_offsets[i], record_sizes[i]);
+        auto data = std::span(bytes).subspan(
+            record_offsets[i], record_offsets[i + 1] - record_offsets[i]);
         const auto limit = std::min<uint64_t>(
             o.max_objects, o.max_decoded_chunk / (3 * sizeof(float)));
         model.geometries[i] =
@@ -722,3 +772,168 @@ void read_geometry(Model &model, std::span<const uint8_t> file, const Chunk &c,
   }
 }
 } // namespace nwd::detail
+
+namespace nwd {
+struct GeometryStore::Impl {
+  Document source;
+  size_t chunk;
+  std::span<const uint8_t> file;
+  detail::PageIndex index;
+  std::vector<SchemaDefinition> schemas;
+  detail::GeometryStreamContext context;
+
+  Impl(const Document &doc, size_t slot) : source(doc), chunk(slot) {
+    using namespace detail;
+    require(slot < doc.chunks().size(),
+            "geometry chunk index outside directory");
+    const auto &c = doc.chunks()[slot];
+    constexpr std::string_view suffix = "LcOpNwdGeometry";
+    require(c.name == suffix || c.name.ends_with("\\LcOpNwdGeometry"),
+            "expected a geometry chunk");
+    bool mesh = false;
+    file = mapped(doc, mesh);
+    index = geometry_index(file, c, doc.options());
+    require(index.fixed, "geometry block size unavailable for random access");
+    const auto prefix = c.name.substr(0, c.name.size() - suffix.size());
+    const auto compression = prefix + "LcOpNwdGeometryCompress";
+    const auto legacy = prefix + "LcOpNwdSharedNodes";
+    const auto shared = prefix + "LcOpSharedNodes";
+    context.version = doc.version();
+    context.paged = true;
+    context.geometry_record_count = static_cast<Id>(index.offsets.size() - 1);
+    bool have_settings = false, have_schemas = false;
+    for (size_t i = 0; i < doc.chunks().size(); ++i) {
+      const auto &name = doc.chunks()[i].name;
+      if (name == compression) {
+        require(!have_settings, "duplicate model geometry compression block");
+        auto data = doc.read_product_payload(i);
+        Cursor fields(data, name);
+        context.compression = read_geometry_compression(fields, doc.version());
+        fields.exact();
+        have_settings = true;
+      } else if (name == legacy || (doc.version() >= 452 &&
+                                    doc.version() <= 455 && name == shared)) {
+        require(!context.use_shared_nodes, "duplicate shared-nodes chunk");
+        context.use_shared_nodes = true;
+      } else if (name == "LcOpCommonSchemas") {
+        require(!have_schemas, "duplicate common schema table");
+        schemas = decode_schemas(doc.read_chunk(i), doc.version());
+        have_schemas = true;
+      }
+    }
+    context.schemas = schemas;
+    if (mesh)
+      context.compression.flags = 0x01 | 0x10 | 0x20;
+  }
+};
+GeometryStore::GeometryStore(const Document &doc, size_t slot)
+    : impl_(std::make_shared<Impl>(doc, slot)) {}
+size_t GeometryStore::chunk_index() const noexcept { return impl_->chunk; }
+uint32_t GeometryStore::size() const noexcept {
+  return static_cast<uint32_t>(impl_->index.offsets.size() - 1);
+}
+uint32_t GeometryStore::block_size() const noexcept {
+  return impl_->index.width;
+}
+std::span<const GeometryBlock> GeometryStore::blocks() const noexcept {
+  return impl_->index.blocks;
+}
+std::span<const SchemaDefinition> GeometryStore::schemas() const noexcept {
+  return impl_->schemas;
+}
+GeometryLocation GeometryStore::locate(Id id) const {
+  detail::require(id < size(), "geometry ID outside index");
+  const auto &index = impl_->index;
+  auto start = index.offsets[id], end = index.offsets[id + 1];
+  auto first = static_cast<Id>(start / index.width);
+  return {start, static_cast<uint32_t>(end - start), first,
+          static_cast<Id>((end - 1) / index.width + 1 - first)};
+}
+
+namespace {
+struct SelectedPages {
+  detail::Bytes bytes;
+  std::vector<size_t> offsets;
+  uint32_t count = 0;
+};
+// In sorted ID order every record occupies contiguous bytes in the
+// compacted output, including records spanning multiple deflate streams.
+SelectedPages select_pages(const GeometryStore &store, std::span<const Id> ids,
+                           std::span<const uint8_t> file, unsigned threads) {
+  SelectedPages out;
+  std::vector<Id> blocks;
+  size_t total = 0;
+  out.offsets.reserve(ids.size());
+  for (auto id : ids) {
+    const auto loc = store.locate(id);
+    Id first = loc.first_block;
+    const bool shared = !blocks.empty() && blocks.back() == first;
+    const auto base =
+        shared ? total - store.blocks()[first].decoded_size : total;
+    out.offsets.push_back(base + loc.decoded_offset % store.block_size());
+    for (Id j = first + shared; j < first + loc.block_count; ++j) {
+      blocks.push_back(j);
+      total += store.blocks()[j].decoded_size;
+    }
+  }
+  out.count = static_cast<Id>(blocks.size());
+  out.bytes.resize(total);
+  detail::parallel_for(blocks.size(), threads, [&](size_t i) {
+    detail::inflate_block(file, store.blocks()[blocks[i]],
+                          out.bytes.data() + i * store.block_size());
+  });
+  return out;
+}
+} // namespace
+
+std::vector<uint8_t> GeometryStore::read_raw(Id id) const {
+  auto page = select_pages(*this, std::span(&id, 1), impl_->file,
+                           impl_->source.options().threads);
+  auto start = page.bytes.begin() + page.offsets.front();
+  return {start, start + locate(id).size};
+}
+
+GeometryBatch GeometryStore::read(std::span<const Id> ids) const {
+  using namespace detail;
+  const auto &o = impl_->source.options();
+  require(ids.size() <= o.max_objects && ids.size() < none,
+          "geometry request size limit");
+  GeometryBatch result;
+  if (ids.empty())
+    return result;
+  result.ids.assign(ids.begin(), ids.end());
+  auto &keys = result.ids;
+  const bool sorted = std::is_sorted(keys.begin(), keys.end());
+  if (!sorted)
+    std::sort(keys.begin(), keys.end());
+  keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  require(keys.back() < size(), "geometry ID outside index");
+  result.slots.reserve(ids.size());
+  Id slot = 0;
+  for (Id id : ids) {
+    if (sorted)
+      slot += keys[slot] != id;
+    else
+      slot = static_cast<Id>(std::lower_bound(keys.begin(), keys.end(), id) -
+                             keys.begin());
+    result.slots.push_back(slot);
+  }
+  auto pages = select_pages(*this, keys, impl_->file, o.threads);
+  result.blocks_read = pages.count;
+  result.bytes_inflated = pages.bytes.size();
+  result.records.resize(keys.size());
+  const auto limit = std::min<uint64_t>(o.max_objects, o.max_decoded_chunk /
+                                                           (3 * sizeof(float)));
+  parallel_for(keys.size(), o.threads, [&](size_t i) {
+    try {
+      auto record = std::span(pages.bytes)
+                        .subspan(pages.offsets[i], locate(keys[i]).size);
+      result.records[i] =
+          contextual_record(record, impl_->context, o.normal_bits, limit, &o);
+    } catch (const Error &e) {
+      throw Error("record " + std::to_string(keys[i] + 1) + ": " + e.what());
+    }
+  });
+  return result;
+}
+} // namespace nwd

@@ -5542,6 +5542,7 @@ struct PlotMeasureSpace {
 };
 PlotMeasureSpace plot_measure_space(const ObjectGraph &, Id representation);
 class Document {
+  friend class GeometryStore;
   Document() = default;
   struct Impl;
   std::shared_ptr<Impl> impl_;

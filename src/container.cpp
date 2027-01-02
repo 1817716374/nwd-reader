@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "nwd/geometry_store.hpp"
 #include "fragment_bounds.hpp"
 #include "geometry_stream.hpp"
 #include "blowfish.hpp"
@@ -62,10 +63,16 @@ std::vector<Bytes> chunk_blocks(std::span<const uint8_t> file, const Chunk &c,
                            static_cast<size_t>(c.size - c.prefix_bytes));
   std::vector<Bytes> blocks;
   uint64_t total = 0;
+  // The remaining input can include thousands of small streams. Retained
+  // block capacities must not scale with the entire remaining chunk.
+  size_t hint = c.index_bytes
+                    ? 65536
+                    : std::clamp<size_t>(data.size() * 4, 65536, 64 << 20);
   while (!data.empty()) {
-    auto x = inflate_one(
-        data, o.max_decoded_chunk - total,
-        std::max<size_t>(65536, std::min<size_t>(data.size() * 4, 64 << 20)));
+    auto x = inflate_one(data, o.max_decoded_chunk - total, hint);
+    hint = std::clamp<size_t>(x.bytes.size(), 256, 1 << 20);
+    if (x.bytes.capacity() > 2 * x.bytes.size())
+      Bytes(x.bytes).swap(x.bytes);
     total += x.bytes.size();
     require(x.consumed != 0, "empty compressed stream");
     data = data.subspan(x.consumed);
@@ -538,6 +545,10 @@ std::vector<uint8_t> Document::read_product_payload(size_t index) const {
               out.begin() + j * uint64_t(segment_size));
   });
   return out;
+}
+std::span<const uint8_t> GeometryStore::mapped(const Document &doc, bool &mesh) {
+  mesh = doc.impl_->lizlib_mesh;
+  return doc.impl_->file;
 }
 Scene Document::read_scene() const { return read_scene_impl({}); }
 Scene Document::read_scene_sheet(std::string_view id) const {

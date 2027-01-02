@@ -3046,6 +3046,27 @@ Use `world_matrix()` alone for a world matrix. For intermediate spaces, build on
 
 `fragment_display` decodes primitive types, force-render, hide-render, ignore-clip (version 78 onward), the modification mask and unassigned bits from `instance.bits`. `passes_primitive_filter` checks the hide bit and enabled primitive types only. The force-render bit is reported independently. Visibility also depends on the hierarchy, view and overrides.
 
+#### 按编号读取几何 / Reading geometry by ID
+
+```cpp
+#include <nwd/geometry_store.hpp>
+
+nwd::GeometryBatch sample_pages(const nwd::Document &doc, size_t chunk) {
+    nwd::GeometryStore store(doc, chunk);
+    if (!store.size()) return {};
+    const nwd::Id ids[] = {store.size() - 1, 0, 0};
+    return store.read(ids);
+}
+```
+
+从 `doc.chunks()` 选择目标模型的 `LcOpNwdGeometry` 目录下标。编号从零开始，作用域限于这个几何表。每批只解压涉及的块，每个编号只解析一次。第 i 次请求对应 `batch.records[batch.slots[i]]`。用 `locate(id)` 查询解压后的偏移和跨块范围，用 `blocks()` 查询压缩数据的文件位置，用 `read_raw(id)` 提取含填充的原始记录。外部几何的属性定义可从 `schemas()` 取得。
+
+Select the model’s `LcOpNwdGeometry` directory index from `doc.chunks()`. IDs are zero-based and local to that store. Each batch inflates only the required blocks and decodes each distinct ID once. Request i maps to `batch.records[batch.slots[i]]`. Use `locate(id)` for the decoded offset and block range, `blocks()` for compressed file positions, `read_raw(id)` for the record including padding, and `schemas()` for external geometry property definitions.
+
+按需读取要求索引和固定块大小一致。仍按整个几何流检查 `max_decoded_chunk`，仅检查所选数据块的完整性。共享样式和外部引用保留原编号。需要完整模型关联时使用 `read_scene()` 或 `load_project()`。
+
+Random access requires an index consistent with fixed-size blocks. The entire decoded geometry stream must fit `max_decoded_chunk`. Only selected data blocks are checked for integrity. Shared styles and external references retain their source identities. Use `read_scene()` or `load_project()` for model-level links.
+
 #### 片段透明度 / Fragment transparency
 
 ```cpp
