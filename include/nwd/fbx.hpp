@@ -295,6 +295,22 @@ struct FbxConversion {
     std::vector<Id> instances;       // direct fragments, in ModelIndex order
   };
   std::vector<Group> groups; // nonempty, verified conversion only
+  // Rows for this occurrence's global NWF PathMap, sorted by link.
+  // A resolved path is local to the merged model. Missing keys and
+  // failed evidence never fall back to a different sibling or source.
+  struct Link {
+    enum class Status {
+      unresolved_parent,
+      unsupported,
+      mismatch,
+      ambiguous,
+      resolved
+    };
+    Id link = none, path = none, fbx_node = none;
+    Status status = Status::unresolved_parent;
+  };
+  std::vector<Link> links;
+  const Link *find_link(Id link) const noexcept;
   uint64_t triangles = 0, matched = 0, collapsed = 0;
   bool complete() const noexcept { return status == Status::verified; }
   // Retain both inputs unchanged while using the conversion for queries.
@@ -313,6 +329,12 @@ private:
 FbxConversion fbx_conversion(const Project &, Id node, const Scene &merged,
                              Id model, double tolerance_meters = 1e-6,
                              const Options & = {});
+
+// One conversion per direct occurrence. Keep both inputs unchanged.
+struct AnimatorFbx {
+  const Scene *merged = nullptr;
+  const FbxConversion *conversion = nullptr;
+};
 
 // Compare complete converted triangle occurrences with native UV layers.
 // Passes count simulated encode/decode cycles, never a file save history.

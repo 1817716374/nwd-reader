@@ -1,4 +1,5 @@
 #include "internal.hpp"
+#include "fbx_bindings.hpp"
 #include <nwd/project_overrides.hpp>
 #include <nwd/fbx.hpp>
 #include <nwd/cloud_conversion.hpp>

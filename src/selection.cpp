@@ -1,4 +1,5 @@
 #include "saved_binding.hpp"
+#include "fbx_bindings.hpp"
 #include "zone_match.hpp"
 #include "inline_instances.hpp"
 #include <set>
@@ -197,6 +198,31 @@ struct MembershipReader {
     record(out.issues.size());
     out.issues.push_back({kind, source, target, member, status});
   }
+  std::span<const AnimatorFbx> fbxs;
+  detail::FbxBindings fbx_links;
+  std::map<Id, ConvertedOverrides> fbx_state;
+  void conversions(std::span<const AnimatorFbx> inputs) {
+    if (inputs.empty())
+      return;
+    require(context.project && context.owner != none,
+            "expected project FBX owner");
+    fbxs = inputs;
+    fbx_links.add(*context.project, inputs, limits.max_work, context.owner);
+  }
+  const AnimatorFbx *converted_fbx(Id node) const {
+    auto i = fbx_links.input(node);
+    return i != none && fbxs[i].conversion->complete() ? &fbxs[i] : nullptr;
+  }
+  const ConvertedOverrides &fbx_overrides(Id node) {
+    auto [it, fresh] = fbx_state.try_emplace(node);
+    if (fresh) {
+      auto input = converted_fbx(node);
+      require(input, "expected converted FBX");
+      it->second =
+          project_index().converted(*input->merged, *input->conversion, limits);
+    }
+    return it->second;
+  }
   void append(SelectionMembership &out, const SavedItems &saved,
               SavedItemLocation source, Id target, Kind kind, Id slot, Id link,
               bool clash = false) {
@@ -232,8 +258,24 @@ struct MembershipReader {
       }
     }
     auto b = context.bind(source.block, saved, link, &m.binding);
-    if (b.status == ProductBindingStatus::unresolved)
+    if (b.status == ProductBindingStatus::unresolved) {
+      if (kind == Kind::path && m.binding != none &&
+          context.project->saved_path_bindings.at(m.binding).status ==
+              ProductBindingStatus::unresolved &&
+          !saved.embedded_path_map() && active_namespace(source, saved)) {
+        if (const auto *hit = fbx_links.find(context.owner, link)) {
+          m.status = Status::converted_fbx;
+          m.fbx = hit->input;
+          m.node = hit->node;
+          m.model = hit->model;
+          m.path = hit->path;
+          m.object =
+              path_reference(fbxs[m.fbx].merged->models.at(m.model), m.path);
+          return;
+        }
+      }
       return missing();
+    }
     if (b.status == ProductBindingStatus::empty) {
       m.status = Status::empty;
       return;
@@ -272,7 +314,8 @@ struct MembershipReader {
   const ProjectOverrideIndex &project_index() {
     require(context.project && search, "project override context");
     if (!project_state)
-      project_state.emplace(*context.project, search->max_override_records);
+      project_state.emplace(*context.project, fbxs,
+                            search->max_override_records);
     return *project_state;
   }
   // Reuse evaluated searches in nested folders and task locators. A member
@@ -343,6 +386,9 @@ struct MembershipReader {
         if (inside[i] && !has_child[i] && nodes[i].model == none) {
           if (external && i != context.owner)
             external->push_back(i);
+          else if (auto f = converted_fbx(i); all && f)
+            roots[{i, f->conversion->model}].push_back(
+                f->conversion->file_path);
           else
             issue(out, Issue::search_scope, source);
         }
@@ -729,7 +775,7 @@ struct MembershipReader {
         return issue(out, Issue::search_scope, source);
       if (m.status == Status::project_root)
         all = true;
-      if (m.status == Status::resolved)
+      if (m.status == Status::resolved || m.status == Status::converted_fbx)
         roots[{m.node, m.model}].push_back(m.path);
     }
     if (all || !property_parts.empty())
@@ -744,7 +790,8 @@ struct MembershipReader {
     }
     for (auto &[where, selected] : roots) {
       const auto [node, model] = where;
-      auto scene = context.target(node);
+      auto input = converted_fbx(node);
+      auto scene = input ? input->merged : context.target(node);
       if (!scene || model >= scene->models.size() ||
           scene->models[model].paths.empty()) {
         issue(out, Issue::search_scope, source);
@@ -790,10 +837,16 @@ struct MembershipReader {
     if (query.uses_guid())
       ids = &guids.try_emplace(&scene, scene).first->second;
     const ProjectOverrideIndex *project = nullptr;
-    if (search->project_overrides && context.project && query.uses_overrides())
-      project = &project_index();
-    else if ((search->source_overrides || search->project_overrides) &&
-             query.uses_overrides())
+    const ConvertedOverrides *projected = nullptr;
+    auto fbx = converted_fbx(node);
+    if (search->project_overrides && context.project &&
+        query.uses_overrides()) {
+      if (fbx)
+        projected = &fbx_overrides(node);
+      else
+        project = &project_index();
+    } else if ((search->source_overrides || search->project_overrides) &&
+               query.uses_overrides())
       state =
           &overrides.try_emplace(&scene, scene, search->max_override_records)
                .first->second;
@@ -810,10 +863,14 @@ struct MembershipReader {
       std::optional<NodeOverrideResult> flags;
       if (ids)
         guid = ids->resolve(model, path);
-      if (project) {
-        const auto r = project->resolve(node, path);
-        flags = NodeOverrideResult{r.status, r.flags.value_or(0), r.block, &m,
-                                   path, none, r.path.record};
+      if (project || projected) {
+        auto row = projected ? projected->find(path) : nullptr;
+        const auto r = project ? project->resolve(node, path)
+                       : row   ? row->state
+                               : ProjectOverrideResult{};
+        flags =
+            NodeOverrideResult{r.status, r.flags.value_or(0), r.block, &m, path,
+                               none,     r.path.record};
       } else if (state)
         flags = state->resolve(model, path);
       auto hit = query.match(m, path, guid, flags);
@@ -838,7 +895,9 @@ struct MembershipReader {
         auto &member = out.members.emplace_back();
         member.source = source;
         member.slot = slot;
-        member.status = Status::resolved;
+        member.status = fbx ? Status::converted_fbx : Status::resolved;
+        if (fbx)
+          member.fbx = fbx_links.input(node);
         member.kind = Kind::search_hit;
         member.node = node;
         member.model = model;
@@ -1039,7 +1098,7 @@ struct MembershipReader {
       auto &m = rows[i];
       if (m.status == Status::project_root && root == none)
         root = i;
-      if (m.status == Status::resolved)
+      if (m.status == Status::resolved || m.status == Status::converted_fbx)
         selected.try_emplace(Key{m.node, m.model, m.path}, i);
       if (m.status == Status::native_rfa)
         family_members.try_emplace(m.rfa_target, i);
@@ -1054,7 +1113,9 @@ struct MembershipReader {
       if (root != none) {
         if (i != root &&
             (m.status == Status::resolved || m.status == Status::project_root ||
-             m.status == Status::native_cloud || m.status == Status::native_rfa))
+             m.status == Status::native_cloud ||
+             m.status == Status::native_rfa ||
+             m.status == Status::converted_fbx))
           m.covered_by = root;
         continue;
       }
@@ -1075,9 +1136,10 @@ struct MembershipReader {
       }
       if (m.status == Status::native_cloud) {
         using C = NativeCloudTarget::Kind;
-        for (auto key : {CloudKey{m.node, C::file, none, none},
-                         CloudKey{m.node, C::scan, m.cloud.runtime, none},
-                         CloudKey{m.node, C::voxel, m.cloud.runtime, m.cloud.voxel}}) {
+        for (auto key :
+             {CloudKey{m.node, C::file, none, none},
+              CloudKey{m.node, C::scan, m.cloud.runtime, none},
+              CloudKey{m.node, C::voxel, m.cloud.runtime, m.cloud.voxel}}) {
           work();
           auto it = cloud_members.find(key);
           if (it != cloud_members.end()) {
@@ -1088,9 +1150,11 @@ struct MembershipReader {
         }
         continue;
       }
-      if (m.status != Status::resolved)
+      if (m.status != Status::resolved && m.status != Status::converted_fbx)
         continue;
-      const auto &paths = context.target(m.node)->models[m.model].paths;
+      auto scene = m.status == Status::converted_fbx ? fbxs[m.fbx].merged
+                                                     : context.target(m.node);
+      const auto &paths = scene->models.at(m.model).paths;
       Id top = none;
       chain.clear();
       for (Id p = m.path; p != none; p = paths[p].parent) {
@@ -1295,6 +1359,13 @@ SelectionMembership selection_members(const Project &p, Id owner, Id block,
                                       Id item, SelectionMemberLimits limits) {
   return MembershipReader({nullptr, &p, owner}, limits).single(block, item);
 }
+SelectionMembership selection_members(const Project &p, Id owner, Id block,
+                                      Id item, SelectionMemberLimits limits,
+                                      std::span<const AnimatorFbx> inputs) {
+  MembershipReader reader({nullptr, &p, owner}, limits);
+  reader.conversions(inputs);
+  return reader.single(block, item);
+}
 TimeLinerMembership timeliner_members(const Scene &s, Id block,
                                       TimeLinerEventOptions options,
                                       SelectionMemberLimits limits) {
@@ -1315,6 +1386,7 @@ SelectionSearchResult search_members(const Scene &s, Id block, Id item,
 SelectionSearchResult search_members(const Project &p, Id owner, Id block,
                                      Id item, const SelectionSearchOptions &o) {
   MembershipReader reader({nullptr, &p, owner}, o.limits);
+  reader.conversions(o.fbxs);
   reader.search = &o;
   return {reader.single(block, item), std::move(reader.stats)};
 }
@@ -1330,6 +1402,7 @@ TimeLinerSearchResult search_timeliner_members(const Project &p, Id owner,
                                                const SelectionSearchOptions &o,
                                                TimeLinerEventOptions events) {
   MembershipReader reader({nullptr, &p, owner}, o.limits);
+  reader.conversions(o.fbxs);
   reader.search = &o;
   return {reader.tasks(task, std::move(events)), std::move(reader.stats)};
 }
@@ -1342,6 +1415,7 @@ BlockSearchResult search_block_members(const Scene &s, Id block,
 BlockSearchResult search_block_members(const Project &p, Id owner, Id block,
                                        const SelectionSearchOptions &o) {
   MembershipReader reader({nullptr, &p, owner}, o.limits);
+  reader.conversions(o.fbxs);
   reader.search = &o;
   return reader.block_members(block);
 }

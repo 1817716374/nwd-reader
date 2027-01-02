@@ -282,23 +282,24 @@ struct AnimatorReader {
   struct FbxIndex {
     Id input = none;
     std::vector<Range> intervals;
+    std::map<Id, std::vector<Id>> descendants;
   };
   std::map<Id, FbxIndex> fbx_nodes;
-  void fbx_file(AnimatorGroup &g, Id member, Id node) {
+  void fbx_file(AnimatorGroup &g, Id member, Id node, Id path = none) {
     auto it = fbx_nodes.find(node);
     if (it == fbx_nodes.end())
       return gap(g, Reason::missing_conversion, member, node);
     auto &index = it->second;
     const auto &input = fbxs[index.input];
-    auto &c = *input.conversion;
+    const auto &c = *input.conversion;
     if (!c.complete())
       return gap(g, Reason::unverified_group, member, node);
     const auto &m = input.merged->models.at(c.model);
-    reader.work(c.groups.size());
     if (index.intervals.empty()) {
+      reader.work(c.groups.size());
       require(!c.groups.empty() && c.groups.size() <= reader.limits.max_records,
               "animation FBX group limit");
-      index.intervals.reserve(c.groups.size());
+      index.intervals.resize(c.groups.size());
       Id previous = none;
       for (const auto &group : c.groups) {
         require(group.fbx_node < c.nodes.size() &&
@@ -308,21 +309,56 @@ struct AnimatorReader {
                     !group.instances.empty(),
                 "animation FBX group identity");
         previous = group.fbx_node;
-        reader.work(group.instances.size());
-        for (Id id : group.instances)
-          require(id < m.instances.size() && m.instances[id].path == group.path,
-                  "animation FBX fragment identity");
-        auto first = static_cast<Id>(out.instances.size());
-        append(group.instances);
-        index.intervals.push_back(
-            {first, static_cast<Id>(group.instances.size())});
       }
     }
-    for (Id i = 0; i < c.groups.size(); ++i) {
-      target(g, member, node, c.model, c.groups[i].path, index.intervals[i]);
+    auto emit = [&](Id i) {
+      const auto &group = c.groups[i];
+      auto &range = index.intervals[i];
+      if (!range.count) {
+        reader.work(group.instances.size());
+        Id previous = none;
+        for (Id id : group.instances) {
+          require(id < m.instances.size() &&
+                      m.instances[id].path == group.path &&
+                      (previous == none || previous < id),
+                  "animation FBX fragment identity");
+          previous = id;
+        }
+        auto first = static_cast<Id>(out.instances.size());
+        append(group.instances);
+        range = {first, static_cast<Id>(group.instances.size())};
+      }
+      target(g, member, node, c.model, group.path, range);
       g.targets.back().fbx = index.input;
       g.targets.back().fbx_group = i;
+    };
+    if (path == none || path == c.file_path) {
+      reader.work(c.groups.size());
+      for (Id i = 0; i < c.groups.size(); ++i)
+        emit(i);
+      return;
     }
+    // Build once on first subtree use. Only materialize instance IDs for
+    // selected groups. Overlapping selections reuse the exact same ranges.
+    if (index.descendants.empty()) {
+      for (Id i = 0; i < c.groups.size(); ++i) {
+        for (Id k = c.groups[i].path; k != c.file_path;) {
+          reader.work();
+          auto &ids = index.descendants[k];
+          reader.record(ids.size());
+          ids.push_back(i);
+          auto parent = m.paths.at(k).parent;
+          require(parent < k, "animation group outside FBX");
+          k = parent;
+        }
+      }
+    }
+    auto found = index.descendants.find(path);
+    if (found == index.descendants.end())
+      return; // verified empty subtree
+    reader.work(found->second.size());
+    for (Id i : found->second)
+      emit(i);
   }
   void all(AnimatorGroup &g, Id member, const SavedItems &saved, Id item) {
     SavedItemLocation source{out.block, item};
@@ -367,6 +403,11 @@ struct AnimatorReader {
       switch (m.status) {
       case Status::resolved:
         model(g, i, m.node, m.model, m.path);
+        break;
+      case Status::converted_fbx:
+        require(m.fbx < fbxs.size() && fbxs[m.fbx].conversion->node == m.node,
+                "animation FBX selection identity");
+        fbx_file(g, i, m.node, m.path);
         break;
       case Status::native_rfa:
         family(g, i, m.node, m.rfa_target);
@@ -419,22 +460,23 @@ struct AnimatorReader {
       require(fresh, "duplicate animation cloud");
       it->second.input = i;
     }
-    reader.work(fbxs.size());
-    require(fbxs.size() < none, "animation FBX count");
+    if (reader.search && !reader.search->fbxs.empty()) {
+      auto supplied = reader.search->fbxs;
+      require(fbxs.empty() ||
+                  (fbxs.size() == supplied.size() &&
+                   std::equal(fbxs.begin(), fbxs.end(), supplied.begin(),
+                              [](auto &a, auto &b) {
+                                return a.merged == b.merged &&
+                                       a.conversion == b.conversion;
+                              })),
+              "conflicting FBX search inputs");
+      fbxs = supplied;
+    }
+    reader.conversions(fbxs);
     for (Id i = 0; i < fbxs.size(); ++i) {
-      auto &input = fbxs[i];
-      require(input.conversion && input.merged && reader.context.project &&
-                  input.conversion->groups.size() < none,
-              "animation FBX input");
-      auto &c = *input.conversion;
-      auto &p = *reader.context.project;
-      require(c.node < p.nodes.size() && p.nodes[c.node].parent == out.owner &&
-                  reader.context.source(c.node).fbx &&
-                  (!c.complete() || c.refers_to(p, *input.merged)),
-              "animation FBX occurrence");
-      auto [it, fresh] = fbx_nodes.try_emplace(c.node);
-      require(fresh, "duplicate animation FBX");
-      it->second.input = i;
+      auto &c = *fbxs[i].conversion;
+      require(c.groups.size() < none, "animation FBX group count");
+      fbx_nodes[c.node].input = i;
     }
   }
   void finish_targets() {

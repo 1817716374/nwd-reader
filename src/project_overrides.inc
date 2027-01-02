@@ -5,7 +5,7 @@ struct ProjectOverrideIndex::Impl {
   struct Key {
     Id target, graph, id;
     bool node;
-    uint8_t domain = 0; // converted, native file/scan/voxel, RFA
+    uint8_t domain = 0; // converted, native file/scan/voxel, RFA, FBX
     auto operator<=>(const Key &) const = default;
   };
   struct Layer {
@@ -35,6 +35,7 @@ struct ProjectOverrideIndex::Impl {
   const Project &project;
   std::vector<std::vector<Layer>> scenes;
   std::map<Id, Layer> sets;
+  std::map<Id, const Model *> fbx_models;
   std::vector<Occurrence> occurrences;
   uint64_t remaining;
 
@@ -171,7 +172,7 @@ struct ProjectOverrideIndex::Impl {
     r.status = l.status == Status::resolved ? Status::no_state : l.status;
     return r;
   }
-  void bind(const ProductBinding &b) {
+  void bind(const ProductBinding &b, const detail::FbxBindings &fbxs) {
     if (b.kind != ProductBindingKind::node_override)
       return;
     auto found = sets.find(b.owner);
@@ -194,6 +195,14 @@ struct ProjectOverrideIndex::Impl {
         b.status == ProductBindingStatus::native_rfa) {
       l.insert(native_key(b, b.node_scope), b.record, flags, version);
       return;
+    }
+    if (b.status == ProductBindingStatus::unresolved && !b.node_scope &&
+        !v.embedded_map && v.implicit_node_map) {
+      if (auto hit = fbxs.find(b.owner, v.paths[b.record].path_link)) {
+        l.insert({hit->node, none, hit->path, false, 5}, b.record, flags,
+                 version);
+        return;
+      }
     }
     if (b.status != ProductBindingStatus::resolved) {
       l.status = Status::unavailable;
@@ -224,7 +233,8 @@ struct ProjectOverrideIndex::Impl {
               "invalid generated root key");
     l.insert(key(target, m, path, b.node_scope), b.record, flags, version);
   }
-  Impl(const Project &p, uint64_t max_records)
+  Impl(const Project &p, uint64_t max_records,
+       std::span<const AnimatorFbx> inputs = {})
       : project(p), remaining(max_records) {
     require(p.sources.size() < none && p.nodes.size() < none,
             "override project size");
@@ -264,8 +274,15 @@ struct ProjectOverrideIndex::Impl {
     }
     for (Id i : stack)
       occurrences[i].end = static_cast<Id>(p.nodes.size());
+    detail::FbxBindings fbxs;
+    fbxs.add(p, inputs, remaining);
+    for (const auto &input : inputs) {
+      const auto &c = *input.conversion;
+      if (c.complete() && !c.links.empty())
+        fbx_models.emplace(c.node, &input.merged->models.at(c.model));
+    }
     for (const auto &b : p.product_bindings)
-      bind(b);
+      bind(b, fbxs);
     for (auto &[id, l] : sets)
       if (l.rows && (l.seen_paths != l.rows->paths.size() ||
                      l.seen_nodes != l.rows->nodes.size()))
@@ -506,6 +523,10 @@ struct ProjectOverrideIndex::Impl {
 };
 ProjectOverrideIndex::ProjectOverrideIndex(const Project &p, uint64_t limit)
     : impl_(std::make_shared<Impl>(p, limit)) {}
+ProjectOverrideIndex::ProjectOverrideIndex(const Project &p,
+                                           std::span<const AnimatorFbx> inputs,
+                                           uint64_t limit)
+    : impl_(std::make_shared<Impl>(p, limit, inputs)) {}
 ProjectOverrideResult ProjectOverrideIndex::resolve(Id target, Id path) const {
   require(bool(impl_), "empty project override index");
   return impl_->query(none, target, path);
@@ -617,8 +638,10 @@ ProjectOverrideIndex::converted(const Scene &scene, const FbxConversion &c,
   require(bool(impl_), "empty project override index");
   if (!c.complete() || !c.refers_to(impl_->project, scene))
     return {};
-  // No FBX-specific PathMap keys are inferred. A key we cannot map
-  // invalidates the projection. Aggregate NWF keys still apply.
-  return impl_->project_file(scene, c.node, c.model, c.file_path, limits,
-                             [](Impl::Key) { return none; });
+  auto it = impl_->fbx_models.find(c.node);
+  if (it != impl_->fbx_models.end() && it->second != &scene.models.at(c.model))
+    return {};
+  return impl_->project_file(
+      scene, c.node, c.model, c.file_path, limits,
+      [](Impl::Key k) { return k.domain == 5 ? k.id : none; });
 }

@@ -927,9 +927,17 @@ void inspect_fbx(const nwd::Project& project, nwd::Id node,
 }
 ```
 
-保持工程、合并场景和转换结果不变。`animator_targets`、`saved_materials` 和 `timeliner_targets` 的工程重载在族和点云参数之后接受 `AnimatorFbx` 数组。全选和工程根选择可以展开为片段。用 `target.fbx` 找输入，用 `target.fbx_group` 找组，再以 `fbx_node` 查源节点。共享网格的多次放置分别保留。单独保存的 FBX 子路径仍需独立的路径证据。
+保持工程、合并场景和转换结果不变。`animator_targets`、`saved_materials` 和 `timeliner_targets` 的工程重载在族和点云参数之后接受 `AnimatorFbx` 数组。全选和工程根选择可以展开为片段。用 `target.fbx` 找输入，用 `target.fbx_group` 找组，再以 `fbx_node` 查源节点。共享网格的多次放置分别保留。
 
-Keep the project, merged scene and conversion unchanged. The project overloads of `animator_targets`, `saved_materials` and `timeliner_targets` accept an `AnimatorFbx` array after the family and cloud inputs. Select-all and project-root selections can expand to fragments. Use `target.fbx` for the input, `target.fbx_group` for the group and `fbx_node` for the source node. Placements of a shared mesh remain distinct. Individually saved FBX subpaths still require separate path evidence.
+Keep the project, merged scene and conversion unchanged. The project overloads of `animator_targets`, `saved_materials` and `timeliner_targets` accept an `AnimatorFbx` array after the family and cloud inputs. Select-all and project-root selections can expand to fragments. Use `target.fbx` for the input, `target.fbx_group` for the group and `fbx_node` for the source node. Placements of a shared mesh remain distinct.
+
+对直接 FBX 引用，`conversion.find_link(link)` 可查询所属 NWF 全局路径表中的选择记录。返回空指针表示没有对应记录。仅在 `row->status == nwd::FbxConversion::Link::Status::resolved` 时使用合并模型中的 `row->path` 和源节点 `row->fbx_node`。几何核对通过不代表每条路径都已解析。文件 GUID、父子关系、同级位置或其他已保存字段不能唯一定位时，保留失败状态。此功能尚待含原生 FBX 子路径记录的工程进一步验证。
+
+For a direct FBX reference, use `conversion.find_link(link)` to query a selection in the owning NWF's global path table. A null pointer means no corresponding record. Use the merged `row->path` and source `row->fbx_node` only for `nwd::FbxConversion::Link::Status::resolved`. Geometry verification and individual path resolution are separate. File GUID, hierarchy, sibling position and other saved fields must identify a unique match. This feature still needs validation against projects with native FBX subpath records.
+
+将同一组 `AnimatorFbx` 输入传给 `selection_members(project, owner, block, item, {}, inputs)`、`SelectionSearchOptions::fbxs` 或 `ProjectOverrideIndex(project, inputs, max_records)`。对于 `SelectionMemberStatus::converted_fbx`，用 `inputs[member.fbx].merged` 读取对应的模型和路径。查询不会改写工程的原始绑定，也不会把内嵌路径表的编号当作全局编号。
+
+Pass the same `AnimatorFbx` inputs to `selection_members(project, owner, block, item, {}, inputs)`, `SelectionSearchOptions::fbxs` or `ProjectOverrideIndex(project, inputs, max_records)`. For `SelectionMemberStatus::converted_fbx`, read the model and path from `inputs[member.fbx].merged`. Queries preserve the project's original bindings and keep embedded path IDs separate from global IDs.
 
 在 `compare_fbx_uvs(fbx, model, links, compression, max_passes)` 中传入上述面匹配结果，压缩参数可取自存在的 `*model.geometry_compression`。每个有匹配面的实例返回一条记录。检查 `material_slot`、`material` 和 `diffuse_texture`，它们分别索引节点材质表、FBX 材质表和纹理表。若匹配面跨多个材质槽，`mixed_slots` 为真，请按面读取。只有三角形和 UV 槽完整对应时才检验 UV。逐层尝试 `(u,v)`、`(u,1-v)`、`(v,1-u)` 和 1 到 `max_passes` 轮编码。候选必须同时匹配边界、位宽、调色板字节和槽索引。检查 `status` 并遍历 `candidates`。轮数不能确定保存历史。
 

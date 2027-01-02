@@ -19,12 +19,6 @@ struct AnimatorCloud {
   const Project *merged = nullptr;
   const CloudConversion *conversion = nullptr;
 };
-// One static conversion per direct FBX reference. Used for file-wide
-// selections and scope only. Keep the original inputs unchanged.
-struct AnimatorFbx {
-  const Scene *merged = nullptr;
-  const FbxConversion *conversion = nullptr;
-};
 struct AnimatorTrack {
   Id item = none, use = none; // SavedItems and BlockSearchResult::uses
   // Direct type-40 children in file order, even in superseded lists.

@@ -34,6 +34,7 @@ struct ProjectVisibility {
 struct RfaConversion;
 struct CloudConversion;
 struct FbxConversion;
+struct AnimatorFbx;
 struct ConvertedOverridePath {
   Id path = none; // merged model path, including the file partition
   ProjectOverrideResult state;
@@ -57,6 +58,12 @@ public:
   explicit ProjectOverrideIndex(const Project &,
                                 uint64_t max_records = 10000000);
   ProjectOverrideIndex(Project &&, uint64_t = 10000000) = delete;
+  // Supply the same conversions to recover previously unbound global
+  // FBX path rows. The record limit also bounds the conversion links.
+  ProjectOverrideIndex(const Project &, std::span<const AnimatorFbx>,
+                       uint64_t max_records);
+  ProjectOverrideIndex(Project &&, std::span<const AnimatorFbx>,
+                       uint64_t) = delete;
   // Use a model occurrence and path, or an NWF occurrence and none for
   // its partition root. A single-child alias shares its child's root key.
   ProjectOverrideResult resolve(Id target, Id path) const;

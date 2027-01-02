@@ -189,6 +189,9 @@ struct SelectionSearchOptions {
   // With a standalone Scene, this requests source state. In a Project,
   // source_overrides can still request a separate source visibility trace.
   bool project_overrides = false;
+  // Optional for project searches. Pass the same inputs as animator_targets
+  // or timeliner_targets, or supply them only through those functions.
+  std::span<const AnimatorFbx> fbxs{};
 };
 struct PropertyScopeDiagnostic {
   SavedItemLocation source;

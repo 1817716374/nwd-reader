@@ -1,6 +1,7 @@
 #include "nwd/fbx.hpp"
 #include "nwd/primitives.hpp"
 #include "matrix4.hpp"
+#include "grid_project.hpp"
 #include <algorithm>
 #include <fstream>
 #include <limits>
@@ -860,6 +861,136 @@ bool FbxConversion::refers_to(const Project &p, const Scene &s) const noexcept {
          &s.models[model] == merged_;
 }
 
+const FbxConversion::Link *FbxConversion::find_link(Id link) const noexcept {
+  auto it =
+      std::lower_bound(links.begin(), links.end(), link,
+                       [](const Link &row, Id id) { return row.link < id; });
+  return it != links.end() && it->link == link ? &*it : nullptr;
+}
+
+namespace {
+void fbx_paths(FbxConversion &out, const NwfData &owner, Id ref_id,
+               const Model &m, const ModelIndex &index,
+               const NodeGuidIndex &guids, Budget &budget) {
+  using S = FbxConversion::Link::Status;
+  if (owner.path_map_chunk == none || owner.path_map_kind != 2 ||
+      owner.paths.size() < 2)
+    return;
+  auto work = [&](size_t count) {
+    detail::require(count <= budget.count, "FBX path work limit");
+    budget.count -= count;
+  };
+  const auto &ref = owner.references.at(ref_id);
+  const auto file_guid = guids.resolve(out.model, out.file_path);
+  if (!file_guid.guid)
+    return;
+  auto root = [&](const NwfPath &v) {
+    return v.parent == 0 && (v.flags & 513) == 513 && v.type == 32 &&
+           v.guid == *file_guid.guid &&
+           (v.guid == ref.reference_guid || v.guid == ref.source_guid);
+  };
+  // Don't allocate a merged path table or compute bounds when there
+  // is no matching file record.
+  work(owner.paths.size());
+  if (std::none_of(owner.paths.begin() + 1, owner.paths.end(), root))
+    return;
+  std::vector<Id> nodes, slots;
+  budget.reserve(nodes, m.paths.size());
+  nodes.resize(m.paths.size(), none);
+  budget.reserve(slots, owner.paths.size());
+  slots.resize(owner.paths.size(), none);
+  for (Id i = 0; i < out.nodes.size(); ++i)
+    nodes.at(out.nodes[i].path) = i;
+  size_t count = 0;
+  for (Id i = 1; i < slots.size(); ++i) {
+    const auto &v = owner.paths[i];
+    if (root(v) || (v.parent && v.parent < i && slots[v.parent] != none))
+      slots[i] = static_cast<Id>(count++);
+  }
+  budget.reserve(out.links, count);
+  std::vector<LogicalPathBounds> boxes;
+  const double meters = detail::grid_unit_meters(owner.linear_units);
+  for (Id i = 1; i < slots.size(); ++i) {
+    if (slots[i] == none)
+      continue;
+    auto &row = out.links.emplace_back();
+    row.link = i;
+    const auto &v = owner.paths[i];
+    Id parent = 0;
+    if (v.parent) {
+      parent = out.links.at(slots[v.parent]).path;
+      if (parent == none)
+        continue;
+    }
+    if (!(v.flags & 1) || (v.flags & ~0x3ffu) ||
+        (parent && (v.type == 32 || !(v.flags & (4 | 8 | 256 | 512))))) {
+      row.status = S::unsupported;
+      continue;
+    }
+    row.status = S::mismatch;
+    auto children = detail::path_children(m, index, parent, v);
+    work(children.size());
+    Id chosen = none;
+    for (Id path : children) {
+      if ((!parent && path != out.file_path) || nodes[path] == none)
+        continue;
+      if (v.flags & 512) {
+        auto g = guids.resolve(out.model, path);
+        if (!g.guid || v.guid == std::array<uint8_t, 16>{} || *g.guid != v.guid)
+          continue;
+      }
+      if (v.flags & 256)
+        work(index.instances(path).size());
+      if (v.flags & (8 | 128))
+        work(path_object(m, path).attributes.size());
+      work(v.name.size() + v.source.size() + v.class_name.size());
+      if (!detail::match_path_fields(v, m, path, index, false))
+        continue;
+      if (v.bounds_bit16 || v.bounds_bit32) {
+        if (boxes.empty()) {
+          work(m.paths.size());
+          work(m.instances.size());
+          constexpr size_t stride = sizeof(LogicalPathBounds) + 2 * 320;
+          detail::require(m.paths.size() <= budget.bytes_left / stride,
+                          "FBX logical bounds limit");
+          budget.bytes_left -= m.paths.size() * stride;
+          boxes = logical_bounds(m, index);
+        }
+        auto same = [&](const auto &saved, const LogicalBox &actual,
+                        double unit, double scale) {
+          if (!saved)
+            return true;
+          if (actual.status == LogicalBoxStatus::empty)
+            return *saved == std::array<double, 6>{1, 1, 1, 0, 0, 0};
+          if (actual.status != LogicalBoxStatus::available || !(unit > 0))
+            return false;
+          for (size_t j = 0; j < 6; ++j)
+            if (!(std::abs((*saved)[j] * unit - actual.bounds[j] * scale) <=
+                  1e-6))
+              return false;
+          return true;
+        };
+        if (!same(v.bounds_bit16, boxes[path].path, meters,
+                  m.meters_per_unit) ||
+            !same(v.bounds_bit32, boxes[path].node, 1., 1.))
+          continue;
+      }
+      if (chosen != none) {
+        row.status = S::ambiguous;
+        chosen = none;
+        break;
+      }
+      chosen = path;
+    }
+    if (chosen != none) {
+      row.status = S::resolved;
+      row.path = chosen;
+      row.fbx_node = nodes[chosen];
+    }
+  }
+}
+} // namespace
+
 FbxConversion fbx_conversion(const Project &p, Id node, const Scene &scene,
                              Id model, double tolerance_meters,
                              const Options &options) {
@@ -908,7 +1039,17 @@ FbxConversion fbx_conversion(const Project &p, Id node, const Scene &scene,
     if (!g.guid || *g.guid == std::array<uint8_t, 16>{} ||
         (*g.guid != ref.source_guid && *g.guid != ref.reference_guid))
       continue;
-    if (out.file_path != none) {
+    // A single merged partition must not be counted for two references
+    // sharing a GUID, including selections of the entire project.
+    require(owner->references.size() <= budget.count, "FBX reference limit");
+    budget.count -= owner->references.size();
+    if (out.file_path != none ||
+        std::any_of(owner->references.begin(), owner->references.end(),
+                    [&](const auto &other) {
+                      return &other != &ref &&
+                             (*g.guid == other.reference_guid ||
+                              *g.guid == other.source_guid);
+                    })) {
       out.file_path = none;
       out.status = S::ambiguous_file;
       return out;
@@ -977,6 +1118,7 @@ FbxConversion fbx_conversion(const Project &p, Id node, const Scene &scene,
     budget.reserve(group.instances, ids.size());
     group.instances.assign(ids.begin(), ids.end());
   }
+  fbx_paths(out, *owner, occ.reference, m, index, guids, budget);
   out.status = S::verified;
   return out;
 }

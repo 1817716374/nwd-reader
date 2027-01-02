@@ -66,7 +66,21 @@ void timeline_project_visibility(MembershipReader &reader,
     require(t.count < none - t.first &&
                 t.first + t.count <= result.instances.size(),
             "TimeLiner project range");
-    if (t.cloud != none || t.family != none || t.fbx != none) {
+    if (t.fbx != none) {
+      require(t.fbx < fbxs.size() && reader.fbx_links.input(t.node) == t.fbx,
+              "TimeLiner FBX input");
+      auto &state = reader.fbx_overrides(t.node);
+      auto row = state.find(t.path);
+      ProjectVisibility v;
+      if (row)
+        v = row->visibility;
+      else if (state.status != NodeOverrideStatus::resolved)
+        v.status = state.status;
+      reader.record(runs.size());
+      runs.push_back({i, t.first, t.count, v});
+      continue;
+    }
+    if (t.cloud != none || t.family != none) {
       auto [it, fresh] = converted.try_emplace(t.node);
       if (fresh) {
         auto project = [&](const auto &input) {
@@ -76,10 +90,7 @@ void timeline_project_visibility(MembershipReader &reader,
           return index.converted(*input.merged, *input.conversion,
                                  reader.limits);
         };
-        if (t.fbx != none) {
-          require(t.fbx < fbxs.size(), "TimeLiner FBX input");
-          it->second = project(fbxs[t.fbx]);
-        } else if (t.cloud != none) {
+        if (t.cloud != none) {
           require(t.cloud < clouds.size(), "TimeLiner cloud input");
           it->second = project(clouds[t.cloud]);
         } else {
@@ -127,15 +138,16 @@ TimeLinerTargets timeline_targets(detail::SavedPathContext context, Id block,
   MembershipReader reader(context, options.limits);
   reader.search = &options;
   TimeLinerTargets result;
+  AnimatorReader expansion(reader, families, clouds, fbxs);
+  expansion.out.owner = context.owner;
+  expansion.prepare_conversions();
   result.membership = reader.tasks(block, events);
   auto &membership = result.membership;
   auto &timeline = membership.timeline;
   const auto &saved = std::get<SavedItems>(reader.data.blocks.at(block).value);
-  AnimatorReader expansion(reader, families, clouds, fbxs);
   auto &map = expansion.out;
   result.owner = map.owner = context.owner;
   result.block = map.block = block;
-  expansion.prepare_conversions();
   map.selections.groups = std::move(membership.groups);
   auto count = map.selections.groups.size();
   require(count < none, "TimeLiner group count");
@@ -170,7 +182,8 @@ TimeLinerTargets timeline_targets(detail::SavedPathContext context, Id block,
                 (options.project_overrides && !context.project)))
     timeline_visibility(reader, result);
   if (ready && options.project_overrides && context.project)
-    timeline_project_visibility(reader, result, families, clouds, fbxs);
+    timeline_project_visibility(reader, result, families, clouds,
+                                expansion.fbxs);
   result.stats = std::move(reader.stats);
   return result;
 }
