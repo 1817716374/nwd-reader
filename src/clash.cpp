@@ -1,4 +1,10 @@
 #include "saved_binding.hpp"
+#include "inline_instances.hpp"
+#include "fragment_order.hpp"
+#include "logical_box.hpp"
+#include "matrix4.hpp"
+#include "grid_project.hpp"
+#include <nwd/fragment_display.hpp>
 #include "fbx_bindings.hpp"
 #include "group_class.hpp"
 #include <nwd/clash.hpp>
@@ -873,4 +879,270 @@ ClashResultComparison compare_clash_results(const ProductData &a, Id left,
   return out;
 }
 
+
+struct ClashFragmentIndex::Impl {
+  struct Range {
+    Id start, direct_end, end, leaf = none;
+  };
+  struct Table {
+    std::vector<Range> ranges;
+    std::vector<Id> ids;
+    bool unbound = false;
+    Table(const Model &m, uint32_t version) {
+      if (m.inline_partition || m.inline_projection)
+        unbound = detail::validate_inline_instances(m) != 0;
+      if (m.missing_partition() ||
+          std::any_of(m.instances.begin(), m.instances.end(),
+                      [](const auto &i) { return i.path == none; }))
+        return;
+      // A parent precedes its children, but successive sibling subtrees
+      // need not occupy disjoint intervals in the original path numbering.
+      ModelIndex index(m);
+      ranges.resize(m.paths.size());
+      ids.reserve(m.instances.size());
+      struct Visit {
+        Id path, next;
+      };
+      std::vector<Visit> stack;
+      auto enter = [&](Id path) {
+        auto &r = ranges[path];
+        r.start = static_cast<Id>(ids.size());
+        const auto direct = index.instances(path);
+        ids.insert(ids.end(), direct.begin(), direct.end());
+        r.direct_end = static_cast<Id>(ids.size());
+        stack.push_back({path, 0});
+      };
+      // FindFirstFragPath uses the same geometry-leaf order as fallback.
+      for (Id k = static_cast<Id>(ranges.size()); k-- > 0;) {
+        auto &r = ranges[k];
+        if (index.children(k).empty() && geometry_node_type(path_object(m, k).type))
+          r.leaf = k;
+        if (k && r.leaf != none) {
+          auto &first = ranges[m.paths[k].parent].leaf;
+          if (version >= 37 || first == none)
+            first = r.leaf;
+        }
+      }
+      enter(0);
+      while (!stack.empty()) {
+        auto &v = stack.back();
+        const auto children = index.children(v.path);
+        if (v.next < children.size()) {
+          enter(children[v.next++]);
+        } else {
+          ranges[v.path].end = static_cast<Id>(ids.size());
+          stack.pop_back();
+        }
+      }
+    }
+    std::span<const Id> get(Id path, bool direct = false) const {
+      const auto &r = ranges.at(path);
+      return std::span(ids).subspan(r.start, (direct ? r.direct_end : r.end) -
+                                                r.start);
+    }
+  };
+  ClashPathIndex paths;
+  const Scene *scene;
+  const Project *project;
+  std::vector<const Scene *> merged;
+  std::shared_mutex mutex;
+  std::unordered_map<const Model *, Table> tables;
+  uint64_t remaining;
+  Impl(const Scene &s, uint64_t paths, uint64_t instances)
+      : paths(s, paths), scene(&s), project(nullptr), remaining(instances) {}
+  Impl(const Project &p, std::span<const AnimatorFbx> inputs, uint64_t paths,
+       uint64_t instances)
+      : paths(p, inputs, paths), scene(nullptr), project(&p),
+        remaining(instances) {
+    for (const auto &input : inputs)
+      merged.push_back(input.merged);
+  }
+  const Table &table(const Model &m, uint32_t version) {
+    {
+      std::shared_lock lock(mutex);
+      auto found = tables.find(&m);
+      if (found != tables.end())
+        return found->second;
+    }
+    std::unique_lock lock(mutex);
+    auto found = tables.find(&m);
+    if (found != tables.end())
+      return found->second;
+    const auto count = m.inline_projection
+                           ? std::max(m.instances.size(),
+                                      m.inline_projection->instances.size())
+                           : m.instances.size();
+    require(count < none && count <= remaining, "clash fragment limit");
+    const auto &t = tables.try_emplace(&m, m, version).first->second;
+    remaining -= count;
+    return t;
+  }
+};
+
+ClashFragmentIndex::ClashFragmentIndex(const Scene &s, uint64_t paths,
+                                       uint64_t instances)
+    : impl_(std::make_shared<Impl>(s, paths, instances)) {}
+ClashFragmentIndex::ClashFragmentIndex(const Project &p, uint64_t paths,
+                                       uint64_t instances)
+    : ClashFragmentIndex(p, {}, paths, instances) {}
+ClashFragmentIndex::ClashFragmentIndex(const Project &p,
+                                       std::span<const AnimatorFbx> inputs,
+                                       uint64_t paths, uint64_t instances)
+    : impl_(std::make_shared<Impl>(p, inputs, paths, instances)) {}
+ClashFragments ClashFragmentIndex::resolve(Id owner, Id block, Id item,
+                                           size_t side) const & {
+  ClashFragments out;
+  auto &t = out.target;
+  t = impl_->paths.resolve(owner, block, item, side);
+  if (t.status != ClashPathStatus::primary &&
+      t.status != ClashPathStatus::fallback)
+    return out;
+  const detail::SavedPathContext context{impl_->scene, impl_->project, owner};
+  const auto *s = t.fbx == none ? context.target(t.node) : impl_->merged.at(t.fbx);
+  const auto &m = s->models.at(t.model);
+  const auto &table = impl_->table(m, s->version);
+  out.unbound_inline_shapes = table.unbound;
+  if (!table.ranges.empty()) {
+    out.model = &m;
+    out.first_path = table.ranges[t.path].leaf;
+    if (out.first_path != none)
+      out.first_fragments = table.get(out.first_path, true);
+    out.direct = table.get(t.path, true);
+    out.subtree = table.get(t.path);
+    out.composite = table.get(t.composite_path);
+  }
+  return out;
+}
+
+namespace {
+// Keep the query in the saved result owner's coordinate system. Avoid a
+// round trip through metres for identical units at an exact box boundary.
+LogicalBox clash_box(const Project *p, Id owner, Id node, const Model &m,
+                     Id id, const NwfData *file) {
+  using namespace detail;
+  const auto &i = m.instances.at(id);
+  auto box = reference_box(m, i);
+  if (box.status != BoxStatus::available)
+    return box;
+  auto mat = world_matrix(m, i);
+  if (file) {
+    const double units = grid_unit_meters(file->linear_units);
+    require(m.meters_per_unit > 0 && std::isfinite(m.meters_per_unit),
+            "unknown clash source unit");
+    auto placement = matrix4::identity();
+    for (Id k = node;;) {
+      require(k < p->nodes.size(), "clash owner outside ancestry");
+      const auto &occ = p->nodes[k];
+      const auto key = std::tuple{k, node, id};
+      auto it = std::lower_bound(
+          p->transform_overrides.begin(), p->transform_overrides.end(), key,
+          [](const AppliedTransform &a, const auto &key) {
+            return std::tuple{a.owner, a.node, a.instance} < key;
+          });
+      if (it != p->transform_overrides.end() &&
+          std::tuple{it->owner, it->node, it->instance} == key)
+        placement = matrix4::multiply(it->matrix, placement);
+      if (k == owner)
+        break; // exclude the owner's placement in any enclosing NWF
+      require(occ.parent < k && occ.placement_supported, "unplaced clash path");
+      placement = matrix4::multiply(occ.to_parent, placement);
+      k = occ.parent;
+    }
+    for (unsigned r = 0; r < 3; ++r) {
+      for (unsigned c = 0; c < 3; ++c)
+        placement[4 * c + r] *= m.meters_per_unit / units;
+      placement[12 + r] /= units;
+    }
+    mat = matrix4::multiply(placement, mat);
+  }
+  return transform_box(box, mat);
+}
+} // namespace
+
+ClashForceCandidate ClashFragmentIndex::force_candidate(
+    Id owner, Id block, Id item, size_t side) const {
+  using S = ClashForceCandidate::Status;
+  const auto row = resolve(owner, block, item, side);
+  ClashForceCandidate out;
+  out.target = row.target;
+  const auto &t = row.target;
+  if (!row.model || t.fbx != none || row.unbound_inline_shapes)
+    return out;
+  const auto &m = *row.model;
+  out.path = row.first_path;
+  if (out.path == none) {
+    out.status = S::no_geometry;
+    return out;
+  }
+  const auto ids = row.first_fragments;
+  if (ids.empty()) {
+    out.status = S::empty_path;
+    return out;
+  }
+  const detail::SavedPathContext context{impl_->scene, impl_->project, owner};
+  const auto *source = impl_->project ? &context.source(owner) : nullptr;
+  const auto &products = source ? *source->products : *impl_->scene->products;
+  const auto &saved = std::get<SavedItems>(products.blocks.at(block).value);
+  const auto &point = std::get<ClashResult>(saved.items.at(item).clash).points[side];
+  for (double x : point)
+    if (!std::isfinite(x)) {
+      out.status = S::invalid_point;
+      return out;
+    }
+  Id best = none;
+  double distance = 0;
+  const bool reverse = m.inline_projection && m.fragment_version < 28;
+  const bool uncertain = reverse && m.fragment_version < 5 && ids.size() > 1;
+  for (size_t j = 0; j < ids.size(); ++j) {
+    const Id id = ids[reverse ? ids.size() - 1 - j : j];
+    LogicalBox box;
+    try {
+      box = clash_box(impl_->project, owner, t.node, m, id,
+                      source ? source->nwf.get() : nullptr);
+    } catch (const Error &) {
+      box.status = LogicalBoxStatus::unavailable;
+    }
+    if (box.status == LogicalBoxStatus::unavailable) {
+      out.status = S::unavailable_box;
+      return out;
+    }
+    if (box.status == LogicalBoxStatus::empty)
+      continue;
+    const auto &b = box.bounds;
+    double d = 0;
+    bool inside = true;
+    for (unsigned k = 0; k < 3; ++k) {
+      inside &= b[k] <= point[k] && point[k] <= b[k + 3];
+      const double delta = (b[k] + b[k + 3]) * .5 - point[k];
+      d += delta * delta;
+    }
+    if (!inside)
+      continue;
+    if (!std::isfinite(d)) {
+      out.status = S::unavailable_box;
+      return out;
+    }
+    ++out.containing;
+    if (best == none || d < distance) {
+      best = id;
+      distance = d;
+      out.tied = false;
+    } else if (d == distance)
+      out.tied = true;
+  }
+  if (best == none) {
+    best = detail::first_fragment(m, ids);
+    out.status = S::first_fragment;
+  } else {
+    out.status = S::containing_box;
+    out.squared_distance = distance;
+  }
+  if (best == none || (uncertain && out.tied)) {
+    out.status = S::uncertain_order;
+    return out;
+  }
+  out.instance = best;
+  out.saved_force_render = fragment_display(m, m.instances[best]).force_render;
+  return out;
+}
 } // namespace nwd

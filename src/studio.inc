@@ -1178,6 +1178,12 @@ void load(ProjectSource &source, const Options &options) {
               f.transform = tid;
               f.geometry_reference = part.geometry;
               f.appearance = part.material;
+              // Generated fragments carry the standard material transparency
+              // bit just like a replaced appearance in a saved scene.
+              if (part.material != none &&
+                  m.materials.at(m.appearances.at(part.material).material)
+                          .transparency() > 0)
+                f.flags |= 1u;
               f.primitive_count = static_cast<Id>(
                   m.geometries[part.geometry].strip_lengths.size());
               f.bits = 4;

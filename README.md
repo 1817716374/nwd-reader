@@ -3046,6 +3046,57 @@ Use `world_matrix()` alone for a world matrix. For intermediate spaces, build on
 
 `fragment_display` decodes primitive types, force-render, hide-render, ignore-clip (version 78 onward), the modification mask and unassigned bits from `instance.bits`. `passes_primitive_filter` checks the hide bit and enabled primitive types only. The force-render bit is reported independently. Visibility also depends on the hierarchy, view and overrides.
 
+#### 片段透明度 / Fragment transparency
+
+```cpp
+#include <nwd/fragment_transparency.hpp>
+
+void inspect_transparency(const nwd::Project &project, nwd::Id node, nwd::Id id) {
+    nwd::TransparencyOptions options;
+    options.use_protein = true;
+    const auto result = nwd::fragment_transparency(project, node, id, options);
+    if (result.transparent.has_value()) {
+        const bool transparent = *result.transparent;
+        (void)transparent;
+    }
+    // Inspect result.source for provenance, including missing runtime inputs.
+}
+```
+
+`fragment_transparency(model, id)` 返回形状字最低位、普通材质的透明判断、Protein 缓存和判断来源。工程重载会解析 NWF 替换外观，保留源片段的标志。默认采用 2026 配置并关闭 Protein。启用后，缺少可用缓存的 Protein 外观需由运行时求值。2013 配置跳过此缓存，2027 配置先过滤不含面或文字的片段。
+
+`fragment_transparency(model, id)` reports the low shape bit, standard material transparency, Protein cache and decision source. The project overload resolves NWF appearance replacements while retaining the source flag. The default profile is 2026 with Protein disabled. When enabled, Protein appearances without a usable cache require runtime evaluation. The 2013 profile bypasses that cache. The 2027 profile first excludes fragments containing neither surfaces nor text.
+
+非零外观索引指向查看器表。`viewer_slot` 从零开始，独立于模型外观编号。可通过 `options.viewer` 提供查看器状态，表中每个布尔值表示对应普通材质的透明度是否大于零。空槽与未提供整张表的含义不同。只有面和填充文字能组合高亮。信息不足时 `transparent` 为空，调用方可检查 `source`。
+
+A nonzero appearance index requests a viewer entry. The zero-based `viewer_slot` is independent of model appearance IDs. Supply viewer state through `options.viewer`. Each Boolean says whether the corresponding standard material has positive transparency. An empty slot differs from an unknown viewer table. Only surfaces and filled text can combine highlights. When inputs are insufficient, `transparent` is empty and `source` explains why.
+
+#### 碰撞结果的显示片段 / Display fragments for clash results
+
+```cpp
+#include <nwd/clash.hpp>
+
+void inspect_clash(const nwd::ClashFragmentIndex &index, nwd::Id owner,
+                   nwd::Id block, nwd::Id item) {
+    for (unsigned side = 0; side < 2; ++side) {
+        const auto ranges = index.resolve(owner, block, item, side);
+        if (!ranges.model) continue;
+        const auto choice = index.force_candidate(owner, block, item, side);
+        if (choice.instance == nwd::none) continue;
+        const auto &fragment = ranges.model->instances.at(choice.instance);
+        (void)fragment;
+    }
+}
+```
+
+读取时启用 `Options::products`。用场景或工程构造一次 `ClashFragmentIndex`，保持源数据和索引有效。独立场景的 `owner` 传 `nwd::none`，工程传文件或模型的出现节点。`block` 和 `item` 分别索引产品块和保存项。`resolve` 返回路径身份、直接片段、子树和最外层组合构件的实例编号范围。每个模型按需建表，重复引用共享编号存储。检查 `target.status` 和 `unbound_inline_shapes`。批量展开或关联转换后的点云和族实体请使用 `clash_targets`。
+
+Enable `Options::products`. Construct one `ClashFragmentIndex` from the scene or project and keep the sources and index alive. Pass `nwd::none` as `owner` for a standalone scene, or the file or model occurrence in a project. Use the product block and saved item indices for `block` and `item`. The `resolve` result identifies the path and provides instance ID spans for the direct path, its subtree and its outermost composite. Repeated occurrences share one lazily built table per model. Check `target.status` and `unbound_inline_shapes`. Use `clash_targets` for batch expansion or converted point clouds and family entities.
+
+`force_candidate` 在结果所属坐标系中，用该侧保存的点与首个几何叶节点的片段包围盒预估强制显示对象。优先选择包含点且中心最近的包围盒，距离相等时保留先出现的片段。没有命中则取首片段。结果可区分并列、回退、顺序不明和数据缺失。此查询不能确定实际接触的三角形或当前选中的碰撞结果。
+
+`force_candidate` uses the side's saved point and the first geometry leaf's fragment boxes in the result owner's coordinates. It predicts the forced display fragment by choosing the closest center among containing boxes, keeping the first on ties. If none contain the point it falls back to the first fragment. Check for ties, fallback, uncertain order or unavailable data. The query cannot identify the actual contact triangle or the currently selected result.
+
 #### 路径更新与场景覆盖 / Path updates and scene overrides
 
 ```cpp

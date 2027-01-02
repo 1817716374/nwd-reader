@@ -67,4 +67,57 @@ struct ClashResultComparison {
 ClashResultComparison compare_clash_results(const ProductData &, Id left_block,
                                             const ProductData &, Id right_block,
                                             uint64_t max_items = 20000000);
+
+// Candidate occurrences on one resolved side. Neither an exact primitive
+// hit nor evidence that the result was selected in a viewer. Spans borrow
+// the index and contain Model::instances IDs (including repeated slots).
+struct ClashFragments {
+  ClashPathTarget target;
+  const Model *model = nullptr;
+  std::span<const Id> direct, subtree, composite;
+  bool unbound_inline_shapes = false;
+  Id first_path = none; // first geometry leaf under target.path
+  std::span<const Id> first_fragments; // direct instances at first_path
+};
+// Preview the fragment chosen for forced display by the clash highlighter.
+// This choice uses the saved point and boxes, without running a clash test.
+struct ClashForceCandidate {
+  enum class Status {
+    unavailable, no_geometry, empty_path, invalid_point, unavailable_box,
+    uncertain_order, containing_box, first_fragment
+  };
+  Status status = Status::unavailable;
+  ClashPathTarget target;
+  Id path = none, instance = none; // first geometry leaf, selected occurrence
+  uint32_t containing = 0; // valid on a completed scan
+  bool tied = false;
+  std::optional<double> squared_distance; // point to center, owner units
+  std::optional<bool> saved_force_render;
+};
+
+class ClashFragmentIndex {
+  struct Impl;
+  std::shared_ptr<Impl> impl_;
+
+public:
+  // Keep source objects alive and unchanged. Both budgets are cumulative
+  // over distinct models. Queries on the immutable sources can run concurrently.
+  explicit ClashFragmentIndex(const Scene &, uint64_t max_paths = 20000000,
+                              uint64_t max_instances = 20000000);
+  explicit ClashFragmentIndex(const Project &, uint64_t max_paths = 20000000,
+                              uint64_t max_instances = 20000000);
+  ClashFragmentIndex(const Project &, std::span<const AnimatorFbx>,
+                     uint64_t max_paths, uint64_t max_instances);
+  ClashFragmentIndex(const Scene &&, uint64_t = 0, uint64_t = 0) = delete;
+  ClashFragmentIndex(const Project &&, uint64_t = 0, uint64_t = 0) = delete;
+  ClashFragmentIndex(const Project &&, std::span<const AnimatorFbx>, uint64_t,
+                     uint64_t) = delete;
+  // Same identity and status rules as ClashPathIndex::resolve. A null
+  // model means no source instance ranges are available for this target.
+  ClashFragments resolve(Id owner, Id block, Id item, size_t side) const &;
+  ClashFragments resolve(Id, Id, Id, size_t) const && = delete;
+  // Saved scene or NWF owner coordinates, before any outer references.
+  ClashForceCandidate force_candidate(Id owner, Id block, Id item,
+                                      size_t side) const;
+};
 } // namespace nwd
