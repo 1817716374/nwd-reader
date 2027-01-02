@@ -15,10 +15,7 @@ Name property_name(const ObjectGraph &g, Id id) {
     internal.append(*value.internal);
   return {std::string(value.display.value_or("")), std::move(internal)};
 }
-std::optional<std::string> legacy_label(const ObjectGraph &g, const Value &v) {
-  if (v.tag != 4)
-    return {};
-  auto s = resolve_string(g, v.string);
+std::string string_label(std::string_view s) {
   std::string out;
   out.reserve(s.size());
   for (size_t i = 0; i < s.size(); ++i) {
@@ -31,8 +28,22 @@ std::optional<std::string> legacy_label(const ObjectGraph &g, const Value &v) {
   }
   return out;
 }
+std::optional<std::string> legacy_label(const ObjectGraph &g, const Value &v) {
+  if (v.tag != 4)
+    return {};
+  return string_label(resolve_string(g, v.string));
+}
 // A display collision must not merge distinct typed source values.
+std::string string_key(uint32_t tag, bool is_null, std::string_view text) {
+  std::string key;
+  key.append(reinterpret_cast<const char *>(&tag), sizeof(tag));
+  key.append(reinterpret_cast<const char *>(&is_null), sizeof(is_null));
+  key.append(text);
+  return key;
+}
 std::optional<std::string> value_key(const ObjectGraph &g, const Value &v) {
+  if (v.tag == 4 || v.tag == 9)
+    return string_key(v.tag, v.string == none, resolve_string(g, v.string));
   std::string key;
   auto put = [&](const auto &x) {
     key.append(reinterpret_cast<const char *>(&x), sizeof(x));
@@ -48,11 +59,6 @@ std::optional<std::string> value_key(const ObjectGraph &g, const Value &v) {
   case 15:
   case 16:
     put(v.integer);
-    break;
-  case 4:
-  case 9:
-    put(v.string == none);
-    key.append(resolve_string(g, v.string));
     break;
   case 8:
     put(v.reference.graph);
@@ -97,6 +103,11 @@ struct PropertyLocatorIndex::Impl {
 PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
                                            PropertyIndexOptions options) {
   auto out = std::make_shared<Impl>();
+  const auto &scalars = options.scalars;
+  if (scalars)
+    detail::require(scalars->source_version &&
+                        !metadata_registry(scalars->profile).empty(),
+                    "scalar index requires a stream version and profile");
   uint64_t remaining = options.max_entries;
   uint64_t remaining_bytes = options.max_label_bytes;
   auto charge_bytes = [&](size_t size) {
@@ -118,8 +129,20 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
       if (ref.object == none)
         continue;
       const auto &attribute = resolve_object(m, ref);
-      if (attribute.type != 84 && attribute.type != 86)
-        continue;
+      if (attribute.type != 84 && attribute.type != 86) {
+        if (!scalars)
+          continue;
+        if (attribute.type == 64 || attribute.type == 66 || attribute.type == 67) {
+          if (!scalars->nat64_display)
+            continue;
+        } else if ((attribute.type != 74 && attribute.type != 76) ||
+                   !scalars->text_display)
+          continue;
+        if (attribute.type == 76 && *scalars->source_version < 5 &&
+            !scalar_attribute(m.graphs[ref.graph], ref.object,
+                              *scalars->source_version, scalars->profile))
+          continue;
+      }
       if (!options.include_internal && (attribute.flags & 0x20000))
         continue;
       if (attribute.class_name == none)
@@ -141,29 +164,25 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
     auto &category = out->categories[std::move(category_name)];
     charge();
     category.records.push_back({ref, none});
-    detail::require(a.properties.size() < none,
-                    "property index property limit");
-    for (Id i = 0; i < a.properties.size(); ++i) {
-      const auto &p = a.properties[i];
-      if (p.name == none)
-        continue;
-      PropertyReference source{ref, i};
-      auto name = property_name(g, p.name);
+    auto group = [&](PropertyReference source,
+                     Name name) -> Impl::PropertyGroup & {
       if (category.properties.find(name) == category.properties.end())
         charge_name(name);
       auto &property = category.properties[std::move(name)];
       charge();
       property.records.push_back(source);
-      auto label = options.format_value ? options.format_value(m, source)
-                                        : legacy_label(g, p.value);
+      return property;
+    };
+    auto add = [&](Impl::PropertyGroup &property, std::optional<std::string> label,
+                   std::optional<std::string> key) {
+      const auto source = property.records.back();
       if (!label) {
         property.incomplete_labels = true;
-        continue;
+        return;
       }
-      auto key = value_key(g, p.value);
       if (!key) {
         property.unsupported_values = true;
-        continue;
+        return;
       }
       if (property.values.find(*label) == property.values.end()) {
         charge_bytes(label->size());
@@ -176,6 +195,36 @@ PropertyLocatorIndex::PropertyLocatorIndex(const Model &m,
         value->second.ambiguous = true;
       charge();
       value->second.records.push_back(source);
+    };
+    if (a.type != 84 && a.type != 86) {
+      const auto field = scalar_attribute(g, ref.object, *scalars->source_version,
+                                          scalars->profile);
+      detail::require(field.has_value(), "missing scalar attribute");
+      const bool numeric = field->field == ScalarField::nat64_value;
+      const auto &display =
+          numeric ? *scalars->nat64_display : *scalars->text_display;
+      const auto text = field->text();
+      // A generated string uses the same tag and null marker as a stored
+      // string. Keep the unflattened text for detecting label collisions.
+      auto key = string_key(4, !text, text.value_or(""));
+      auto &property = group(
+          {ref, none, field->field},
+          {display, std::string(1, '\0').append(field->property_key())});
+      add(property, string_label(text.value_or("")), std::move(key));
+      continue;
+    }
+    detail::require(a.properties.size() < none,
+                    "property index property limit");
+    for (Id i = 0; i < a.properties.size(); ++i) {
+      const auto &p = a.properties[i];
+      if (p.name == none)
+        continue;
+      PropertyReference source{ref, i};
+      auto &property = group(source, property_name(g, p.name));
+      auto label = options.format_value ? options.format_value(m, source)
+                                        : legacy_label(g, p.value);
+      auto key = label ? value_key(g, p.value) : std::nullopt;
+      add(property, std::move(label), std::move(key));
     }
   }
   impl_ = std::move(out);

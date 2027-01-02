@@ -90,6 +90,8 @@ static constexpr std::string_view item_names[]{
     "LcOaNodeMaterial",       "LcOaNodeSourceFile",
     "LcOaNodeLayer",          "LcOaPartitionFilename",
     "LcOpItemPropCreator",    "LcOaUnit"};
+constexpr unsigned nat64_name = std::size(item_names) + 1;
+constexpr unsigned text_name = nat64_name + 1;
 } // namespace
 std::optional<NodeIcon> node_icon(const Model &model, Id path,
                                   uint32_t version) {
@@ -146,7 +148,9 @@ struct NodeQuery::Impl {
 
   bool needs_guid = false, needs_state = false;
   std::unique_ptr<ObjectGraph> icons;
-  std::array<Name, 15> standards;
+  std::array<Name, text_name + 1> standards;
+  // Only the modern name profile supplies type-specific default categories.
+  std::vector<Name> defaults;
   enum class NameUse { item_category, category, property };
   Name normalize(Name input) const {
     if (options.resolve_name) {
@@ -537,10 +541,15 @@ struct NodeQuery::Impl {
       if (options.stored_fields_only && a.type != 84 && a.type != 86 &&
           a.type != 184)
         continue;
-      if (a.class_name == none)
-        return result(Status::name_context);
-      const auto candidate_name =
-          normalize(name(model.graphs[candidate.graph], a.class_name));
+      Name candidate_name;
+      if (a.class_name != none) {
+        candidate_name =
+            normalize(name(model.graphs[candidate.graph], a.class_name));
+      } else {
+        if (a.type >= defaults.size() || !defaults[a.type].available)
+          return result(Status::name_context);
+        candidate_name = defaults[a.type];
+      }
       const auto hit =
           compare(*c.category, candidate_name, flags, NameUse::category);
       if (!known(hit))
@@ -560,9 +569,14 @@ struct NodeQuery::Impl {
     const auto &a = resolve_object(model, *attribute);
     if (a.type == 184)
       return schema(c, model, *attribute);
-    // Other attributes create their property vectors through class-specific
-    // functions. A known class name alone cannot prove an empty vector.
-    if (a.type != 84 && a.type != 86)
+    const bool numeric = a.type == 64 || a.type == 66 || a.type == 67;
+    const bool text = a.type == 74 || a.type == 76;
+    if (!numeric && !text && a.type != 84 && a.type != 86)
+      return result(Status::property_context);
+    if (a.type == 76 && a.class_name != none &&
+        options.source_version.value_or(0) < 5 &&
+        metadata_name(g, a.class_name).internal.value_or("").starts_with(
+            "LcOaBinaryAttributeProxy__"))
       return result(Status::property_context);
     const auto synthetic = standard(*c.property, 1, flags, NameUse::property);
     if (!known(synthetic) && a.name != none)
@@ -570,6 +584,39 @@ struct NodeQuery::Impl {
     if (synthetic == Status::match && a.name != none) {
       auto r = existing_string(c, a.name, g, model.graphs);
       r.source = PropertyReference{*attribute, none};
+      return finish_property(c, r);
+    }
+    if (numeric || text) {
+      const auto hit = standard(*c.property, numeric ? nat64_name : text_name,
+                                flags, NameUse::property);
+      if (hit != Status::match)
+        return finish_property(c, result(hit));
+      auto r = truth(true);
+      if (*op != SearchOperator::has_property &&
+          *op != SearchOperator::no_property) {
+        auto evaluate = [&](MetadataRegistry profile, uint32_t version) {
+          auto field = scalar_attribute(g, attribute->object, version, profile);
+          return field ? generated_string(c, field->text())
+                       : result(Status::property_context);
+        };
+        // Until the source version is known, a DWG number may be rendered
+        // differently on the two sides of the compatibility boundary.
+        const auto profile = options.scalar_profile.value_or(
+            MetadataRegistry::manage_2026);
+        r = evaluate(profile, options.source_version.value_or(449));
+        if (numeric && !options.source_version &&
+            (profile == MetadataRegistry::manage_2026 ||
+             profile == MetadataRegistry::freedom_2027) &&
+            r.status != evaluate(profile, 448).status)
+          r = result(Status::property_context);
+        if (numeric && !options.scalar_profile &&
+            r.status != evaluate(MetadataRegistry::exporter_2017,
+                                 options.source_version.value_or(449)).status)
+          r = result(Status::property_context);
+      }
+      r.source = PropertyReference{*attribute, none,
+                                   numeric ? ScalarField::nat64_value
+                                           : ScalarField::text};
       return finish_property(c, r);
     }
     auto unknown = truth(false);
@@ -601,6 +648,9 @@ NodeQuery::NodeQuery(const ObjectGraph &graph,
                      NodeSearchOptions options) {
   require(source.size() <= options.max_conditions && source.size() < none,
           "node query condition limit");
+  if (options.scalar_profile)
+    require(!metadata_registry(*options.scalar_profile).empty(),
+            "invalid scalar query profile");
   auto out = std::make_shared<Impl>();
   out->graph = &graph;
   out->options = std::move(options);
@@ -614,15 +664,32 @@ NodeQuery::NodeQuery(const ObjectGraph &graph,
     auto [it, inserted] = labels.emplace(key, label);
     require(inserted || it->second == label, "conflicting query display names");
   }
-  for (unsigned i = 0; i < out->standards.size(); ++i) {
+  auto standard = [&](std::string_view key) {
     Name n;
-    n.value.internal = i ? item_names[i - 1] : "LcOaNode";
+    n.value.internal = key;
     n.display_known = false;
-    if (auto label = labels.find(*n.value.internal); label != labels.end()) {
+    if (auto label = labels.find(key); label != labels.end()) {
       n.value.display = label->second;
       n.display_known = true;
     }
-    out->standards[i] = out->normalize(n);
+    return out->normalize(n);
+  };
+  out->standards[0] = standard("LcOaNode");
+  for (unsigned i = 1; i < nat64_name; ++i)
+    out->standards[i] = standard(item_names[i - 1]);
+  if (out->options.serialized_properties && !out->options.stored_fields_only) {
+    out->standards[nat64_name] = standard("LcOaNat64AttributeValue");
+    out->standards[text_name] = standard("LcOaTextAttributeText");
+    if (out->options.name_profile == NodeNameProfile::modern_2026) {
+      out->defaults.resize(201);
+      for (Id i = 0; i < out->defaults.size(); ++i) {
+        auto key = default_attribute_category(i, MetadataRegistry::manage_2026);
+        if (key.empty())
+          out->defaults[i].available = false;
+        else
+          out->defaults[i] = standard(key);
+      }
+    }
   }
   out->conditions.reserve(source.size());
   for (const auto &c : source) {
@@ -642,7 +709,7 @@ NodeQuery::NodeQuery(const ObjectGraph &graph,
       v.dispatch = out->standard(*v.category, 0, c.options,
                                  Impl::NameUse::item_category);
     if (v.dispatch == Status::match && v.property) {
-      for (unsigned i = 1; i < out->standards.size(); ++i) {
+      for (unsigned i = 1; i < nat64_name; ++i) {
         auto hit =
             out->standard(*v.property, i, c.options, Impl::NameUse::property);
         if (!known(hit)) {

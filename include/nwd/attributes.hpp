@@ -13,6 +13,42 @@ struct MetadataName {
 MetadataName metadata_name(const ObjectGraph &, Id owner);
 MetadataName metadata_name(const ObjectGraph &&, Id) = delete;
 
+// Default internal category when an attribute has no explicit class.
+// Empty for an unverified type/profile. Display names require locale data.
+std::string_view default_attribute_category(uint32_t type,
+                                            MetadataRegistry profile) noexcept;
+
+// Generated string properties of Nat64 (64/66/67) and Text (74/76).
+// Numeric text lives in this object. Text attributes borrow the graph.
+// A serialized null string is distinct from an allocated empty string.
+struct ScalarAttribute {
+  Id owner = none, class_name = none;
+  ScalarField field = ScalarField::none;
+  uint32_t flags = 0; // unmodified wire flags
+  bool internal() const noexcept { return (flags & 0x20000u) != 0; }
+  bool stable_id() const noexcept {
+    return field == ScalarField::nat64_value && (flags & 0x01000000u);
+  }
+  uint64_t number = 0; // exact bits, Nat64 only
+  bool hexadecimal = false;
+  std::string_view property_key() const noexcept;
+  std::optional<std::string_view> text() const & noexcept;
+  std::optional<std::string_view> text() const && = delete;
+
+private:
+  std::optional<std::string_view> stored_;
+  std::array<char, 20> digits_{};
+  uint8_t length_ = 0;
+  friend std::optional<ScalarAttribute> scalar_attribute(
+      const ObjectGraph &, Id, uint32_t, MetadataRegistry);
+};
+// Returns nullopt for unrelated objects, including legacy binary proxies.
+std::optional<ScalarAttribute> scalar_attribute(const ObjectGraph &, Id owner,
+                                                uint32_t source_version,
+                                                MetadataRegistry profile);
+std::optional<ScalarAttribute> scalar_attribute(const ObjectGraph &&, Id,
+                                                uint32_t, MetadataRegistry) = delete;
+
 // Name views and direct payloads borrow the graph. A legacy text proxy owns
 // its converted bytes. The underlying Object is always left unchanged.
 struct BinaryAttribute {

@@ -1,5 +1,6 @@
 #include "internal.hpp"
 #include <nwd/attributes.hpp>
+#include <charconv>
 #include "xref_string.hpp"
 #include <map>
 #include "spatial_rules.hpp"
@@ -1455,6 +1456,8 @@ public:
     case 74:
     case 76:
       common(o);
+      require(version < 41 || !(o.flags & 0x10000),
+              "invalid scalar attribute property-vector flag");
       if (version < 22) {
         o.name = str();
         if (o.type == 76)
@@ -1466,6 +1469,8 @@ public:
     case 66:
     case 67:
       common(o);
+      require(version < 41 || !(o.flags & 0x10000),
+              "invalid scalar attribute property-vector flag");
       o.wide.push_back(r.u64());
       // Older explicit subclasses append names after the numeric value.
       // The anonymous form has only the class name.
@@ -2168,6 +2173,76 @@ MetadataName metadata_name(const ObjectGraph &graph, Id owner) {
           bool(flags & detail::internal_replaced)};
 }
 
+std::string_view ScalarAttribute::property_key() const noexcept {
+  if (field == ScalarField::nat64_value)
+    return "LcOaNat64AttributeValue";
+  if (field == ScalarField::text)
+    return "LcOaTextAttributeText";
+  return {};
+}
+std::optional<std::string_view> ScalarAttribute::text() const & noexcept {
+  if (field == ScalarField::nat64_value)
+    return std::string_view(digits_.data(), length_);
+  return stored_;
+}
+
+std::optional<ScalarAttribute> scalar_attribute(const ObjectGraph &g, Id owner,
+                                                uint32_t version,
+                                                MetadataRegistry profile) {
+  using detail::require;
+  require(owner < g.objects.size(), "scalar attribute owner");
+  const auto &a = g.objects[owner];
+  const bool text = a.type == 74 || a.type == 76;
+  if (!text && a.type != 64 && a.type != 66 && a.type != 67)
+    return {};
+  require(!metadata_registry(profile).empty(), "invalid scalar profile");
+  ScalarAttribute out;
+  out.owner = owner;
+  out.class_name = a.class_name;
+  out.flags = a.flags;
+  const auto cls = a.class_name == none
+                       ? std::string_view{}
+                       : metadata_name(g, a.class_name).internal.value_or("");
+  if (text) {
+    if (version < 5 && a.type == 76 &&
+        cls.starts_with("LcOaBinaryAttributeProxy__"))
+      return {};
+    require(a.strings.size() == 1, "invalid text attribute");
+    out.field = ScalarField::text;
+    if (a.strings[0] != none) {
+      const auto s = resolve_string(g, a.strings[0]);
+      out.stored_ = s.substr(0, s.find('\0'));
+    }
+    return out;
+  }
+  require(a.wide.size() == 1, "invalid Nat64 attribute");
+  out.field = ScalarField::nat64_value;
+  out.number = a.wide.front();
+  if (profile == MetadataRegistry::exporter_2017 ||
+      profile == MetadataRegistry::freedom_2013) {
+    out.hexadecimal = cls != "LcDgnElementId" && cls != "LcAcRevitElementId" &&
+                      cls != "LcRevitId";
+  } else {
+    // Before 22 the explicit subclass name follows the numeric payload.
+    // It was not yet available to the base reader's DWG conversion.
+    out.hexadecimal = (a.flags & 0x02000000u) ||
+                      (version >= 22 && version < 449 &&
+                       cls == "LcOpDwgEntityAttrib");
+  }
+  auto first = out.digits_.data(), last = first + out.digits_.size();
+  const auto r =
+      out.hexadecimal
+          ? std::to_chars(first, last, out.number, 16)
+          : std::to_chars(first, last, std::bit_cast<int64_t>(out.number));
+  require(r.ec == std::errc{}, "Nat64 formatting");
+  if (out.hexadecimal)
+    for (auto p = first; p != r.ptr; ++p)
+      if (*p >= 'a' && *p <= 'f')
+        *p -= 'a' - 'A';
+  out.length_ = static_cast<uint8_t>(r.ptr - first);
+  return out;
+}
+
 std::optional<BinaryAttribute> binary_attribute(const ObjectGraph &graph,
                                                 Id owner, uint32_t version,
                                                 uint64_t max_bytes) {
@@ -2666,6 +2741,44 @@ std::span<const std::string_view> metadata_registry(MetadataRegistry profile) no
     return names;
   }
   return {};
+}
+std::string_view default_attribute_category(uint32_t type,
+                                            MetadataRegistry profile) noexcept {
+  if (profile != MetadataRegistry::manage_2026 &&
+      profile != MetadataRegistry::freedom_2027)
+    return {};
+  switch (type) {
+  case 31:
+    return "LcOaMaterial";
+  case 38:
+  case 39:
+  case 40:
+  case 41:
+    return "LcOaTransform";
+  case 77:
+  case 79:
+    return "LcOaURLAttribute";
+  case 200:
+    return "LcOaProteinMaterialAttribute";
+  case 64:
+  case 66:
+  case 68:
+  case 70:
+  case 71:
+  case 74:
+  case 76:
+  case 84:
+  case 86:
+  case 88:
+  case 92:
+  case 97:
+  case 98:
+  case 180:
+  case 184:
+    return registry_names[type];
+  default:
+    return {};
+  }
 }
 Id metadata_type_id(std::string_view name, MetadataRegistry profile) noexcept {
   const auto names = metadata_registry(profile);

@@ -126,6 +126,9 @@ struct NodeSearchOptions {
   uint64_t max_parent_steps = 1000000;
   // Borrowed from the same source file as the model, valid for this query.
   std::optional<std::span<const SchemaDefinition>> schemas;
+  // Value formatting is independent of the name comparison profile.
+  // Without a profile, only unambiguous scalar results are used.
+  std::optional<MetadataRegistry> scalar_profile;
 };
 struct NodePathText {
   NodeMatch status = NodeMatch::match;
@@ -173,7 +176,7 @@ struct ZoneEvaluation {
 };
 struct SelectionSearchOptions {
   NodeSearchOptions query; // schemas and source_version come from each Scene
-  // Opt into direct property-tree scopes (types 84/86). Display labels
+  // Opt into direct property-tree scopes and optional scalars. Display labels
   // and internal attribute visibility use the same policy as
   // PropertyLocatorIndex.
   std::optional<PropertyIndexOptions> property_tree;

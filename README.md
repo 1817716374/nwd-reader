@@ -3867,6 +3867,51 @@ void visit_property_names(const nwd::Model& model, nwd::Reference ref, Emit emit
 
 `metadata_name` borrows strings from the graph. Wire versions 0–2 store only the display name. A missing or empty internal name can fall back to the display name. For UTF-8 streams the reader follows the newer loader's handling of old data, including replacement of malformed internal sequences before wire version 407. Inspect `display_from_internal`, `internal_from_display` and the two `*_replaced` flags for fallback and conversion. The original display and internal IDs remain in the name object's `strings[0]` and `strings[1]`. This view excludes application resource translations and system code page conversions.
 
+## 数字与文本属性 / Nat64 and text attributes
+
+`scalar_attribute` 读取节点直接挂接的 Nat64（64、66、67）和文本（74、76）属性。用引用所在模型的图与源场景版本。数字保留全部 64 位，显示文本按所选产品规则生成。文本字段区分空字符串与空引用。其他对象及旧二进制代理返回 `nullopt`。
+
+Use the graph containing the attribute and its source scene's stream version. The profile selects the display rules independently of the stream. Nat64 retains every bit of the original number. Text distinguishes an empty string from a null reference. Unrelated objects and legacy binary proxies return `nullopt`.
+
+```cpp
+#include <nwd/attributes.hpp>
+#include <nwd/search.hpp>
+
+// scene owns model, ref is a non-null entry in the node's attributes.
+auto field = nwd::scalar_attribute(model.graphs.at(ref.graph), ref.object,
+                                   scene.version, nwd::MetadataRegistry::manage_2026);
+if (field) {
+    auto key = field->property_key();
+    auto text = field->text();  // keep field and the graph alive
+    if (field->field == nwd::ScalarField::nat64_value) {
+        auto raw = field->number;
+        bool stable = field->stable_id();
+        bool hex = field->hexadecimal;
+    }
+}
+
+nwd::NodeSearchOptions query;
+query.serialized_properties = true;
+query.source_version = scene.version;
+query.name_profile = nwd::NodeNameProfile::modern_2026;
+query.scalar_profile = nwd::MetadataRegistry::manage_2026;
+
+nwd::PropertyIndexOptions options;
+auto& scalars = options.scalars.emplace();
+scalars.source_version = scene.version;
+scalars.nat64_display = "Value";  // use the target locale's labels
+scalars.text_display = "Text";
+nwd::PropertyLocatorIndex index(model, options);
+```
+
+- `text()` 借用数字结果或图内字符串。内部属性键为 `LcOaNat64AttributeValue` 和 `LcOaTextAttributeText`。数字可以显示为带符号十进制或大写十六进制。用 `number` 取得原始位值。
+- 节点查询中，`stored_fields_only` 排除生成字段。现代名称规则仅在没有显式类别时补入已知的内部类别名。按显示名称搜索时用 `standard_display_names` 提供对应语言的标签。缺少名称或不同格式规则影响判断时，检查 `name_context` 或 `property_context`。
+- 属性树索引只收录具有显式类别且提供了对应显示标签的标量。通过 `SelectionSearchOptions::property_tree` 使用时，每个模型自动采用所属场景版本。生成字段的 `PropertyReference::property` 为 `none`，用 `scalar` 判断字段，再通过 `attribute` 取源对象。
+
+- Keep the result and graph alive while using `text()`. Keys are `LcOaNat64AttributeValue` and `LcOaTextAttributeText`. Use `number` for the raw bits regardless of signed decimal or uppercase hexadecimal display.
+- In node queries, `stored_fields_only` excludes generated fields. Modern name matching supplies known internal category names only when an explicit class is absent. Supply localized labels via `standard_display_names`. Check for `name_context` or `property_context` when names are unavailable or missing format settings can change a match.
+- The property tree indexes scalars only for explicit categories and configured field labels. With `SelectionSearchOptions::property_tree`, each model uses its owning scene's version. Generated fields set `PropertyReference::property` to `none`. Read `scalar` to identify the field and `attribute` to locate its source.
+
 ## 二进制属性与分页归属 / Binary attributes and property pages
 
 对采用独立逻辑树的模型，传入 `model.paths[i].object` 作为节点编号。共享节点只在首次前序访问时消耗页记录。所有路径共用该节点的属性。若只需导出一次，可按模型内的节点编号去重。示例采用严格策略，发现跨页、空记录、非属性对象或未核实类型时暂停导出。原始引用仍保存在 `Object::attributes`。

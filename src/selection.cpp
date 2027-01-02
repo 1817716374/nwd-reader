@@ -640,11 +640,18 @@ struct MembershipReader {
   bool property_paths(const Model &m, SavedItemLocation source,
                       Occurrence where, Id part,
                       const SelectionLocatorPath &path, Emit emit) {
-    if (!properties.contains(&m))
+    auto index = properties.find(&m);
+    if (index == properties.end()) {
       work(m.paths.size());
-    auto &index =
-        properties.try_emplace(&m, m, *search->property_tree).first->second;
-    auto found = index.resolve(path);
+      const auto &options = *search->property_tree;
+      if (options.scalars) {
+        auto local = options;
+        local.scalars->source_version = context.target(where.first)->version;
+        index = properties.try_emplace(&m, m, std::move(local)).first;
+      } else
+        index = properties.try_emplace(&m, m, options).first;
+    }
+    auto found = index->second.resolve(path);
     record(stats.property_scopes.size());
     stats.property_scopes.push_back(
         {source, part, where.first, where.second, found.status});
@@ -652,7 +659,7 @@ struct MembershipReader {
       return false;
     work(found.records.size());
     for (auto &row : found.records) {
-      auto owners = index.owners(row.attribute);
+      auto owners = index->second.owners(row.attribute);
       work(owners.size());
       for (auto id : owners)
         emit(id);

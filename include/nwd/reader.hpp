@@ -5888,9 +5888,11 @@ public:
   SelectionLocatorResult resolve(std::string_view owner_chunk,
                                  const SelectionLocator &) const;
 };
+enum class ScalarField : uint8_t { none, nat64_value, text };
 struct PropertyReference {
   Reference attribute; // source Model.graphs attribute object
-  Id property = none;  // Object.properties; none denotes the category itself
+  Id property = none;  // Object.properties index, or none for non-vector fields
+  ScalarField scalar = ScalarField::none;
 };
 // Borrowed source context. graphs is needed only for name-valued references.
 struct SearchValueView {
@@ -5931,6 +5933,14 @@ bool search_storage_type_equal(const Value &, const Value &) noexcept;
 SearchValueStatus search_value_match(SearchOperator, SearchValueView candidate,
                                      SearchValueView target,
                                      const SearchValueOptions & = {});
+// Opt in to generated fields by supplying their localized display names.
+// For a stand-alone index supply the scene's stream version. Project and
+// scene selection readers set it from the owner of each model.
+struct ScalarIndexOptions {
+  MetadataRegistry profile = MetadataRegistry::manage_2026;
+  std::optional<uint32_t> source_version;
+  std::optional<std::string> nat64_display, text_display;
+};
 struct PropertyIndexOptions {
   bool include_internal = false;
   uint64_t max_entries = 20000000;
@@ -5941,6 +5951,9 @@ struct PropertyIndexOptions {
   // are known. Return nullopt when the display context cannot format a value.
   std::function<std::optional<std::string>(const Model &, PropertyReference)>
       format_value;
+  // format_value only receives vector fields. Scalar labels are derived
+  // from the profile and the source bytes.
+  std::optional<ScalarIndexOptions> scalars;
 };
 enum class PropertyLocatorStatus {
   resolved,
@@ -5957,8 +5970,8 @@ struct PropertyLocatorResult {
   // Borrowed from the index; records retain source graph/property identities.
   std::span<const PropertyReference> records;
 };
-// Indexes directly attached serialized property attributes (types84/86).
-// Application/plugin-generated property categories are not stored here.
+// Index directly attached property vectors and optional scalar attributes.
+// No application plugins are invoked.
 class PropertyLocatorIndex {
   struct Impl;
   std::shared_ptr<const Impl> impl_;
