@@ -61,6 +61,26 @@ inline const ObjectGraph *page_graph(const Geometry &g) noexcept {
 
 // Enumerate definitions once, not every path through aliased brushes or
 // shared roots. A page owns one graph even when it nests more geometries.
+template <class Visit, class External>
+void visit_model_graphs(const Model &m, Visit visit, External external) {
+  // Projected historical records already occur in graph 0. Only visit
+  // actual geometry-store pages here, preserving their wire order.
+  size_t count = m.geometries.size();
+  if (m.inline_projection && !m.inline_projection->geometries.empty())
+    count = m.inline_projection->geometries.front().value;
+  require(count <= m.geometries.size() && count < none && m.graphs.size() < none,
+          "inline projection geometry range");
+  for (Id i = 0; i < count; ++i) {
+    const auto &g = m.geometries[i];
+    if (g.external)
+      external(ModelRecord{ModelRecordScope::geometry, i}, i, *g.external);
+    if (auto *graph = page_graph(g))
+      visit(*graph, {ModelRecordScope::geometry_page, i});
+  }
+  for (Id i = 0; i < m.graphs.size(); ++i)
+    visit(m.graphs[i], {ModelRecordScope::metadata, i});
+  visit(m.shared_nodes, {ModelRecordScope::shared_nodes});
+}
 template <class External, class Drawing, class Presenter>
 void visit_model_resources(const Model &m, External external, Drawing drawing,
                            Presenter presenter) {
@@ -93,22 +113,7 @@ void visit_model_resources(const Model &m, External external, Drawing drawing,
       presenter(where, graph);
     }
   };
-  // Projected historical records already occur in graph 0. Only visit
-  // actual geometry-store pages here, preserving their wire order.
-  size_t count = m.geometries.size();
-  if (m.inline_projection && !m.inline_projection->geometries.empty())
-    count = m.inline_projection->geometries.front().value;
-  require(count <= m.geometries.size(), "inline projection geometry range");
-  for (Id i = 0; i < count; ++i) {
-    const auto &g = m.geometries[i];
-    if (g.external)
-      external(ModelRecord{ModelRecordScope::geometry, i}, i, *g.external);
-    if (auto *graph = page_graph(g))
-      visit(*graph, {ModelRecordScope::geometry_page, i});
-  }
-  for (Id i = 0; i < m.graphs.size(); ++i)
-    visit(m.graphs[i], {ModelRecordScope::metadata, i});
-  visit(m.shared_nodes, {ModelRecordScope::shared_nodes});
+  visit_model_graphs(m, visit, external);
 }
 inline void read_external_header(Cursor &r, ExternalGeometry &e) {
   e.loader = r.string(&e.null_strings[0]);

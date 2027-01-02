@@ -2511,6 +2511,53 @@ void inspect_materials(const nwd::Project &project, nwd::Id model_node) {
 
 `exact(node, path, node_scope)` returns indices into `bindings().assignments()`, including overridden and null records. File indices refer to the project's `presenter_resources` and `inline_presenter_resources`, respectively. Results borrow the index. Only `unassigned` indicates that no saved user material was found. Inspect the raw records for diagnostic states. The lookup follows the 2013 dictionary rules. Inline model attributes, appearance overrides, texture coordinates and final rendering are separate.
 
+**材质通道与图片引用 / Material channels and images**
+
+启用 `reader.products` 后，为每个工程构建一次 `PresenterMaterialLibrary`。用 `saved(*hit.assignment)` 查找已绑定的材质，或遍历 `definitions()` 读取所有定义，包括未绑定项和存根。多个模型出现位置可以共用一份材质。以下示例按结构树路径列出归档材质中的凹凸贴图。
+
+Enable `reader.products` and build one `PresenterMaterialLibrary` per project. Use `saved(*hit.assignment)` for a bound material or iterate `definitions()` to include unbound records and stubs. Multiple model occurrences can reference the same definition. This example lists archived bump maps by hierarchy path.
+
+```cpp
+#include <nwd/presenter_materials.hpp>
+#include <iostream>
+
+void list_bump_maps(const nwd::Project &project, nwd::Id model_node) {
+  nwd::PresenterMaterialIndex bindings(project);
+  nwd::PresenterMaterialLibrary materials(project);
+  const auto paths = bindings.paths(model_node);
+  for (nwd::Id path = 0; path < paths.size(); ++path) {
+    const auto &hit = paths[path];
+    if (hit.status != nwd::PresenterMaterialStatus::matched)
+      continue;
+    auto mat = materials.saved(*hit.assignment);
+    if (!mat || mat->incomplete || mat->conflicting)
+      continue;
+    auto input = mat->channel(nwd::PresenterShaderClass::displacement);
+    if (input->type_name != "wrapped bump map")
+      continue;
+    for (const auto &arg : input->arguments) {
+      if (arg.resource == nwd::none)
+        continue;
+      const auto &file = project.presenter_resources.at(arg.resource);
+      std::cout << path << ' ' << file.raw_path << ' ' << file.status << '\n';
+    }
+  }
+}
+```
+
+| 查询 / Query | 返回内容 / Result |
+| --- | --- |
+| `channel(role)` | 颜色、反射、透明、位移、纹理空间各自的着色器和参数 / Shader and arguments for colour, reflectance, transparency, displacement or texture space |
+| `reflectance()` | 反射参数、标量折射率及按 RGB 排列的吸收和折射分量 / Reflection parameters, scalar refraction and separate RGB absorption and refraction components |
+| `displacement()` | 位移幅度、比例、细节等原始值 / Saved amplitudes, scale, detail and related values |
+| `st_layout()` | S/T 缩放与偏移、旋转、原点选项和模式编号 / S/T scale and offset, rotation, offset centre and mode codes |
+| `uses(id)` / `inline_uses(id)` | 从两类图片引用反查材质定义、通道和参数序号 / Look up definitions, channels and argument positions by archive or inline resource ID |
+| `layers(source, model)` | 模型内联材质的路径附着链 / Per-path chains of inline material attributes |
+
+对于内联属性，先取 `paths[path].layer`，再按 `layers[id].previous` 回溯到 `nwd::none`。每条记录的 `definition` 是材质库下标。链中保留同一属性的重复出现，独立于用户材质和外观覆盖。旧式和内联参数使用 `inline_resource` 访问 `project.inline_presenter_resources`。同名参数有多条时遍历 `arguments`。文件下标标识引用，文件可能缺失。工程需保持不变，使用返回的指针时请保留工程和材质库。
+
+For inline attributes start at `paths[path].layer` and follow `layers[id].previous` until `nwd::none`. Each layer's `definition` indexes the library. Repeated attachments stay separate from user material bindings and appearance overrides. Use `inline_resource` with `project.inline_presenter_resources` for legacy and inline arguments. Iterate `arguments` for repeated names. A resource index identifies a reference even if the file is missing. Keep the unchanged project and library alive while using returned pointers.
+
 **纹理空间和顶点通道 / Texture space and vertex channels**
 
 `PresenterTextureIndex` 可直接从工程构建，也可以复用 `PresenterMaterialIndex` 的绑定表。按 2013 版规则，`resolve(node, path)` 只查当前共享节点的纹理空间，路径键仍可用 `exact` 查看。没有显式映射时，读取该节点首次出现的路径子树。每个片段都有 UV 时推断为 `explicit_uv`，有片段明确缺少 UV 时推断为 `box`。空子树也会得到前者，需检查 `fragments`。旧版关联不完整或缺少必要的几何信息时检查 `status`。
