@@ -3514,6 +3514,10 @@ struct SavedComment {
   int32_t status = 0;
   // True only for an explicit null marker in the serialized comment.
   bool author_is_null = false, text_is_null = false;
+  // Since 454 a nonempty author name is followed by a separate account ID.
+  // A present ID can itself contain an explicit null or empty string.
+  std::optional<std::string> author_id;
+  bool author_id_is_null = false;
   // This field uses a different enumeration from ClashResult::status.
   std::optional<SavedCommentStatus> named_status(uint32_t version) const noexcept {
     if (version < 52 || status < 0 || status > 3)

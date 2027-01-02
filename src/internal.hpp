@@ -203,16 +203,24 @@ inline void validate_publish_attribute_flags(uint32_t flags, uint32_t version) {
   require(version < 41 || !(flags & 0x10000),
           "invalid publish attribute property-vector flag");
 }
+// Only fragment arrays and arrays written by PathLinkMap use this width
+// switch. Individual links, selection groups and object IDs remain 32-bit.
+inline uint32_t fragment_link_count(Cursor &r, uint32_t version,
+                                    uint64_t limit) {
+  const uint64_t n = version >= 453 ? r.u64() : r.u32();
+  require(n < none && n <= limit && n <= (r.data.size() - r.pos) / 4,
+          "fragment or path count outside stream/resource limit");
+  return static_cast<uint32_t>(n);
+}
 inline void read_find_selection(Cursor &r, SavedSelection &out,
-                                uint64_t limit, bool has_locator = true) {
+                                uint64_t limit, uint32_t version,
+                                bool has_locator = true) {
   if (has_locator)
     out.locator = r.string();
   else
     out.locator.clear();
   if (out.locator.empty()) {
-    auto n = r.u32();
-    require(n <= limit && n <= (r.data.size() - r.pos) / 4,
-            "find selection path count outside stream/resource limit");
+    auto n = fragment_link_count(r, version, limit);
     for (uint32_t i = 0; i < n; ++i)
       out.path_links.push_back(r.u32());
   }

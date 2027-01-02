@@ -396,7 +396,7 @@ class GraphReader {
       return raw != 0;
     };
     auto selection = [&](SavedSelection &v) {
-      read_find_selection(r, v, options.max_objects);
+      read_find_selection(r, v, options.max_objects, version);
     };
     switch (type) {
     case 150:
@@ -657,8 +657,8 @@ class GraphReader {
           o.integers.push_back(static_cast<Id>(selected.size()));
           o.integers.insert(o.integers.end(), selected.begin(), selected.end());
         } else {
-          const auto paths = count();
-          require(paths <= budget, "saved material path limit");
+          const auto paths = fragment_link_count(
+              r, version, std::min<uint64_t>(options.max_objects, budget));
           budget -= paths;
           o.integers.push_back(paths);
           for (uint32_t k = 0; k < paths; ++k)
@@ -1796,6 +1796,8 @@ public:
   }
   void shared() {
     auto n = count();
+    require(n < none && n <= (r.data.size() - r.pos) / 4,
+            "truncated shared node dictionary");
     properties(n);
   }
 };

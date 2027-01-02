@@ -114,9 +114,16 @@ template <class T> void mix(size_t &h, const T &v) {
 }
 struct CommentKey {
   const SavedComment *p;
+  std::string_view author_key() const {
+    return has_account() ? *p->author_id : p->author;
+  }
+  bool has_account() const {
+    return p->author_id && !p->author_id->empty() && p->author_id->front();
+  }
   bool operator==(const CommentKey &b) const {
     return p->id == b.p->id && p->timestamp == b.p->timestamp &&
-           p->status == b.p->status && p->author == b.p->author &&
+           p->status == b.p->status && has_account() == b.has_account() &&
+           author_key() == b.author_key() &&
            p->text == b.p->text;
   }
   size_t hash() const {
@@ -124,7 +131,8 @@ struct CommentKey {
     mix(h, p->id);
     mix(h, p->timestamp);
     mix(h, p->status);
-    mix(h, p->author);
+    mix(h, has_account());
+    mix(h, author_key());
     mix(h, p->text);
     return h;
   }

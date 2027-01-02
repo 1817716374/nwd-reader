@@ -122,6 +122,8 @@ void comments(Cursor &r, std::vector<SavedComment> &out,
   for (auto n = count(r, options.max_objects); n; --n) {
     SavedComment v;
     v.author = r.string(&v.author_is_null);
+    if (version >= 454 && !v.author.empty() && v.author.front() != '\0')
+      v.author_id = r.string(&v.author_id_is_null);
     v.text = r.string(&v.text_is_null);
     v.timestamp = version >= 5 ? r.read<int64_t>() : r.read<int32_t>();
     if (version >= 47)
@@ -131,8 +133,9 @@ void comments(Cursor &r, std::vector<SavedComment> &out,
     out.push_back(std::move(v));
   }
 }
-void find_selection(Cursor &r, SavedSelection &v, const Options &options) {
-  read_find_selection(r, v, options.max_objects);
+void find_selection(Cursor &r, SavedSelection &v, const Options &options,
+                    uint32_t version) {
+  read_find_selection(r, v, options.max_objects, version);
 }
 void read_selection_conditions(Cursor &r, SavedSelection &v,
                                ObjectReader &objects, uint64_t limit) {
@@ -161,11 +164,11 @@ void implicit_selection(Cursor &r, SavedSelection &v, ObjectReader &objects,
                         const Options &options, uint32_t version) {
   v.kind = r.u32();
   if (v.kind == 0) {
-    for (auto n = count(r, options.max_objects); n; --n)
+    for (auto n = fragment_link_count(r, version, options.max_objects); n; --n)
       v.path_links.push_back(r.u32());
   } else if (v.kind == 1) {
     read_selection_conditions(r, v, objects, options.max_objects);
-    read_find_selection(r, v, options.max_objects, version >= 60);
+    read_find_selection(r, v, options.max_objects, version, version >= 60);
     v.search_mode = r.u32();
     v.prune_below_match = boolean(r);
   } else if (v.kind == 2) {
@@ -231,7 +234,7 @@ uint32_t timeliner(Cursor &r, SavedItem &s, uint32_t version,
       implicit_selection(r, v.implicit_selection.emplace(), objects, options,
                          version);
     if (boolean(r))
-      find_selection(r, v.find_selection.emplace(), options);
+      find_selection(r, v.find_selection.emplace(), options, version);
     if (version < 229 && boolean(r))
       v.legacy_view = read_viewpoint(r, version);
     comments(r, v.task_comments, options, version);
@@ -284,7 +287,7 @@ AnimationKeyFrame keyframe(Cursor &r, uint32_t type, uint32_t version) {
   else {
     v.flags = r.u32();
     // Known readers consume only the defined channels. Keep every raw bit.
-    if (version > 450 && v.ignored_flags(version))
+    if (version > 455 && v.ignored_flags(version))
       throw Unsupported("animation keyframe flags in future version");
     auto read = [&](auto &field) {
       for (auto &x : field.emplace())
@@ -563,7 +566,7 @@ uint32_t clash(Cursor &r, SavedItem &s, uint32_t version, ObjectReader &objects,
               index_inline_path(*inline_map, path);
           }
         } else
-          read_find_selection(r, v.selections[i], options.max_objects,
+          read_find_selection(r, v.selections[i], options.max_objects, version,
                               !legacy || version >= 60);
         v.self_intersect[i] = boolean(r);
       }
@@ -941,7 +944,7 @@ void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
       // Validation item: a concrete selection, without a kind discriminator.
       auto &selection = s.selection.emplace();
       selection.kind = 0;
-      for (auto n = count(r, options.max_objects); n; --n)
+      for (auto n = fragment_link_count(r, version, options.max_objects); n; --n)
         selection.path_links.push_back(r.u32());
       break;
     }
@@ -1014,7 +1017,7 @@ void items(Cursor &r, SavedItems &out, Id parent, uint32_t n, uint32_t version,
         out.items[id].end_time = r.read<double>();
         out.items[id].infinite = boolean(r);
       } else if (type == 37)
-        find_selection(r, out.items[id].selection.emplace(), options);
+        find_selection(r, out.items[id].selection.emplace(), options, version);
       else if (type == 33 || type == 35) {
         auto second = count(r, options.max_objects);
         if (second)
@@ -1136,7 +1139,7 @@ void legacy_tl_task(Cursor &r, SavedItem &item, LegacyTimeLinerTask &legacy,
   if (version < 81)
     legacy.selection_set = r.string(&legacy.selection_set_is_null);
   else if (boolean(r))
-    find_selection(r, v.find_selection.emplace(), options);
+    find_selection(r, v.find_selection.emplace(), options, version);
   legacy.flag = boolean(r);
   legacy.has_comments = boolean(r);
   if (legacy.has_comments)
@@ -1453,7 +1456,7 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
       kind != "LcOpNextCommentIdElement" &&
       !(kind == "LcOpNwdSpatialHierarchy" && version >= 28))
     throw Unsupported("product version not validated below 82");
-  if (kind == "LcOpClashElement" && version > 450)
+  if (kind == "LcOpClashElement" && version > 455)
     throw Unsupported("clash container version not yet validated");
   if (kind == "LcOwPresenterElement") {
     read_presenter(b.value.emplace<PresenterData>(), r, version,
@@ -1910,7 +1913,7 @@ void decode(ProductBlock &b, Cursor &r, std::string_view kind, uint32_t version,
             if (segment.type != 5 && segment.type != 2) {
               // Known writers emit only the enum. Both readers keep a null
               // curve at this index. Never assume that layout for future types.
-              if (version > 450)
+              if (version > 455)
                 throw Unsupported("grid segment type " +
                                   std::to_string(segment.type));
               if (!slots)
@@ -2439,7 +2442,7 @@ SheetFileInfoData decode_sheet_file_info(
   require(profile == SheetStreamProfile::freedom_2013 ||
               profile == SheetStreamProfile::manage_2026,
           "unknown sheet stream profile");
-  require(version <= 450 && (profile != SheetStreamProfile::freedom_2013 ||
+  require(version <= 455 && (profile != SheetStreamProfile::freedom_2013 ||
                              version < 431),
           "unsupported sheet stream version");
   require(context <= 3 || (context == 6 &&

@@ -180,7 +180,7 @@ bool detail::bind_native_fragment_slots(const Model &model, uint32_t version,
                                         SpatialHierarchy &tree) {
   tree.fragment_instances.clear();
   tree.fragment_slots_verified = false;
-  if (version < 28 || version > 448 || model.inline_projection ||
+  if (version < 28 || version > 455 || model.inline_projection ||
       (version == 28 && (!model.legacy_fragments ||
                          !model.legacy_fragments->compact_frags_once_word.has_value()))) {
     tree.fragment_mapping_diagnostic =
@@ -202,7 +202,7 @@ bool detail::bind_native_fragment_slots(const Model &model, uint32_t version,
       tree.fragment_mapping_diagnostic = std::move(diagnostic);
       return false;
     }
-    // Older readers append every valid shape. Manage 2026 sets the
+    // Older readers append every valid shape. The newer readers set the
     // partition's skip-spatial flag on *any* rejected box. Never shift
     // saved slot numbers to account for a discarded instance.
     if (!native_fragment_is_sensible(*bounds)) {
@@ -666,11 +666,13 @@ Scene Document::read_scene_impl(std::optional<std::string_view> selected) const 
                                  ": legacy appearance extra fields retained in "
                                  "source arena; only base material projected");
       } else {
-        const auto shared_name = m.name.empty()
-                                     ? "LcOpNwdSharedNodes"
-                                     : m.name + "\\LcOpNwdSharedNodes";
+        const auto prefix = m.name.empty() ? std::string{} : m.name + "\\";
+        const auto legacy_shared = prefix + "LcOpNwdSharedNodes";
+        const auto shared = prefix + "LcOpSharedNodes";
         for (size_t i = 0; i < out.chunks.size(); ++i)
-          if (out.chunks[i].name == shared_name) {
+          if (out.chunks[i].name == legacy_shared ||
+              (version() >= 452 && version() <= 455 &&
+               out.chunks[i].name == shared)) {
             require(!shared_page, "duplicate shared-nodes chunk");
             shared_page = i;
           }

@@ -3649,9 +3649,9 @@ nwd::GridBounds geometry_bounds(nwd::GridSystemView view) {
 
 With no grid lines, the default assigns plane points (0, 0) and (10, 10) directly to the two corners. Rotation can reverse individual coordinates. The reader's empty test uses X alone. Set `no_lines = nwd::GridNoLines::empty` for the legacy behavior. Analytic mode always omits this fallback. A level with lines present but no contributing segments has empty bounds.
 
-在已支持的流版本中，至版本 450 为止，轴网段类型 5 和 2 分别带有直线和圆弧数据。其他编号按仅含类型的空槽读取，保留原序号并在 `ProductBlock::diagnostic` 中报告。后续结构校验失败或更高版本遇到未知段时，块为 `partial`，保留首个未知编号后的字节。在 `decoded` 块中用 `grid_null_segment` 识别空槽。范围和交点查询默认拒绝参与计算的空槽。两种查询均可显式设置 `skip_null_segments = true`，交点中的段序号仍对应原始数组。资源限额包含跳过的槽位。
+在已支持的流版本中，至版本 455 为止，轴网段类型 5 和 2 分别带有直线和圆弧数据。其他编号按仅含类型的空槽读取，保留原序号并在 `ProductBlock::diagnostic` 中报告。后续结构校验失败或更高版本遇到未知段时，块为 `partial`，保留首个未知编号后的字节。在 `decoded` 块中用 `grid_null_segment` 识别空槽。范围和交点查询默认拒绝参与计算的空槽。两种查询均可显式设置 `skip_null_segments = true`，交点中的段序号仍对应原始数组。资源限额包含跳过的槽位。
 
-In supported streams through version 450, types 5 and 2 carry line and arc data. Other segment codes occupy a slot with just the type. The decoder preserves the index and reports these slots in `ProductBlock::diagnostic`. An invalid suffix or an unknown type in a later stream yields a `partial` block with bytes following the first unknown code retained. Use `grid_null_segment` on decoded records. Bounds and intersection queries reject participating null slots by default. Both options structs accept `skip_null_segments = true`. Skipped slots still count toward resource limits and intersection arms keep the saved segment indices.
+In supported streams through version 455, types 5 and 2 carry line and arc data. Other segment codes occupy a slot with just the type. The decoder preserves the index and reports these slots in `ProductBlock::diagnostic`. An invalid suffix or an unknown type in a later stream yields a `partial` block with bytes following the first unknown code retained. Use `grid_null_segment` on decoded records. Bounds and intersection queries reject participating null slots by default. Both options structs accept `skip_null_segments = true`. Skipped slots still count toward resource limits and intersection arms keep the saved segment indices.
 
 ### 视点批注坐标 / Redline coordinates
 
@@ -4250,7 +4250,7 @@ The optional fields on `Culling` retain the stored modes. Use `loaded_near_mode(
 
 `FileDatabase.tables` 保留数据库普通表的原始列与行；`DatabaseCell` 区分NULL、64位整数、浮点数、字符串和二进制字节。空BLOB与NULL、自动索引的NULL SQL与空字符串分别保留。`schema` 保留视图/索引/触发器定义，但读取器不会执行这些定义。`unread_virtual_tables` 返回保留了DDL但未读取其逻辑行的虚拟表名；对应 `ProductBlock` 状态为 `partial`，普通表和可见的shadow tables仍保留。应用表中BLOB内部格式和业务关联需另行解释。
 
-`SpatialHierarchy.nodes` 使用 `parent/first_child/next_sibling` 表达邻接关系。类型1/4的 `fragment` 和 `partition_fragment_slot()` 保留根 Partition 片段表槽号。`associations_verified` 只表示空间树块已按块名前缀绑定到来源模型；它不表示片段槽号可直接用于 `Model.instances`。读取场景并开启 `Options::products` 后，可用 `instance_for_fragment_slot(slot)` 查询实例索引。只有 `fragment_slots_verified` 为真且槽号有效时才返回值。独立片段表的映射要求内部版本在 28 至 448 之间，所有片段通过边界检查，且保存的槽号均在表内。若校验失败，原始槽号仍保留，可检查 `fragment_mapping_diagnostic`。单独 `read_products()` 保留未绑定状态。实例仍引用共享几何。
+`SpatialHierarchy.nodes` 使用 `parent/first_child/next_sibling` 表达邻接关系。类型1/4的 `fragment` 和 `partition_fragment_slot()` 保留根 Partition 片段表槽号。`associations_verified` 只表示空间树块已按块名前缀绑定到来源模型；它不表示片段槽号可直接用于 `Model.instances`。读取场景并开启 `Options::products` 后，可用 `instance_for_fragment_slot(slot)` 查询实例索引。只有 `fragment_slots_verified` 为真且槽号有效时才返回值。独立片段表的映射要求内部版本在 28 至 455 之间，所有片段通过边界检查，且保存的槽号均在表内。若校验失败，原始槽号仍保留，可检查 `fragment_mapping_diagnostic`。单独 `read_products()` 保留未绑定状态。实例仍引用共享几何。
 
 `HyperlinkOverrides.paths/nodes` 和 `NodeOverrides.paths/nodes` 分别保存路径级、节点级覆盖。超链接类别从版本 5 起保存，位置从版本 7 起保存。`TextureSpaceOverrides` 复用纹理空间记录。通过 `read_scene()` 读取时，先校验 `associations_verified`。属性、超链接和纹理空间覆盖有 `embedded_map` 时请按上文的路径字典使用 `embedded_targets`，没有私有表时才直接使用模型的显式路径索引。节点范围通过 `path_reference()` 取得共享节点身份。单独 `read_products()` 不绑定模型。
 
@@ -4350,6 +4350,22 @@ for (const auto& path : locator.paths) {
 
 NWD/NWC 支持 `lichunk-007/008` 容器及内部格式版本 `103/112/431/448`；内部版本不等同于软件发布年份。NWF 当前主要支持内部版本 `448` 的引用、路径关联和外观覆盖记录。
 
+**内部版本 451–455 / Wire versions 451–455**
+
+NWF 场景引用、碰撞来源表、图纸信息和空间片段映射可按已实现的布局读取到版本 455。以下规则仅针对相应字段，不能据此推断整个文件或某个产品版本的全部数据均可读取。
+
+The implemented layouts for NWF scene references, clash source tables, sheet information and spatial fragment mapping cover streams through version 455. Coverage is specific to the fields below. Check each block's status and diagnostics before using its data.
+
+| 起始版本 / Since | 读取规则 | Reader behavior |
+| --- | --- | --- |
+| 452 | 同一模型内识别 `LcOpSharedNodes` 和旧名 `LcOpNwdSharedNodes`。两者同时出现时报错。 | Both names resolve to the same shared node dictionary within a model. Duplicate dictionaries are rejected. |
+| 453 | 片段数组和路径链接数组使用 64 位计数。单个路径编号、空间槽号和材质组数仍为 32 位。 | Fragment and path link array counts are 64-bit. Individual links, spatial slots and material group counts remain 32-bit. |
+| 454 | 非空作者名后可读取 `SavedComment::author_id`。字段缺失时为 `std::nullopt`。显式空标记由 `author_id_is_null` 区分。 | A nonempty author name is followed by an account ID. An absent field yields `std::nullopt`. Check `author_id_is_null` to distinguish a serialized null from an empty string. |
+
+数组仍受 `Options::max_objects`、剩余字节数及库的 32 位索引范围限制。合并重复碰撞结果的评论时，只要一方有非空账号就按账号比较作者，双方均无账号时按姓名比较。
+
+Array counts must fit the remaining bytes, `Options::max_objects` and the reader's 32-bit index range. When merging comments on duplicate clash results, the reader compares account IDs if either author has a nonempty ID. Otherwise it compares names.
+
 用 `loaded_appearance(project, node, instance)` 查询永久外观。先检查返回值的 `appearance != nwd::none`，再通过 `appearance_arena(project, value).appearances.at(value.appearance)` 读取。同一 NWC 被引用多次时，各次引用独立计算。每个材质块先应用默认外观或重置，再依次应用命中的路径组。整份外观被替换，未指定的纹理不会从前一个外观继承。`TextureFile::active` 按此结果判断资产使用情况。
 
 `Project::appearance_bindings` 按引用、材质组和路径槽记录匹配结果。空组的 `slot` 为 `none`。版本 34 以前，`AppearanceSelection::paths` 索引本组 `implicit_set->paths`，重复目标的 `duplicate_of` 指向首次命中的槽。匹配成功的结构节点也可能没有几何片段。
@@ -4382,7 +4398,7 @@ A single-reference NWF reuses the child partition. Empty and multi-reference set
 - 图纸、现代灯光、空间树和SQLite记录已有读取接口，但部分枚举标志、数据库应用BLOB与模型关系、图纸来源与引用节点关系仍未完整解释。
 - 数据库链接的部分配置和轴线字段仍保留源值；序列化节点 GUID 索引可关联到所属模型的 GUID Store，但运行时重挂接/合并、type180 分离节点回退，以及模型/来源/版本/保存项/数据库/图纸的业务身份关系仍未完成。
 - 旧式 TimeLiner 定义通过 `LegacyTimeLinerDefinitions` 返回；状态参数和旧名称保持原值，尚未全部转换为现代阶段枚举与外观关联。
-- 碰撞容器支持内部版本 `103/112` 与 `301–450` 的已实现布局；可通过 `SavedItem.type == 58` 和 `selection.path_links` 访问碰撞选择路径。
+- 碰撞容器支持内部版本 `103/112` 与 `301–455` 的已实现布局；可通过 `SavedItem.type == 58` 和 `selection.path_links` 访问碰撞选择路径。
 - NWD/NWC 保存项的显式 PathLink 支持分区绑定。`load_project()` 会将 NWF PathMap 的外部文件根按引用 GUID 绑定到对应 NWC 出现及其模型根，再在该模型中解析子路径；根 GUID 缺失时才按文件名匹配，重复引用保留各自出现身份。PathMap 子节点带 GUID 字段时，会在所属模型的 `GuidStore` 中做精确 16 字节匹配；带 fragment checksum 数组时，会按序比对该节点直接实例的几何引用 checksum。内部版本 72 的 NWF 引用版本 103 的模型时，对带类型、类名、实体 ID、同级序号及 bit16 包围盒的多片段几何，还支持按几何引用表索引顺序核对校验值，并对共用同一变换的片段在局部合并包围盒后统一变换。全局 bit16 的单组六值 bounds（bit32 未启用）与 checksum 同存时，也会和项目坐标下的直接实例包围盒严格校验；无 checksum 时，bounds 只用于缩小歧义候选，不拒绝已有的唯一结构匹配。`NwfPath.bounds_bit16` 与 `bounds_bit32` 分别保留两个全局掩码对应的六值区块，原有 `bounds` 仍保留串接的原始顺序。无效或不匹配的 GUID/checksum/强校验 bounds 不退回名称匹配。无法唯一匹配的路径仍标为 unresolved。NWF 保存项也支持选择集名称定位；属性树等其他定位根、动态搜索和跨保存项关系尚未全部求值，未知子类型保留诊断。
 - 外部 `.rcs` 路径成功解析时，项目加载器对 VXL v1 校验扫描身份并关联 RCS voxel；RCP 的 ZIP/XML、外部 RCS 加载及 Scan、ShotInfo、GroupInfo、保存视点 ID 关联已提供；其他 XML 字段语义、格式版本和坐标变换上下文仍有限制。
 - NWF 的多分区聚合放置、嵌套方向变化、早期内联模型的内部变换校正，以及跨文件部分 Appearance 的最终字段合成语义仍未完整支持。原始覆盖层和字段标志已保留。

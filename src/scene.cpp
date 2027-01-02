@@ -188,12 +188,11 @@ public:
     m.fragment_version = v;
   }
   void read_array() {
-    const auto count = r.u32();
+    const auto count = fragment_link_count(r, version, options.max_objects);
     const auto start = m.instances.size() + m.null_fragment_positions.size();
     const auto total = start + count;
     require(total <= options.max_objects && total < none,
             "fragment count resource limit");
-    require(count <= (r.data.size() - r.pos) / 4, "truncated fragment array");
     // A null header occupies only four bytes. Bound initial allocation by
     // the number of complete shapes or back-references that could fit.
     const auto capacity = std::min<size_t>(count, (r.data.size() - r.pos) / 8);
@@ -262,9 +261,7 @@ public:
         read_implicit_path_set(r, *set, s.paths, remaining);
         s.implicit_set = std::move(set);
       } else {
-        auto count = r.u32();
-        require(count <= remaining && count <= (r.data.size() - r.pos) / 4,
-                "override path count limit");
+        auto count = fragment_link_count(r, version, remaining);
         remaining -= count;
         s.paths.reserve(count);
         for (uint32_t j = 0; j < count; ++j)

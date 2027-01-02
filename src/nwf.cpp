@@ -152,7 +152,7 @@ void detail::read_source_references(Cursor &r,
                                     std::vector<NwfReference> &references,
                                     ObjectReader &object_reader,
                                     uint32_t version, const Options &options) {
-  require(version <= 450,
+  require(version <= 455,
           "source-reference version not yet validated");
   auto count = [&]() {
     auto n = r.u32();
@@ -218,7 +218,7 @@ void detail::read_source_references(Cursor &r,
 }
 NwfData decode_nwf_scene_set(std::span<const uint8_t> bytes, uint32_t version,
                              Options options) {
-  require(version <= 448,
+  require(version <= 455,
           "NWF scene-set version not yet validated");
   Cursor r(bytes, "NWF scene set");
   NwfData out;
