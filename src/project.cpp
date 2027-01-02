@@ -1,6 +1,9 @@
 #include "geometry_stream.hpp"
 #include "fragment_order.hpp"
 #include "asset_textures.hpp"
+#include "light_asset.hpp"
+#include "nwd/light_resources.hpp"
+#include "nwd/partition.hpp"
 #include "nwd/studio.hpp"
 #include "nwd/fbx.hpp"
 #include "nwd/rfa.hpp"
@@ -4434,6 +4437,7 @@ class Loader {
       missing("unresolved nested NWF override target: " + utf8(file));
     bind(node, out.nodes.size(), ancestor_snapshot);
   }
+#include "light_resources.inc"
   void presenter_resources() {
     auto collect = [&](Id sid, Id block, Id model_id,
                        std::span<const LightWorksArchive> archives,
@@ -4755,6 +4759,8 @@ public:
       presenter_resources();
     if (options.load_textures)
       textures();
+    if (options.load_light_resources)
+      light_resources();
     out.appearance_override_layers.reserve(appearance_layers);
     for (const auto &entry : overrides) {
       const auto &layers = entry.second;

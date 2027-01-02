@@ -5687,6 +5687,9 @@ struct ProjectOptions {
   bool bind_native_rfa_paths = false;
   // Total distinct embedded SceneSet payload bytes per load. Zero disables.
   uint64_t max_embedded_scene_bytes = 2ull << 30;
+  // Resolve light assets. Saved blocks require reader.products.
+  // load_textures controls reading external bytes, including IES.
+  bool load_light_resources = false;
 };
 class RfaData; // See nwd/rfa.hpp
 class FbxData; // See nwd/fbx.hpp
@@ -6154,6 +6157,7 @@ struct DwfxOccurrence {
   // is inferred. A path can have candidates in several occurrences.
   std::vector<DwfxSelector> selectors;
 };
+struct LightResources; // See nwd/light_resources.hpp
 struct Project {
   std::vector<ProjectSource> sources; // shared scene or selected NWF context
   std::vector<ProjectNode> nodes; // each reference occurrence stays distinct
@@ -6196,6 +6200,7 @@ struct Project {
   std::vector<AssetTextureUse> texture_uses;
   std::vector<Id> texture_targets; // indices into textures
   std::vector<NativeRfaTarget> rfa_targets; // saved NWF occurrences, parents first
+  std::shared_ptr<const LightResources> light_resources;
 };
 // One dictionary lookup in one source layer. A hit with an empty list
 // explicitly clears that value. Different blocks are never merged by name.

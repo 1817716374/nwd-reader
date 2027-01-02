@@ -4035,6 +4035,36 @@ nwd::PlacedLight placed_light(const nwd::Project &project, nwd::Id node,
 }
 ```
 
+#### 灯光资源与 IES 配光 / Light resources and IES photometry
+
+开启 `ProjectOptions::load_light_resources` 后，`project.light_resources->scopes` 按来源和模型列出带资产的灯光。读取保存的灯光块还需开启 `reader.products`。每个资产的 `users` 保留灯光对象号和保存项号，`scope.nodes` 保留引用位置。相同图内共用的资产只处理一次。模型对象可按图号和灯光对象号查询 `PartitionLightIndex::find`。
+
+`uses` 记录配光、投影、阴影颜色及其他 URI。通过 `targets` 访问文件候选，注意区分空值、多个同名候选和读取失败。JSON 资产中没有匹配文件名的非空 URI 会生成直接路径请求。旧版 Protein 资产按连接和属性序号读取。内嵌字节共享原数据，外部请求沿用项目路径映射和缓存。关闭 `load_textures` 仍会解析路径，但不读取外部文件内容。检查资产的 `diagnostic` 和各文件的 `status`，可选资源缺失不改变 `Project::complete`。
+
+Enable `ProjectOptions::load_light_resources` to list lights with asset references by source and model. Also enable `reader.products` for saved light blocks. Each graph processes a shared asset once. Its `users` identify light objects and saved items. The scope's `nodes` retain individual placements. For a model light, pass its graph and object IDs to `PartitionLightIndex::find` to locate partition slots.
+
+Each use identifies a profile, projection, shadow color or other URI. Inspect the range in `targets` for duplicate aliases. Unlisted nonempty JSON URIs produce direct requests. Protein uses retain their connection context and property ordinals. Inline files share the original bytes. External requests reuse project remaps and caches. With `load_textures = false`, paths are still resolved but external contents are skipped. Inspect asset diagnostics and file statuses separately from `Project::complete`.
+
+```cpp
+#include <nwd/light_resources.hpp>
+#include <nwd/ies.hpp>
+
+std::optional<nwd::IesProfile> read_profile(
+    const nwd::LightResourceAsset& asset, const nwd::LightResourceUse& use) {
+    if (use.role != nwd::LightResourceUse::Role::profile ||
+        !use.enabled_path || use.count != 1)
+        return std::nullopt;
+    const auto& file = asset.files.at(asset.targets.at(use.first));
+    if (!file.bytes)
+        return std::nullopt;
+    return nwd::decode_ies(*file.bytes); // throws nwd::Error on invalid data
+}
+```
+
+`plane(h)` 返回第 h 个水平角下按垂直角排列的原始光强，不应用乘数、倾斜修正或插值。内置倾斜表在 `tilt` 中。遇到外部表时，库只返回 `tilt_file`，调用方可将表的字节交给 `decode_ies_tilt`。
+
+`plane(h)` borrows raw samples at horizontal index h in vertical angle order. Multipliers, tilt corrections and interpolation are left to the caller. Inline tilt tables appear in `tilt`. External tables expose only `tilt_file`. Pass separately supplied bytes to `decode_ies_tilt` to read one.
+
 `LcOpNwdGeometryCompress` 在版本 26 之前只存储标志，`reserved_byte` 为空。版本 26 起还可读取精度字段和保留字节。
 
 Before version 26, `LcOpNwdGeometryCompress` stores only flags and `reserved_byte` is absent. From version 26 onward the record also includes precision fields and the reserved byte.

@@ -1,6 +1,6 @@
 #include "internal.hpp"
 #include "json.hpp"
-#include "nwd/asset_values.hpp"
+#include "light_asset.hpp"
 #include "nwd/material_sources.hpp"
 #include <cmath>
 #include <map>
@@ -298,7 +298,8 @@ AssetValues asset_values(const Asset &asset, uint64_t max_records) {
 }
 namespace {
 MetadataAssetValues metadata_slots(const ObjectGraph &graph, Id owner,
-                                   uint32_t version, uint64_t &remaining) {
+                                   uint32_t version, uint64_t &remaining,
+                                   std::optional<std::span<const Id>> owned = {}) {
   using detail::require;
   require(version >= 443 && owner < graph.objects.size() &&
               graph.objects[owner].type == 185,
@@ -341,10 +342,9 @@ MetadataAssetValues metadata_slots(const ObjectGraph &graph, Id owner,
   // The graph arena can also contain Protein properties belonging to
   // other objects. Use owner and original ordinal, never name alone.
   Id embedded = 0;
-  for (Id i = 0; i < graph.embedded_files.size(); ++i) {
-    const auto &file = graph.embedded_files[i];
-    if (file.owner != owner)
-      continue;
+  auto bind = [&](Id i) {
+    const auto &file = graph.embedded_files.at(i);
+    require(file.owner == owner, "metadata embedded owner mismatch");
     require(file.ordinal < n && a.integers[1 + file.ordinal] &&
                 out.files[file.ordinal].embedded == none &&
                 resolve_string(graph, out.files[file.ordinal].name) ==
@@ -352,11 +352,36 @@ MetadataAssetValues metadata_slots(const ObjectGraph &graph, Id owner,
             "invalid metadata embedded file ownership");
     out.files[file.ordinal].embedded = i;
     g.files[file.ordinal].embedded = embedded++;
+  };
+  if (owned) {
+    for (Id i : *owned)
+      bind(i);
+  } else {
+    for (Id i = 0; i < graph.embedded_files.size(); ++i)
+      if (graph.embedded_files[i].owner == owner)
+        bind(i);
   }
   require(external + embedded == n, "missing metadata embedded file");
   return out;
 }
 } // namespace
+MetadataAssetValues detail::light_asset_files(
+    const ObjectGraph &graph, Id owner, uint32_t version, std::span<const Id> files,
+    uint64_t &remaining, std::string &error) {
+  auto out = metadata_slots(graph, owner, version, remaining, files);
+  auto &g = out.values.graph;
+  try {
+    g.description =
+        describe_json(resolve_string(graph, out.json), remaining, nullptr);
+  } catch (const Error &e) {
+    error = e.what();
+    return out;
+  }
+  link_materials(g);
+  match_files(g,
+              [&](Id i) { return resolve_string(graph, out.files[i].name); });
+  return out;
+}
 MetadataAssetValues metadata_asset_values(const ObjectGraph &graph, Id owner,
                                           uint32_t version,
                                           uint64_t max_records) {
