@@ -3,6 +3,7 @@
 #include <nwd/presenter.hpp>
 #include <map>
 #include <tuple>
+#include <unordered_set>
 
 namespace nwd {
 std::string_view presenter_mapping_key(PresenterMapping mapping) noexcept {
@@ -994,8 +995,410 @@ std::optional<PresenterPrimitive> PresenterArchiveIndex::primitive(Id slot) cons
     else
       out.conflicting = true;
   }
-  if (out.flags.has_value() != out.properties.has_value())
+  // The property mask has four groups of 128 bits. Keep overlong lists
+  // available for inspection without scanning them again for each element.
+  if (out.flags.has_value() != out.properties.has_value() ||
+      (out.properties && out.properties->size() > 4 * 128))
     out.incomplete = true;
+  return out;
+}
+
+namespace {
+Id enclosing_primitive(const LightWorksArchive &archive, Id id) {
+  auto parent = archive.objects[id].parent;
+  while (parent != none && archive.objects[parent].type != 0x20001)
+    parent = archive.objects[parent].parent;
+  return parent;
+}
+
+bool batched_values(const PresenterPrimitive &prim, Id group) {
+  // The reader unions the saved property mask with the primitive defaults.
+  // A next pointer moves numeric data into batch columns.
+  if (group == 1 || !prim.properties)
+    return false;
+  auto codes = *prim.properties;
+  const auto kind = prim.kind().value_or(none);
+  const auto next = group == 2 ? 0x204u : group == 3 ? 0x301u : 0x402u;
+  return std::find(codes.begin(), codes.end(), next) != codes.end() ||
+         (group == 4 && kind >= 1 && kind <= 6) ||
+         (group == 2 && (kind == 3 || kind == 4 || kind == 6));
+}
+
+struct Layout {
+  uint32_t code, width;
+  bool integer = false;
+};
+std::span<const Layout> batch_order(uint32_t element) {
+  static constexpr Layout vertex_order[]{
+      {0x401, 3}, {0x403, 4}, {0x404, 3}, {0x406, 3},
+      {0x407, 2}, {0x408, 2}, {0x409, 6}, {0x40a, 2},
+      {0x40b, 3}, {0x40c, 1, true}, {0x413, 9}, {0x414, 1},
+      {0x415, 1}, {0x416, 1}, {0x417, 1}, {0x418, 1}};
+  static constexpr Layout polygon_order[]{
+      {0x205, 1, true}, {0x206, 4}, {0x209, 1}, {0x20a, 3},
+      {0x20b, 1, true}, {0x215, 1}, {0x216, 1}};
+  static constexpr Layout edge_order[]{
+      {0x302, 1, true}, {0x305, 1}, {0x306, 3}};
+
+  if (element == 0x20004)
+    return vertex_order;
+  if (element == 0x20005)
+    return edge_order;
+  return polygon_order;
+}
+} // namespace
+
+std::string_view PresenterPrimitive::kind_name() const noexcept {
+  switch (kind().value_or(none)) {
+  case 1:
+    return "polygon";
+  case 3:
+    return "mesh";
+  case 5:
+    return "polyline";
+  case 6:
+    return "polyline set";
+  case 9:
+    return "group";
+  case 10:
+    return "instance";
+  case 15:
+    return "procedural";
+  default:
+    return {};
+  }
+}
+
+namespace {
+std::optional<bool> primitive_bit(const PresenterPrimitive &p, uint32_t mask,
+                                  bool inverted = false) noexcept {
+  if (!p.flags)
+    return {};
+  return ((*p.flags & mask) != 0) != inverted;
+}
+} // namespace
+
+std::optional<bool> PresenterPrimitive::casts_shadows() const noexcept {
+  return primitive_bit(*this, 0x4000, true);
+}
+std::optional<bool> PresenterPrimitive::receives_shadows() const noexcept {
+  return primitive_bit(*this, 0x8000, true);
+}
+std::optional<bool> PresenterPrimitive::backdrop() const noexcept {
+  return primitive_bit(*this, 0x10000);
+}
+std::optional<bool> PresenterPrimitive::sidedness() const noexcept {
+  return primitive_bit(*this, 0x40);
+}
+
+std::optional<PresenterPrimitiveReferences>
+PresenterArchiveIndex::primitive_references(Id slot) const {
+  auto id = definition(slot);
+  const auto &a = impl_->archive;
+  if (id == none || a.objects[id].type != 0x20002)
+    return {};
+  PresenterPrimitiveReferences out;
+  out.object = id;
+  out.incomplete = !a.complete;
+  auto parts = children(id);
+  if (!parts.empty()) {
+    const auto &last = a.objects[parts.back()];
+    if (last.type == 34 && last.flags == 0xfe) {
+      out.embedded = parts.back();
+      parts = parts.first(parts.size() - 1);
+    }
+  }
+  if (parts.empty())
+    out.incomplete = true;
+  for (Id child : parts) {
+    if (a.objects[child].type != 0x20001 || a.objects[child].flags) {
+      out.conflicting = true;
+      return out;
+    }
+    if (definition(child) == none)
+      out.incomplete = true;
+  }
+  out.slots = parts;
+  return out;
+}
+
+std::optional<PresenterAdjacency> PresenterArchiveIndex::adjacency(Id slot) const {
+  const auto &a = impl_->archive;
+  auto id = definition(slot);
+  if (id == none)
+    return {};
+  const auto type = a.objects[id].type;
+  if (type != 0x2000b && type != 0x2000c)
+    return {};
+  PresenterAdjacency out;
+  out.object = id;
+  out.polygons = type == 0x2000b;
+  auto slots = children(id);
+  out.incomplete = !a.complete || slots.size() < 2;
+  out.conflicting = slots.size() > 2;
+  for (size_t i = 0; i < std::min<size_t>(2, slots.size()); ++i) {
+    auto child = slots[i];
+    const auto &o = a.objects[child];
+    if (o.type != (out.polygons ? 0x20006u : 0x20005u) || o.flags)
+      out.conflicting = true;
+    else
+      out.neighbours[i] = {child, definition(child)};
+  }
+  return out;
+}
+
+std::optional<PresenterVertexLoop>
+PresenterArchiveIndex::vertex_loop(Id slot, uint64_t max_vertices) const {
+  using Status = PresenterVertexLoop::Status;
+  const auto &a = impl_->archive;
+  const Id start = definition(slot);
+  if (start == none || a.objects[start].type != 0x20007)
+    return {};
+  PresenterVertexLoop out;
+  auto parts = children(start);
+  if (auto prim = primitive(enclosing_primitive(a, start)); prim && prim->properties) {
+    if (prim->conflicting || prim->incomplete) {
+      if (prim->conflicting)
+        out.status = Status::conflicting;
+      return out;
+    }
+    auto codes = *prim->properties;
+    out.linked = std::find(codes.begin(), codes.end(), 0x303u) != codes.end();
+  } else {
+    // A standalone linked node contains only a next and a vertex slot.
+    for (auto child : parts.first(std::min<size_t>(2, parts.size())))
+      out.linked |= a.objects[child].type == 0x20007;
+  }
+  if (!out.linked) {
+    for (Id child : parts) {
+      if (out.entries.size() == max_vertices) {
+        out.status = Status::limit;
+        return out;
+      }
+      if (a.objects[child].type != 0x20004 || a.objects[child].flags) {
+        out.status = Status::conflicting;
+        return out;
+      }
+      out.entries.push_back({{slot, start}, {child, definition(child)}});
+      if (definition(child) == none)
+        return out;
+    }
+    if (!parts.empty() && a.complete)
+      out.status = Status::closed;
+    return out;
+  }
+
+  // Do not follow vertex references recursively. The Vref nodes themselves
+  // form a ring, and the same vertex may occur several times in that ring.
+  std::unordered_set<Id> visited;
+  for (Id node = start; node != none; node = definition(slot)) {
+    if (!visited.insert(node).second) {
+      if (node != start)
+        out.status = Status::foreign_cycle;
+      else if (a.complete)
+        out.status = Status::closed;
+      return out;
+    }
+    if (out.entries.size() == max_vertices) {
+      out.status = Status::limit;
+      return out;
+    }
+    Id next = none, vertex = none;
+    for (Id child : children(node)) {
+      const auto &o = a.objects[child];
+      if (o.flags || (o.type != 0x20007 && o.type != 0x20004)) {
+        out.status = Status::conflicting;
+        return out;
+      }
+      auto &field = o.type == 0x20007 ? next : vertex;
+      if (field != none) {
+        out.status = Status::conflicting;
+        return out;
+      }
+      field = child;
+    }
+    if (vertex == none)
+      return out;
+    out.entries.push_back({{slot, node}, {vertex, definition(vertex)}});
+    if (definition(vertex) == none)
+      return out;
+    slot = next;
+  }
+  return out;
+}
+
+const PresenterElementProperty *
+PresenterElement::find(uint32_t code) const & noexcept {
+  for (const auto &p : properties)
+    if (p.code == code)
+      return &p;
+  return nullptr;
+}
+std::optional<bool> PresenterElement::visible() const noexcept {
+  auto p = find(0x14f);
+  if (p && p->value)
+    if (auto flags = std::get_if<uint32_t>(&p->value->value))
+      return !(*flags & 8u);
+  return {};
+}
+
+namespace {
+// A PrimProps, Poly, Edge or Vert object stores its own property children in
+// declaration order. The mapped array layout is shared with primitive_batch.
+struct PropertyTarget {
+  uint32_t type = 0, width = 0;
+};
+
+PropertyTarget property_target(uint32_t code) {
+  switch (code) {
+  case 0x105:
+  case 0x107:
+  case 0x201:
+    return {0x20001};
+  case 0x124:
+  case 0x129:
+  case 0x144:
+    return {0x20002};
+  case 0x127:
+    return {0x2000d};
+  case 0x128:
+    return {0x2000e};
+  case 0x202:
+  case 0x203:
+  case 0x303:
+  case 0x308:
+    return {0x20007};
+  case 0x208:
+    return {0x20006};
+  case 0x211:
+    return {0x20005};
+  case 0x304:
+    return {0x2000b};
+  case 0x307:
+    return {0x2000c};
+  case 0x405:
+    return {0x20004};
+  case 0x109:
+  case 0x10d:
+  case 0x10e:
+  case 0x125:
+  case 0x12b:
+  case 0x145:
+    return {2, 1};
+  case 0x10b:
+    return {117, 6};
+  case 0x14f:
+    return {13, 1};
+  default:
+    return {};
+  }
+}
+
+bool valid_property(const LightWorksField &v, PropertyTarget target) {
+  switch (target.type) {
+  case 2:
+  case 13:
+    return v.type == (target.type == 2 ? 2u : 39u) &&
+           std::holds_alternative<uint32_t>(v.value);
+  case 4:
+    return v.type == 3 && std::holds_alternative<double>(v.value);
+  case 117: {
+    auto numbers = std::get_if<std::vector<double>>(&v.value);
+    return v.type == 25 && numbers && numbers->size() == target.width;
+  }
+  default:
+    return false;
+  }
+}
+} // namespace
+
+std::optional<PresenterElement> PresenterArchiveIndex::element(Id slot) const {
+  const auto &a = impl_->archive;
+  auto id = definition(slot);
+  if (id == none)
+    return {};
+  const auto type = a.objects[id].type;
+  if (type < 0x20003 || type > 0x20006)
+    return {};
+  PresenterElement out;
+  out.object = id;
+  // A reference does not re-encode its target in the caller's layout.
+  out.primitive = enclosing_primitive(a, id);
+  auto prim = primitive(out.primitive);
+  if (!prim || !prim->properties || !prim->flags || prim->incomplete ||
+      prim->conflicting) {
+    out.incomplete = true;
+    out.conflicting = prim && prim->conflicting;
+    return out;
+  }
+  const Id group = type == 0x20003 ? 1 : type == 0x20006 ? 2 :
+                   type == 0x20005 ? 3 : 4;
+  auto codes = *prim->properties;
+  const auto next = group == 2 ? 0x204u : group == 3 ? 0x301u : 0x402u;
+  const bool batched = batched_values(*prim, group);
+  auto parts = children(id);
+  std::array<bool, 128> seen{};
+  size_t cursor = 0;
+  for (uint32_t code : codes) {
+    const auto key = presenter_property_code(code);
+    if (key.group != group)
+      continue;
+    if (key.index >= seen.size() || presenter_property_name(code).empty()) {
+      out.incomplete = true;
+      break;
+    }
+    if (seen[key.index]) {
+      out.conflicting = true;
+      break;
+    }
+    seen[key.index] = true;
+    if ((group == 1 && (code == 0x106 || code == 0x10a || code == 0x10c)) ||
+        (group != 1 && code == next))
+      continue;
+    auto target = property_target(code);
+    if (group != 1) {
+      auto order = batch_order(type);
+      auto found = std::find_if(order.begin(), order.end(),
+                                [=](const auto &v) { return v.code == code; });
+      if (found != order.end()) {
+        if (batched)
+          continue;
+        if (found->integer)
+          target = {code == 0x205 ? 2u : 13u, 1};
+        else
+          target = {found->width == 1 ? 4u : 117u, found->width};
+      } else if (code == 0x405 && batched)
+        continue;
+    }
+    if (!target.type || cursor == parts.size()) {
+      out.incomplete = true;
+      break;
+    }
+    const auto child = parts[cursor++];
+    const auto &o = a.objects[child];
+    if (o.type != target.type || o.flags) {
+      out.conflicting = true;
+      break;
+    }
+    const Id object = definition(child);
+    PresenterElementProperty p{code, {child, object}};
+    if (target.width) {
+      if (object == none) {
+        out.incomplete = true;
+        break;
+      }
+      p.value = unique_field(a.objects[object], 0, "", out.conflicting);
+      if (!p.value || !valid_property(*p.value, target)) {
+        out.incomplete = true;
+        break;
+      }
+    }
+    out.properties.push_back(p);
+  }
+  if (!out.incomplete && cursor != parts.size())
+    out.conflicting = true;
+  if (out.incomplete || out.conflicting)
+    out.properties.clear();
   return out;
 }
 
@@ -1040,33 +1443,43 @@ PresenterArchiveIndex::primitive_batch(Id slot) const {
     if (definition(child) == none)
       out.incomplete = true;
   }
-  if (out.conflicting || out.incomplete || total == parts.size())
+  if (out.conflicting || out.incomplete)
+    return out;
+  if (out.coverts.value_or(0)) {
+    auto extra = out.covert_slots();
+    if ((extra.size() & 1u) || !*out.count ||
+        !prim->properties ||
+        std::find(prim->properties->begin(), prim->properties->end(), 0x405u) ==
+            prim->properties->end()) {
+      out.conflicting = true;
+    } else {
+      auto main = out.primary_elements();
+      size_t i = 0;
+      for (size_t j = 0; j < extra.size(); j += 2) {
+        while (i < main.size() && definition(main[i]) != definition(extra[j]))
+          ++i;
+        if (i == main.size()) {
+          out.conflicting = true;
+          break;
+        }
+        ++i;
+      }
+    }
+  }
+  if (out.conflicting)
     return out;
   // Non-batched writers can store a single object without any arrays.
+  // For batches, check declared columns even when all of them are missing.
+  if (total == parts.size() &&
+      (!*out.count || (*out.count == 1 &&
+                        !batched_values(*prim, vertices ? 4 : edges ? 3 : 2))))
+    return out;
   // Once arrays start, their roles depend on the enclosing contents mask.
-  if (!prim->properties || !*out.count || out.coverts.value_or(0)) {
+  if (!prim->properties || !*out.count) {
     out.incomplete = true;
     return out;
   }
-  struct Layout {
-    uint32_t code, width;
-    bool integer = false;
-  };
-  static constexpr Layout vertex_order[]{
-      {0x401, 3}, {0x403, 4}, {0x404, 3}, {0x406, 3},
-      {0x407, 2}, {0x408, 2}, {0x409, 6}, {0x40a, 2},
-      {0x40b, 3}, {0x40c, 1, true}, {0x413, 9}, {0x414, 1},
-      {0x415, 1}, {0x416, 1}, {0x417, 1}, {0x418, 1}};
-  static constexpr Layout polygon_order[]{
-      {0x205, 1, true}, {0x206, 4}, {0x209, 1}, {0x20a, 3},
-      {0x20b, 1, true}, {0x215, 1}, {0x216, 1}};
-  static constexpr Layout edge_order[]{
-      {0x302, 1, true}, {0x305, 1}, {0x306, 3}};
-  std::span<const Layout> order = vertex_order;
-  if (edges)
-    order = edge_order;
-  else if (!vertices)
-    order = polygon_order;
+  auto order = batch_order(element);
   auto arrays = parts.subspan(out.elements.size());
   size_t cursor = 0;
   for (const auto &layout : order) {
@@ -1099,7 +1512,7 @@ PresenterArchiveIndex::primitive_batch(Id slot) const {
       if (auto p = std::get_if<std::vector<double>>(&f->value))
         v.reals = *p;
     }
-    if (v.words.size() + v.reals.size() != total * v.components) {
+    if (v.words.size() + v.reals.size() != uint64_t(*out.count) * v.components) {
       out.incomplete = true;
       break;
     }

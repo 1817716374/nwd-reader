@@ -217,6 +217,11 @@ struct PresenterPrimitive {
       return *flags & 15u;
     return {};
   }
+  std::string_view kind_name() const noexcept;
+  std::optional<bool> casts_shadows() const noexcept;
+  std::optional<bool> receives_shadows() const noexcept;
+  std::optional<bool> backdrop() const noexcept;
+  std::optional<bool> sidedness() const noexcept;
   // Property descriptors, not the property values themselves.
   std::optional<std::span<const uint32_t>> properties;
   bool incomplete = false, conflicting = false;
@@ -244,7 +249,62 @@ struct PresenterPrimitiveBatch {
   std::optional<uint32_t> count, coverts;
   std::span<const Id> elements;
   std::vector<PresenterPropertyArray> arrays;
+  // The first count entries are the main sequence. Remaining entries form
+  // ordered (vertex, covert) pairs and are not extra rows in the arrays.
+  std::span<const Id> primary_elements() const noexcept {
+    return count && *count <= elements.size() ? elements.first(*count)
+                                               : std::span<const Id>{};
+  }
+  std::span<const Id> covert_slots() const noexcept {
+    return count && *count <= elements.size() ? elements.subspan(*count)
+                                               : std::span<const Id>{};
+  }
   bool incomplete = false, conflicting = false;
+};
+
+// Physical slot and archive-local definition. A null slot retains its ID.
+struct PresenterLink {
+  Id slot = none, object = none;
+};
+struct PresenterPrimitiveReferences {
+  Id object = none;
+  std::span<const Id> slots; // Prim children, including repeated references
+  Id embedded = none;       // optional opaque EmbeddedLOB occurrence
+  bool incomplete = false, conflicting = false;
+};
+
+struct PresenterVertexLoop {
+  enum class Status { closed, broken, foreign_cycle, conflicting, limit };
+  Status status = Status::broken;
+  bool linked = false;
+  // One entry per vertex occurrence. Linked nodes have separate Vref IDs.
+  struct Entry {
+    PresenterLink reference, vertex;
+  };
+  std::vector<Entry> entries;
+};
+
+struct PresenterAdjacency {
+  Id object = none;
+  std::array<PresenterLink, 2> neighbours{};
+  bool polygons = false; // EdgePolys if true, EdgeEdges otherwise
+  bool incomplete = false, conflicting = false;
+};
+
+struct PresenterElementProperty {
+  uint32_t code = 0;
+  PresenterLink link;
+  // Points to the saved scalar/array on a value object. Reference properties
+  // (including nulls) use link instead. No inferred or computed values.
+  const LightWorksField *value = nullptr;
+};
+struct PresenterElement {
+  Id object = none, primitive = none;
+  std::vector<PresenterElementProperty> properties;
+  bool incomplete = false, conflicting = false;
+  const PresenterElementProperty *find(uint32_t code) const & noexcept;
+  const PresenterElementProperty *find(uint32_t) const && = delete;
+  std::optional<bool> visible() const noexcept;
 };
 
 // Borrows one immutable archive. Child lists preserve wire slots, including
@@ -272,6 +332,13 @@ public:
   std::optional<PresenterTransform> transform(Id slot) const;
   std::optional<PresenterPrimitive> primitive(Id slot) const;
   std::optional<PresenterPrimitiveBatch> primitive_batch(Id slot) const;
+  // Property roles come from the primitive containing the definition.
+  // Inspect the physical slot separately for use-site identity.
+  std::optional<PresenterElement> element(Id slot) const;
+  std::optional<PresenterPrimitiveReferences> primitive_references(Id slot) const;
+  std::optional<PresenterVertexLoop> vertex_loop(
+      Id slot, uint64_t max_vertices = 1000000) const;
+  std::optional<PresenterAdjacency> adjacency(Id slot) const;
 };
 
 struct PresenterStudioCandidate {

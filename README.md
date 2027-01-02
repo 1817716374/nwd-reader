@@ -2611,6 +2611,36 @@ void print_lights(const nwd::PresenterLights &block) {
 - 对图元的直接子槽调用 `index.primitive_batch(slot)` 可查询顶点、面和边。`elements` 按出现顺序保留槽位。`arrays` 按属性号及分量数提供 `reals` 或 `words` 视图。例如 `0x401` 是三分量世界坐标，`0x40a` 是双分量纹理坐标。单对象写法可以没有批量列。遇到未支持的布局或列不匹配时不返回推测的属性列。
 - Call `index.primitive_batch(slot)` on a direct child slot of a primitive to inspect vertices, polygons or edges. `elements` preserves occurrence order. Each entry in `arrays` identifies a property code, component count and a borrowed `reals` or `words` view. For example, `0x401` holds three world coordinates and `0x40a` holds two texture coordinates. Individual objects may omit batch arrays. Unsupported layouts or mismatched columns leave the array list empty.
 
+**Presenter 图元拓扑 / Presenter primitive topology**
+
+在同一份 LightWorks 归档内，用 `element(slot)` 查询图元属性、面、边或顶点。下例按面属性 `0x202` 读取顶点环，逐次输出引用槽位和顶点定义 ID。即使多个槽位指向同一顶点，也应保留它们在环中的顺序。裁剪后的环使用 `0x203`。请保持归档和索引存活，`find()` 返回的指针还依赖所属的元素对象。
+
+Use `element(slot)` to inspect primitive properties, polygons, edges or vertices within a LightWorks archive. The example follows polygon property `0x202` and prints each occurrence slot and its vertex definition ID in order. Repeated vertices retain their positions in the loop. Use `0x203` for the clipped loop. Keep the archive and index alive. The pointer from `find()` also depends on its element.
+
+```cpp
+#include <nwd/presenter.hpp>
+#include <iostream>
+
+void print_vertices(const nwd::PresenterArchiveIndex &index, nwd::Id polygon) {
+  auto face = index.element(polygon);
+  if (!face || face->incomplete || face->conflicting)
+    return;
+  auto refs = face->find(0x202);
+  if (!refs)
+    return;
+  auto loop = index.vertex_loop(refs->link.slot);
+  if (!loop || loop->status != nwd::PresenterVertexLoop::Status::closed)
+    return;
+  for (const auto &entry : loop->entries)
+    std::cout << entry.vertex.slot << " -> " << entry.vertex.object << '\n';
+}
+```
+
+- `vertex_loop()` 同时支持顺序列表和链式环。默认上限为一百万次顶点引用。仅 `closed` 表示读取完整。边上的 `0x303` 和 `0x308` 指向对应顶点环，`adjacency()` 读取 `0x304` 的邻面或 `0x307` 的邻边，保留空槽。
+- `primitive_references()` 可读取图元属性 `0x124` 中的有序图元引用。批量数值请从 `primitive_batch()` 获取，数组行对应 `primary_elements()`。`covert_slots()` 单独返回附加顶点对。
+- `vertex_loop()` accepts flat lists and linked rings with a default limit of one million vertex occurrences. Only `closed` indicates success. Edge properties `0x303` and `0x308` reference vertex loops. Pass the slot from `0x304` or `0x307` to `adjacency()` for neighbouring polygons or edges, including null slots.
+- Follow primitive property `0x124` with `primitive_references()` for ordered primitive slots. For batched values, read the arrays in `primitive_batch()` using the row order of `primary_elements()`. Additional vertex pairs are available separately through `covert_slots()`.
+
 `PresenterData::selectors_decoded` 只表示外层记录和选择表已读完。内部归档可能仍为部分解析。检查 `ProductBlock::status`、`LightWorksArchive::complete` 和目标状态，分别判断记录、归档和关联是否完整。
 
 `PresenterData::selectors_decoded` indicates that the outer payload and selector lists were consumed. An inner archive may remain partial. Check `ProductBlock::status`, `LightWorksArchive::complete` and the target status independently.
