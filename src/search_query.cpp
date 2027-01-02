@@ -30,6 +30,7 @@ std::optional<bool> material_attribute(uint32_t type) {
   switch (type) {
   case 31:
     return true;
+  case 35:
   case 38:
   case 39:
   case 40:
@@ -49,6 +50,7 @@ std::optional<bool> material_attribute(uint32_t type) {
   case 92:
   case 97:
   case 98:
+  case 106:
   case 180:
   case 184:
   case 200:

@@ -2,6 +2,7 @@
 #include "inline_shader.hpp"
 #include <nwd/attributes.hpp>
 #include <charconv>
+#include <limits>
 #include "xref_string.hpp"
 #include <map>
 #include "spatial_rules.hpp"
@@ -227,12 +228,28 @@ class GraphReader {
           std::to_string(graph.objects[result.object].type));
     }
   }
+  void explicit_names(Object &o) {
+    o.name = str();
+    o.class_name = name_ref();
+  }
+  void scene_base(Object &o) {
+    if (version >= 22)
+      explicit_names(o);
+  }
   void common(Object &o) {
-    if (version >= 22) {
-      o.name = str();
-      o.class_name = name_ref();
-    }
+    scene_base(o);
     o.flags = r.u32();
+  }
+  void explicit_attribute(Object &o, unsigned obsolete) {
+    common(o);
+    // Keep the retired prefix separate from the active numeric fields.
+    if (version == 0 && obsolete) {
+      o.wide.reserve(obsolete);
+      for (unsigned i = 0; i < obsolete; ++i)
+        o.wide.push_back(std::bit_cast<uint64_t>(r.f64()));
+    }
+    if (version < 22)
+      explicit_names(o);
   }
   void common_light(Object &o) {
     o.integers.push_back(r.u32());
@@ -1357,8 +1374,15 @@ public:
       break;
     }
     case 31:
-      common(o);
+      explicit_attribute(o, 0);
       doubles(o, 14);
+      break;
+    case 35:
+      explicit_attribute(o, 1);
+      doubles(o, 1);
+      break;
+    case 43: // Sensor inherits SceneBase serialization without attribute flags.
+      scene_base(o);
       break;
     case 84:
     case 86: {
@@ -1380,18 +1404,17 @@ public:
         o.class_name = name_ref();
       break;
     }
+    case 38:
+    case 39:
     case 40:
     case 41:
-      common(o);
-      doubles(o, o.type == 40 ? 3 : 7);
-      break;
-    case 39:
-      common(o);
-      doubles(o, 12);
-      o.integers.push_back(r.u32());
-      break;
-    case 38:
-      common(o);
+      explicit_attribute(o, 12);
+      if (o.type == 39) {
+        doubles(o, 12);
+        o.integers.push_back(r.u32());
+      } else if (o.type != 38) {
+        doubles(o, o.type == 40 ? 3 : 7);
+      }
       break;
     case 71: {
       require(version >= 23, "geometry attribute before version 23");
@@ -2138,6 +2161,46 @@ void read_metadata(Model &model, std::span<const uint8_t> file,
 } // namespace nwd::detail
 
 namespace nwd {
+std::optional<SemanticPriority> semantic_priority(const Object &o) noexcept {
+  if (o.type != 35 || o.numbers.size() != 1 || o.wide.size() > 1)
+    return {};
+  SemanticPriority result;
+  result.priority = o.numbers[0];
+  if (!o.wide.empty())
+    result.obsolete_priority = std::bit_cast<double>(o.wide[0]);
+  return result;
+}
+std::optional<double>
+SemanticPriority::instance_factor(MetadataRegistry profile) const noexcept {
+  if (!std::isfinite(priority) || priority == 0)
+    return {};
+  switch (profile) {
+  case MetadataRegistry::freedom_2013:
+  case MetadataRegistry::exporter_2017:
+    // The first double above 2^-1024 has a finite reciprocal.
+    if (std::abs(priority) > 0x1p-1024)
+      return 1.0 / priority;
+    break;
+  case MetadataRegistry::manage_2026:
+  case MetadataRegistry::freedom_2027:
+    if (std::abs(priority) <= std::numeric_limits<float>::max()) {
+      const float value = static_cast<float>(priority);
+      if (std::abs(value) > 0x1p-128f)
+        return 1.0f / value;
+    }
+    break;
+  }
+  return {};
+}
+std::optional<std::array<double, 12>>
+obsolete_transform(const Object &o) noexcept {
+  if (o.type < 38 || o.type > 41 || o.wide.size() != 12)
+    return {};
+  std::array<double, 12> values;
+  for (size_t i = 0; i < values.size(); ++i)
+    values[i] = std::bit_cast<double>(o.wide[i]);
+  return values;
+}
 MetadataName metadata_name(const ObjectGraph &graph, Id owner) {
   using detail::require;
   require(owner < graph.objects.size(), "metadata name owner");
@@ -2383,6 +2446,7 @@ PropertyPageStatus property_page_status(const Model &model, Id owner) {
     const auto type = objects[a.object].type;
     switch (type) {
     case 31:
+    case 35:
     case 38:
     case 39:
     case 40:
@@ -2403,12 +2467,14 @@ PropertyPageStatus property_page_status(const Model &model, Id owner) {
     case 92:
     case 97:
     case 98:
+    case 106:
     case 180:
     case 184:
     case 200:
       break;
     case 1:
     case 2:
+    case 43:
     case 44:
     case 52:
     case 73:
@@ -2749,6 +2815,7 @@ std::string_view default_attribute_category(uint32_t type,
     return "LcOaURLAttribute";
   case 200:
     return "LcOaProteinMaterialAttribute";
+  case 35:
   case 64:
   case 66:
   case 68:
@@ -2762,6 +2829,7 @@ std::string_view default_attribute_category(uint32_t type,
   case 92:
   case 97:
   case 98:
+  case 106:
   case 180:
   case 184:
     return registry_names[type];

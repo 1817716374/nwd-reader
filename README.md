@@ -4287,6 +4287,16 @@ nwd::PropertyLocatorIndex index(model, options);
 - In node queries, `stored_fields_only` excludes generated fields. Modern name matching supplies known internal category names only when an explicit class is absent. Supply localized labels via `standard_display_names`. Check for `name_context` or `property_context` when names are unavailable or missing format settings can change a match.
 - The property tree indexes scalars only for explicit categories and configured field labels. With `SelectionSearchOptions::property_tree`, each model uses its owning scene's version. Generated fields set `PropertyReference::property` to `none`. Read `scalar` to identify the field and `attribute` to locate its source.
 
+## 语义优先级与传感器 / Semantic priority and sensors
+
+`<nwd/attributes.hpp>` 中的 `semantic_priority(object)` 读取类型 35 的双精度原值。对同一对象的每次引用，可用 `instance_factor(profile)` 查询该次的乘数。读取器代际由调用方指定，不能用文件版本代替。2013 和 2017 按双精度取倒数，2026 和 2027 先转成单精度再求单精度倒数。零值、超出安全范围的换算或未知代际返回 `nullopt`，原值仍可读取。接口不合并父子节点的优先级。
+
+Use `semantic_priority(object)` from `<nwd/attributes.hpp>` to read the saved double for type 35. Its `instance_factor(profile)` gives the multiplier for one occurrence. Choose the reader profile independently of the file version. The 2013 and 2017 profiles use a double reciprocal. The 2026 and 2027 profiles round to float first and divide in float. Zero, unsafe conversions and unknown profiles yield `nullopt` without losing the saved value. The helper does not combine priorities across a hierarchy.
+
+类型 43 是传感器，格式版本 22 起通过 `Object::name` 和 `class_name` 保存名称引用。文件中没有运行时回调。版本 0 的旧优先级和旧仿射矩阵分别由 `obsolete_priority` 和 `obsolete_transform(object)` 提供，仅供检查。当前变换仍在 `Object::numbers` 中。
+
+Sensors (type 43) store name references in `Object::name` and `class_name` from stream version 22 onward. Runtime callbacks are absent from this record. Inspect the retired version-zero priority and affine prefix through `obsolete_priority` and `obsolete_transform(object)`. Only the active transform uses `Object::numbers`.
+
 ## 二进制属性与分页归属 / Binary attributes and property pages
 
 对采用独立逻辑树的模型，传入 `model.paths[i].object` 作为节点编号。共享节点只在首次前序访问时消耗页记录。所有路径共用该节点的属性。若只需导出一次，可按模型内的节点编号去重。示例采用严格策略，发现跨页、空记录、非属性对象或未核实类型时暂停导出。原始引用仍保存在 `Object::attributes`。

@@ -18,6 +18,20 @@ MetadataName metadata_name(const ObjectGraph &&, Id) = delete;
 std::string_view default_attribute_category(uint32_t type,
                                             MetadataRegistry profile) noexcept;
 
+// Explicit semantic priority (35). The saved priority is never clamped.
+struct SemanticPriority {
+  double priority = 0;
+  std::optional<double> obsolete_priority;
+  // Multiplier for one occurrence. The reader profile, independent of
+  // stream version, determines rounding. Unsafe reciprocals return nullopt.
+  std::optional<double> instance_factor(MetadataRegistry) const noexcept;
+};
+std::optional<SemanticPriority> semantic_priority(const Object &) noexcept;
+// The version-zero transform prefix was discarded by the native reader.
+// This copy is for inspection only. Object::numbers has the active payload.
+std::optional<std::array<double, 12>>
+obsolete_transform(const Object &) noexcept;
+
 // Generated string properties of Nat64 (64/66/67) and Text (74/76).
 // Numeric text lives in this object. Text attributes borrow the graph.
 // A serialized null string is distinct from an allocated empty string.
