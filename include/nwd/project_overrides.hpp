@@ -31,6 +31,21 @@ struct ProjectVisibility {
     return node != none;
   }
 };
+struct RfaConversion;
+struct CloudConversion;
+struct ConvertedOverridePath {
+  Id path = none; // merged model path, including the file partition
+  ProjectOverrideResult state;
+  ProjectVisibility visibility; // native occurrence + merged path, or NWF root
+};
+struct ConvertedOverrides {
+  // Projection status. Check individual rows for unknown original bytes
+  // or unresolved ancestors. No matches outside this one file subtree.
+  NodeOverrideStatus status = NodeOverrideStatus::unavailable;
+  Id node = none, model = none, file_path = none;
+  std::vector<ConvertedOverridePath> paths;
+  const ConvertedOverridePath *find(Id path) const noexcept;
+};
 class ProjectOverrideIndex {
   struct Impl;
   std::shared_ptr<const Impl> impl_;
@@ -50,6 +65,13 @@ public:
   // Input indexes Project::product_bindings. Inspect a native cloud or
   // RFA target in its direct NWF owner. No converted base byte is assumed.
   ProjectOverrideResult native_layer(Id binding) const;
+  // Pass the unchanged inputs used for rfa_conversion or cloud_conversion.
+  // Evaluate the NWF layer on original bytes from that conversion only.
+  // The merged document's own overrides, parent root and siblings are ignored.
+  ConvertedOverrides converted(const Scene &, const RfaConversion &,
+                               SelectionMemberLimits &) const;
+  ConvertedOverrides converted(const Project &, const CloudConversion &,
+                               SelectionMemberLimits &) const;
   // Inspect the full saved chain, including aggregate NWF roots. The batch
   // form returns one row per Model::paths entry in parent-first order and
   // charges its work against the supplied budget.

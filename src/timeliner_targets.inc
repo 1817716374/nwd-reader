@@ -49,7 +49,10 @@ void timeline_visibility(MembershipReader &reader, TimeLinerTargets &result) {
   }
 }
 void timeline_project_visibility(MembershipReader &reader,
-                                 TimeLinerTargets &result) {
+                                 TimeLinerTargets &result,
+                                 std::span<const AnimatorFamily> families,
+                                 std::span<const AnimatorCloud> clouds) {
+  std::map<Id, ConvertedOverrides> converted;
   auto &index = reader.project_index();
   auto &runs = result.project_visibility;
   auto &targets = result.scope.targets;
@@ -63,8 +66,32 @@ void timeline_project_visibility(MembershipReader &reader,
                 t.first + t.count <= result.instances.size(),
             "TimeLiner project range");
     if (t.cloud != none || t.family != none) {
+      auto [it, fresh] = converted.try_emplace(t.node);
+      if (fresh) {
+        auto project = [&](const auto &input) {
+          require(input.conversion && input.merged &&
+                      input.conversion->node == t.node,
+                  "TimeLiner converted occurrence");
+          return index.converted(*input.merged, *input.conversion,
+                                 reader.limits);
+        };
+        if (t.cloud != none) {
+          require(t.cloud < clouds.size(), "TimeLiner cloud input");
+          it->second = project(clouds[t.cloud]);
+        } else {
+          require(t.family < families.size(), "TimeLiner family input");
+          it->second = project(families[t.family]);
+        }
+      }
+      const auto &state = it->second;
+      auto row = state.find(t.path);
+      ProjectVisibility v;
+      if (row)
+        v = row->visibility;
+      else if (state.status != NodeOverrideStatus::resolved)
+        v.status = state.status;
       reader.record(runs.size());
-      runs.push_back({i, t.first, t.count, {}});
+      runs.push_back({i, t.first, t.count, v});
       continue;
     }
     const auto &n = reader.context.project->nodes.at(t.node);
@@ -138,7 +165,7 @@ TimeLinerTargets timeline_targets(detail::SavedPathContext context, Id block,
                 (options.project_overrides && !context.project)))
     timeline_visibility(reader, result);
   if (ready && options.project_overrides && context.project)
-    timeline_project_visibility(reader, result);
+    timeline_project_visibility(reader, result, families, clouds);
   result.stats = std::move(reader.stats);
   return result;
 }

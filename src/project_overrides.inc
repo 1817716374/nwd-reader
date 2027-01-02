@@ -350,6 +350,104 @@ struct ProjectOverrideIndex::Impl {
     }
     return rows;
   }
+  // Cross-document projection is opt-in. The GUID must still select this
+  // file uniquely, and every active key for this occurrence must map to
+  // exactly one path in its subtree. Never merge by object name or ordinal.
+  template <class Lookup>
+  ConvertedOverrides project_file(const Scene &scene, Id target, Id model_id,
+                                  Id file, SelectionMemberLimits &limits,
+                                  Lookup lookup) const {
+    ConvertedOverrides out{Status::unavailable, target, model_id, file, {}};
+    const auto &n = project.nodes.at(target);
+    if (n.status != "loaded" || n.parent == none || !scene.products ||
+        n.reference == none || n.legacy_override_patch)
+      return out;
+    const auto &src = project.sources.at(project.nodes.at(n.parent).source);
+    if (!src.nwf || n.reference >= src.nwf->references.size())
+      return out;
+    const auto &ref = src.nwf->references[n.reference];
+    const auto &m = scene.models.at(model_id);
+    if (!file || file >= m.paths.size() || m.paths.size() >= none ||
+        m.paths[file].parent != 0 || m.missing_partition() ||
+        m.inline_projection)
+      return out;
+    const Id owner = occurrences.at(target).outer;
+    if (owner == none)
+      return out;
+    const auto &l = sets.at(owner);
+    if (l.status != Status::resolved) {
+      out.status = l.status;
+      return out;
+    }
+    auto &left = limits.max_work;
+    charge(left, scene.models.size());
+    charge(left, scene.products->chunks.size());
+    charge(left, m.paths.size());
+    NodeGuidIndex guids(scene);
+    std::vector<Id> slots(m.paths.size(), none);
+    Id selected = none, count = 0;
+    for (Id path = 1; path < m.paths.size(); ++path) {
+      auto parent = m.paths[path].parent;
+      require(parent < path, "invalid converted parent");
+      if (!parent && path_object(m, path).type == 32) {
+        auto g = guids.resolve(model_id, path);
+        if (g.guid && *g.guid != std::array<uint8_t, 16>{} &&
+            (*g.guid == ref.source_guid || *g.guid == ref.reference_guid)) {
+          if (selected != none) {
+            out.status = Status::ambiguous;
+            return out;
+          }
+          selected = path;
+        }
+      }
+      if (path == file || slots[parent] != none)
+        slots[path] = count++;
+    }
+    if (selected != file)
+      return out;
+    charge(left, m.paths.size() - file);
+    charge(limits.max_records, count);
+    out.paths.resize(count);
+    for (auto it = l.entries.lower_bound(Key{target, 0, 0, false});
+         it != l.entries.end() && it->first.target == target; ++it) {
+      charge(left, 1);
+      auto path = lookup(it->first);
+      if (path >= slots.size() || slots[path] == none || it->first.node) {
+        out.paths.clear();
+        return out;
+      }
+      auto &hit = out.paths[slots[path]].state.path;
+      if (hit.count) {
+        out.paths.clear();
+        out.status = Status::ambiguous;
+        return out;
+      }
+      hit = it->second;
+    }
+    auto root = parents(target, {Status::resolved}, left);
+    for (Id i = file; i < m.paths.size(); ++i) {
+      if (slots[i] == none)
+        continue;
+      auto &row = out.paths[slots[i]];
+      row.path = i;
+      auto &r = row.state;
+      r.owner = owner;
+      r.block = l.block;
+      r.legacy_snapshot = l.legacy_snapshot;
+      r.original = node_original_overrides(path_object(m, i), scene.version);
+      if (r.original) {
+        r.status = Status::resolved;
+        r.flags = apply_override(*r.original, l.legacy_snapshot, r.path.word);
+      }
+      row.visibility =
+          i == file ? root : out.paths[slots[m.paths[i].parent]].visibility;
+      if (row.visibility.status == Status::resolved &&
+          row.visibility.node == none && (!r.flags || (*r.flags & 1)))
+        row.visibility = {r.status, target, i, owner, l.block, r.path.record};
+    }
+    out.status = Status::resolved;
+    return out;
+  }
   ProjectOverrideResult query(Id owner, Id target, Id path) const {
     ProjectOverrideResult r;
     require(target < occurrences.size(), "override target outside project");
@@ -432,4 +530,83 @@ ProjectOverrideIndex::visibility_paths(Id target,
                                        SelectionMemberLimits &limits) const {
   require(bool(impl_), "empty project override index");
   return impl_->paths(target, limits);
+}
+const ConvertedOverridePath *ConvertedOverrides::find(Id path) const noexcept {
+  auto it =
+      std::lower_bound(paths.begin(), paths.end(), path,
+                       [](const auto &row, Id id) { return row.path < id; });
+  return it == paths.end() || it->path != path ? nullptr : &*it;
+}
+ConvertedOverrides
+ProjectOverrideIndex::converted(const Scene &scene, const RfaConversion &c,
+                                SelectionMemberLimits &limits) const {
+  require(bool(impl_), "empty project override index");
+  if (c.status != RfaConversion::Status::indexed)
+    return {};
+  const auto &p = impl_->project;
+  if (!p.sources.at(p.nodes.at(c.node).source).rfa)
+    return {};
+  Impl::charge(limits.max_work, c.groups.size());
+  using S = RfaConversionGroup::Status;
+  for (const auto &group : c.groups)
+    if (group.status == S::revision_conflict ||
+        group.status == S::identity_conflict)
+      return {};
+  Impl::charge(limits.max_work, c.links.size());
+  Id last = none;
+  for (const auto &link : c.links) {
+    if (link.target >= p.rfa_targets.size() ||
+        p.rfa_targets[link.target].node != c.node ||
+        (last != none && link.target <= last))
+      return {};
+    last = link.target;
+  }
+  return impl_->project_file(
+      scene, c.node, c.model, c.file_path, limits, [&](Impl::Key k) {
+        auto it = std::lower_bound(
+            c.links.begin(), c.links.end(), k.id,
+            [](const auto &link, Id id) { return link.target < id; });
+        return k.domain == 4 && it != c.links.end() && it->target == k.id
+                   ? it->path
+                   : none;
+      });
+}
+ConvertedOverrides
+ProjectOverrideIndex::converted(const Project &merged, const CloudConversion &c,
+                                SelectionMemberLimits &limits) const {
+  require(bool(impl_), "empty project override index");
+  if (!c.complete() || c.fragments.empty())
+    return {};
+  const auto &p = impl_->project;
+  const auto &src = p.sources.at(p.nodes.at(c.node).source);
+  const auto &n = merged.nodes.at(c.model_node);
+  const auto &scene = merged.sources.at(n.source).scene;
+  if ((!src.rcs && !src.rcp) || !scene || n.model != c.model)
+    return {};
+  Impl::charge(limits.max_work, c.fragments.size());
+  const auto &paths = scene->models.at(c.model).paths;
+  const CloudFragment *prev = nullptr;
+  for (const auto &f : c.fragments) {
+    if (f.path >= paths.size() || f.scan_path >= paths.size() ||
+        paths[f.path].parent != f.scan_path ||
+        paths[f.scan_path].parent != c.file_path ||
+        (prev &&
+         (std::pair{prev->runtime, prev->voxel} >=
+              std::pair{f.runtime, f.voxel} ||
+          (prev->runtime == f.runtime && prev->scan_path != f.scan_path))))
+      return {};
+    prev = &f;
+  }
+  return impl_->project_file(
+      *scene, c.node, c.model, c.file_path, limits, [&](Impl::Key k) {
+        if (k.domain < 1 || k.domain > 3)
+          return none;
+        auto hits = c.find(
+            {NativeCloudTarget::Kind(k.domain - 1), c.node, k.graph, k.id});
+        if (hits.empty())
+          return none;
+        if (k.domain == 1)
+          return c.file_path;
+        return k.domain == 2 ? hits.front().scan_path : hits.front().path;
+      });
 }

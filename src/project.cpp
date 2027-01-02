@@ -4361,7 +4361,10 @@ class Loader {
       visit(resolved.file, child, depth + 1, r.partition, {}, reset_children,
             studio_child, resolved.blocks);
       const auto &child_root = out.nodes[child].root_overrides;
-      roots_available &= child_root.partition_node != none;
+      // A loaded native model contributes to the SceneSet count even if
+      // its converted root byte is unavailable. Only a fresh multi-model
+      // partition is independent of that byte. Never invent a child root.
+      bool native_slot = false;
       if (nwf->references.size() == 1)
         root = child_root;
       auto csid = out.nodes[child].source;
@@ -4388,6 +4391,12 @@ class Loader {
               }
             require(placed_models != 0, "reference has no model partition");
           } else if (cs.rfa) {
+            native_slot = r.plugin == "LcNwcLoaderPlugin:lcldrevit" &&
+                          r.partition.empty() && (r.load_flags & 2) &&
+                          !(r.load_flags & ~3u) && !r.orientation_flag &&
+                          cs.rfa->diagnostics.empty() &&
+                          !cs.rfa->partitions.empty() &&
+                          !cs.rfa->partitions.front().documents.empty();
             out.nodes[child].placement_supported = false;
             missing(r.name + ": RFA records without converted NWC partition");
           } else if (cs.fbx) {
@@ -4399,6 +4408,7 @@ class Loader {
             occ.to_parent = detail::reference_placement_matrix(
                 units.linear_units, identity(), r, nwf->linear_units);
             occ.orientation_changed = r.orientation_flag != 0;
+            native_slot = true;
             if (units.fallback)
               out.warnings.push_back(
                   r.name +
@@ -4415,6 +4425,15 @@ class Loader {
             occ.to_parent = detail::reference_placement_matrix(
                 0, identity(), r, nwf->linear_units);
             occ.orientation_changed = r.orientation_flag != 0;
+            native_slot = bool(cs.rcs);
+            if (cs.rcp) {
+              const auto scans = cs.rcp->external_rcs_files();
+              native_slot = !scans.empty() &&
+                            std::all_of(scans.begin(), scans.end(), [](auto &s) {
+                              return s.status == RcpExternalRcsStatus::loaded &&
+                                     s.scan_guid_matches != false;
+                            });
+            }
           } else {
             require(bool(cs.nwf), "referenced file has no parsed scene");
             // Saved directions are a model-only override. The transform hint
@@ -4429,6 +4448,9 @@ class Loader {
           missing(r.name + ": " + e.what());
         }
       }
+      roots_available &= child_root.partition_node != none ||
+                         (native_slot && nwf->references.size() > 1 &&
+                          out.nodes[child].status == "loaded");
     }
     // An incomplete list must not silently become a single-child alias.
     if (roots_available)

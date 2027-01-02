@@ -1873,6 +1873,14 @@ For directly referenced clouds and Revit families, enable `bind_native_cloud_pat
 
 Use `resolve` for a single node, `visibility(occurrence, path)` for the full ancestor chain and `visibility_paths(occurrence, limits)` for every path in one model occurrence. The batch query consumes work and record budgets in `SelectionMemberLimits`. An empty `hidden()` means unknown. For hidden paths, `node` and `path` locate the outermost hidden ancestor or the path itself. Follow `owner`, `block` and `record` to the override. Generated roots use `path == nwd::none`. Check `model.paths` before using raw instance path IDs in geometry-only files.
 
+多引用工程可以识别新建的汇总根，即使直接加载的 FBX、点云或 Revit 族没有独立的转换分区。单引用工程仍需确认子分区。汇总根的标记不代表每个引用都已完成转换。
+
+A project with multiple references can have a known aggregate root even when a direct FBX, cloud or Revit family has no converted partition of its own. A single reference still needs an identified child partition. A known aggregate root says nothing about conversion completeness.
+
+若另有同一工程的合并模型，先用 `cloud_conversion` 或 `rfa_conversion` 建立对应关系。保持输入不变，分别调用 `index.converted(merged_project, cloud, limits)` 或 `index.converted(merged_scene, family, limits)`。用返回值的 `find(merged_path)` 查询文件子树。指针为空表示没有对应行。行中的 `state` 使用合并模型的节点原始字节和 NWF 覆盖，忽略合并文件自身保存的覆盖。`visibility.hidden()` 还考虑祖先。隐藏来源使用原工程引用编号及合并路径编号。启用 `project_overrides` 并传入相同转换时，TimeLiner 片段也能查询这一状态。
+
+For a separate merged model of the same project, first run `cloud_conversion` or `rfa_conversion`. Keep the inputs unchanged. Call `index.converted(merged_project, cloud, limits)` or `index.converted(merged_scene, family, limits)`. On the result, `find(merged_path)` returns a row in the file subtree or a null pointer. Its `state` applies the NWF layer to original node bytes and ignores the merged file’s own saved overrides. Check `visibility.hidden()` for inherited visibility. The responsible node uses the native occurrence ID and a merged path ID. TimeLiner spans use the same state with `project_overrides` and the corresponding conversions.
+
 **TimeLiner 任务、片段与外观事件 / TimeLiner tasks, fragments and appearance events**
 
 `timeliner_targets` 接受场景和任务块，或工程、引用节点和任务块。它复用选择查询，把路径子树映射到实例范围。用 `membership.task_groups[task]` 从时间线节点查组号，跳过 `none`。组内每个 `target` 的 `first/count` 指向 `instances`。同一模型的不同放置可共用实例编号，识别目标时还要保留节点、模型和转换来源。禁用任务仍保留关联，可用 `timeline.tasks[task].active` 核对。
