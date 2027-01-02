@@ -61,8 +61,9 @@ inline const ObjectGraph *page_graph(const Geometry &g) noexcept {
 
 // Enumerate definitions once, not every path through aliased brushes or
 // shared roots. A page owns one graph even when it nests more geometries.
-template <class External, class Drawing>
-void visit_model_resources(const Model &m, External external, Drawing drawing) {
+template <class External, class Drawing, class Presenter>
+void visit_model_resources(const Model &m, External external, Drawing drawing,
+                           Presenter presenter) {
   auto visit = [&](const ObjectGraph &graph, ModelRecord where) {
     if (graph.geometry_arena) {
       for (const auto &item : graph.geometry_arena->special) {
@@ -86,6 +87,10 @@ void visit_model_resources(const Model &m, External external, Drawing drawing) {
     for (const auto &p : graph.plot_records) {
       where.object = p.owner;
       drawing(where, graph, p);
+    }
+    for (Id id : graph.presenter_file_owners) {
+      where.object = id;
+      presenter(where, graph);
     }
   };
   // Projected historical records already occur in graph 0. Only visit

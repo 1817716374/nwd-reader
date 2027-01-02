@@ -540,7 +540,7 @@ LegacyShader shader(Cursor &r, Budget &budget) {
     auto &a = out.arguments.emplace_back();
     a.name = r.string();
     const auto v = inline_shader_value(r, [&] {
-      a.value = r.string();
+      a.value = r.string(&a.null_string);
       return none;
     });
     a.type = v.tag;

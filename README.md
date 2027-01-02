@@ -2375,6 +2375,41 @@ if (auto attr = nwd::presenter_attribute(graph, ref.object)) {
 
 For a legacy argument, use `inline_shader_value(legacyArgument)`. Keep the tag to distinguish enums, unsigned integers and different three-component values. Keep source objects alive while using the views. To query a mapping, enable `serialized_properties` in `NodeQuery` and use `presenter_mapping_property` as the field key. For enum equality, supply the localized label for `presenter_mapping_key(mapping)` in `standard_display_names`. Hits use `ScalarField::presenter_mapping`.
 
+#### 内联文件名与材质绑定 / Inline file names and material bindings
+
+启用 `options.reader.products` 后，`load_project` 将着色器中名为 `file name` 的字符串参数保存在 `project.inline_presenter_resources`。原始路径与解析状态分开保存。仅需引用时可将 `options.load_textures` 设为 `false`。内联外部文件按显式重映射、源目录和搜索目录查找。相对路径查找限制在相应目录内。相同资源可共享字节，每个参数的位置仍独立保留。
+
+Enable `options.reader.products` before calling `load_project` to collect string arguments named `file name` in `project.inline_presenter_resources`. Set `options.load_textures = false` for references without payloads. Raw names and resolution status remain separate. External inline images use explicit remaps and local lookups under the source directory or search roots. Each argument keeps its own identity even when byte buffers are shared.
+
+```cpp
+#include <nwd/presenter.hpp>
+
+void inspect_images(const nwd::Project& project) {
+    nwd::PresenterImageIndex index(project);
+    for (const auto& use : index.uses()) {
+        const auto& file = project.inline_presenter_resources.at(use.resource);
+        const auto& source = project.sources.at(file.source);
+        const auto& model = source.scene->models.at(file.model);
+        const auto& node = nwd::path_object(model, use.path);
+        auto ref = node.attributes.at(use.attribute_slot);
+        // use.node is the project occurrence. file.slot and file.argument
+        // select the original shader and parameter.
+        for (const auto& link : index.candidates(use)) {
+            const auto& saved = project.presenter_resources.at(link.resource);
+            // Inspect link.evidence, saved.status and saved.bytes separately.
+        }
+    }
+}
+```
+
+- `block == nwd::none` 表示模型内属性。用 `record_graph(model, file.record)` 和 `file.record.object` 读取源对象。索引枚举结构树直接挂接的属性，保留重复槽位、共享节点的多条路径和多次工程引用。没有直接挂接的记录仍在资源表中。
+- 对旧版产品块，`block`、`owner_kind`、`entity` 和 `binding_records` 标明原始位置。材质和纹理绑定可交给 `PresenterBindingIndex::find`。背景、灯光、前景和渲染样式可以没有节点绑定。
+- 候选只关联同一源模型、同一工程出现位置、同一节点的材质绑定和同名着色器参数。路径比较区分分隔符统一后相同、内嵌资源末级文件名相符、路径不同和信息不足。候选可能为空或有多条。同名不能证明文件内容相同，候选不会覆盖内联记录的路径、状态或字节。
+
+- For model attributes, `block == nwd::none`. Use `record_graph(model, file.record)` and `file.record.object` to recover the source object. The index visits direct attachments and keeps repeated slots, shared node paths and project occurrences distinct. Unattached records remain in the resource table.
+- For older product blocks, inspect `block`, `owner_kind`, `entity` and `binding_records`. Pass material and texture binding IDs to `PresenterBindingIndex::find`. Backgrounds, lights, foregrounds and render styles can have no node binding.
+- Candidates require a node-scoped material binding on the same source model, occurrence and node, plus matching shader and argument names. Path evidence distinguishes equal paths after slash normalization, a matching embedded leaf, differing paths and unavailable data. There may be zero or multiple candidates. Matching names do not establish byte identity. The inline path, status and bytes stay unchanged.
+
 #### 归档与外部纹理 / Archives and external textures
 
 使用 [Presenter 接口](include/nwd/presenter.hpp) 时，在 `load_project` 前设置 `options.reader.products = true`。资源文件缺失时仍可查询已保存的参数。按来源、块和归档编号取回归档，再用参数对象编号查询所属着色器。同一文件可同时用于颜色和凹凸贴图。保留每次引用的 `binding_records`，分别检查 `class_name()`、`type_name` 和 `arguments()`。遇到未登记类别时，可读取原始 `class_code`。字段冲突见 `conflicting_fields`。

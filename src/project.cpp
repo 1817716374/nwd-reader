@@ -974,6 +974,7 @@ class Loader {
   }
   // mode 0: binary ReadXRef; 1: JSON asset's converted QueryXRef;
   // mode 2: JSON-only URI; mode 3: preclassified Protein URI read.
+  // mode 4: inline Presenter string, explicit remap or local sidecar.
   std::shared_ptr<const ProjectFileReference>
   file_reference(Id sid, const std::string &requested, unsigned mode,
                  bool null = false,
@@ -985,7 +986,7 @@ class Loader {
     auto result = std::make_shared<ProjectFileReference>();
     auto &r = *result;
     r.requested_path = requested;
-    r.uses_xref = protein ? protein->uses_xref : mode != 2;
+    r.uses_xref = protein ? protein->uses_xref : mode != 2 && mode != 4;
     if (protein)
       r.protein_classification = protein->classification;
     const auto &owner = out.sources.at(sid).path;
@@ -1012,14 +1013,16 @@ class Loader {
       const bool binary = mode == 0 || mode == 3;
       auto wide = xref_string(requested, binary);
       std::optional<Resolution> caller_override;
-      if (!null && (wide.valid || !binary) && !wide.value.empty() &&
+      const bool invalid_inline = mode == 4 &&
+          (!wide.valid || requested.find('\0') != std::string::npos);
+      if (!null && !invalid_inline && (wide.valid || !binary) && !wide.value.empty() &&
           !options.remaps.empty()) {
         caller_override = caller_remap(path(wide.value));
       }
       r.source_encoding_replaced = !null && !wide.valid;
       if (null) {
         read.status = ExternalReadPathStatus::null_path;
-      } else if (binary && !wide.valid) {
+      } else if ((binary && !wide.valid) || invalid_inline) {
         read.status = ExternalReadPathStatus::invalid_encoding;
         read.path = std::move(wide.value);
       } else if (r.uses_xref && !context.xrefs) {
@@ -1030,7 +1033,7 @@ class Loader {
         r.read_path = std::move(wide.value);
       } else if (protein) {
         read = protein->reference;
-      } else if (mode != 2) {
+      } else if (mode != 2 && mode != 4) {
         read = context.xrefs->query_path(wide.value);
       } else {
         read.path = std::move(wide.value);
@@ -1065,10 +1068,13 @@ class Loader {
           if (!r.embedded) {
             r.status = "invalid_embedded_reference";
           } else {
-            auto container =
-                r.embedded->local
-                    ? Resolution{owner, "resolved"}
-                    : resolve_path(owner, path(r.embedded->filename));
+            Resolution container;
+            if (r.embedded->local)
+              container = {owner, "resolved"};
+            else if (mode == 4)
+              container = inline_image(owner, xref_utf8(r.embedded->filename));
+            else
+              container = resolve_path(owner, path(r.embedded->filename));
             r.status = container.status;
             r.file = container.file;
             if (container.status == "resolved") {
@@ -1086,7 +1092,8 @@ class Loader {
         } else {
           // Project search paths/remaps are caller policy, not a reproduction
           // of the application's interactive resolver, callbacks or downloads.
-          auto found = resolve_path(owner, path(r.read_path));
+          auto found = mode == 4 ? inline_image(owner, requested)
+                                 : resolve_path(owner, path(r.read_path));
           r.status = found.status;
           r.file = found.file;
         }
@@ -1128,10 +1135,14 @@ class Loader {
     }
     return found->second;
   }
+  Resolution inline_image(const std::filesystem::path &owner,
+                          std::string_view name) {
+    return local_image(owner, {&name, 1});
+  }
   // Resolve only local sidecars under a supplied root. Absolute source
   // names are lookup keys for remaps and basename fallbacks, not authority
   // to access arbitrary drives, network shares or URLs.
-  Resolution fbx_image(const std::filesystem::path &owner,
+  Resolution local_image(const std::filesystem::path &owner,
                        std::span<const std::string_view> names) {
     std::vector<std::filesystem::path> candidates;
     std::vector<std::filesystem::path> requests;
@@ -1210,7 +1221,7 @@ class Loader {
             names[2] = v.absolute_path;
             names[3] = v.relative_path;
           }
-          auto resolved = fbx_image(owner, names);
+          auto resolved = local_image(owner, names);
           if (resolved.status == "resolved") {
             t.resolved_path = resolved.file;
             ProjectFileReference ref;
@@ -1338,6 +1349,10 @@ class Loader {
             },
             [&](ModelRecord where, const ObjectGraph &g, const PlotRecord &p) {
               drawing_resource(sid, mid, where, g, p);
+            },
+            [&](ModelRecord where, const ObjectGraph &g) {
+              if (options.reader.products)
+                attribute_files(sid, mid, where, g);
             });
       }
     }
@@ -4460,6 +4475,89 @@ class Loader {
     bind(node, out.nodes.size(), ancestor_snapshot);
   }
 #include "light_resources.inc"
+  void add_inline_file(Id sid, Id mid, ModelRecord record, Id block,
+                       PresenterResourceOwnerKind kind, Id entity, Id slot,
+                       Id argument, std::string_view name, std::string_view raw,
+                       bool null, std::span<const Id> bindings) {
+    require(out.inline_presenter_resources.size() <
+                std::min<uint64_t>(options.reader.max_objects, none),
+            "inline Presenter resource limit");
+    require(bindings.size() <= options.reader.max_objects - inline_bindings,
+            "inline Presenter binding limit");
+    inline_bindings += bindings.size();
+    for (auto text : {name, raw}) {
+      require(text.size() <= options.reader.max_decoded_chunk - inline_text_bytes,
+              "inline Presenter text limit");
+      inline_text_bytes += text.size();
+    }
+    auto &file = out.inline_presenter_resources.emplace_back();
+    file.source = sid;
+    file.model = mid;
+    file.record = record;
+    file.block = block;
+    file.owner_kind = kind;
+    file.entity = entity;
+    file.slot = slot;
+    file.argument = argument;
+    file.shader_name = name;
+    file.raw_path = raw;
+    file.null_path = null;
+    file.binding_records.assign(bindings.begin(), bindings.end());
+    auto lookup = file.raw_path;
+    if (lookup.starts_with("nwd:.#"))
+      lookup.replace(0, 6, "nwd:");
+    file.reference = file_reference(sid, lookup, 4, null);
+    file.status = file.reference->status;
+    if (options.load_textures) {
+      if (failed_inline_images.contains(file.reference.get())) {
+        file.status = "resource_read_error";
+        return;
+      }
+      try {
+        file.bytes = reference_bytes(*file.reference);
+      } catch (const std::exception &e) {
+        failed_inline_images.insert(file.reference.get());
+        file.status = "resource_read_error";
+        out.warnings.push_back("inline Presenter resource read failed: " +
+                               file.raw_path + ": " + e.what());
+      }
+    }
+  }
+  uint64_t inline_bindings = 0, inline_text_bytes = 0;
+  std::set<const ProjectFileReference *> failed_inline_images;
+  void attribute_files(Id sid, Id mid, ModelRecord record,
+                       const ObjectGraph &g) {
+    const auto &a = g.objects.at(record.object);
+    require(a.type == 97 || a.type == 98, "Presenter attribute resource owner");
+    using K = PresenterResourceOwnerKind;
+    for (const auto &shader : a.shaders) {
+      require(shader.arguments.size() < none, "Presenter shader argument limit");
+      for (Id i = 0; i < shader.arguments.size(); ++i) {
+        const auto &arg = shader.arguments[i];
+        if (arg.value.tag != 10 || resolve_string(g, arg.name) != "file name")
+          continue;
+        add_inline_file(sid, mid, record, none,
+                        a.type == 97 ? K::material : K::texture_binding, none,
+                        a.type == 97 ? shader.slot : none, i,
+                        resolve_string(g, shader.name),
+                        resolve_string(g, arg.value.string),
+                        arg.value.string == none, {});
+      }
+    }
+  }
+  void legacy_files(Id sid, Id block, Id mid, PresenterResourceOwnerKind kind,
+                    Id entity, const std::optional<LegacyShader> &shader,
+                    Id slot = none, std::span<const Id> bindings = {}) {
+    if (!shader)
+      return;
+    require(shader->arguments.size() < none, "legacy shader argument limit");
+    for (Id i = 0; i < shader->arguments.size(); ++i) {
+      const auto &arg = shader->arguments[i];
+      if (arg.type == 10 && arg.name == "file name")
+        add_inline_file(sid, mid, {}, block, kind, entity, slot, i, shader->name,
+                        std::get<std::string>(arg.value), arg.null_string, bindings);
+    }
+  }
   void presenter_resources() {
     auto collect = [&](Id sid, Id block, Id model_id,
                        std::span<const LightWorksArchive> archives,
@@ -4541,6 +4639,9 @@ class Loader {
             block.status == ProductStatus::not_handled)
           continue;
         if (const auto *presenter = std::get_if<PresenterData>(&block.value)) {
+          legacy_files(sid, block_id, presenter->model,
+                       PresenterResourceOwnerKind::background, none,
+                       presenter->background.legacy_shader);
           collect(sid, block_id, presenter->model, presenter->archives,
                   PresenterResourceOwnerKind::background, none,
                   presenter->background.archive, {});
@@ -4555,6 +4656,11 @@ class Loader {
           for (Id material_id = 0; material_id < presenter->materials.size();
                ++material_id) {
             const auto &material = presenter->materials[material_id];
+            const auto &slots = material.legacy_material_shaders;
+            for (Id slot = 0; slot < slots.size(); ++slot)
+              legacy_files(sid, block_id, presenter->model,
+                           PresenterResourceOwnerKind::material, material_id,
+                           slots[slot], slot, material_bindings[material_id]);
             collect(sid, block_id, presenter->model, presenter->archives,
                     PresenterResourceOwnerKind::material, material_id,
                     material.archive, std::move(material_bindings[material_id]));
@@ -4564,6 +4670,9 @@ class Loader {
             const auto &binding = presenter->texture_bindings[texture_id];
             if (!binding.entity)
               continue;
+            legacy_files(sid, block_id, presenter->model,
+                         PresenterResourceOwnerKind::texture_binding, texture_id,
+                         binding.entity->legacy_shader, none, {&texture_id, 1});
             collect(sid, block_id, presenter->model, presenter->archives,
                     PresenterResourceOwnerKind::texture_binding, texture_id,
                     binding.entity->archive, {texture_id});
@@ -4572,11 +4681,15 @@ class Loader {
                        std::get_if<PresenterLights>(&block.value)) {
           for (Id light_id = 0; light_id < lights->lights.size(); ++light_id) {
             const auto &light = lights->lights[light_id];
+            legacy_files(sid, block_id, none, PresenterResourceOwnerKind::light,
+                         light_id, light.legacy_shader);
             collect(sid, block_id, none, lights->archives,
                     PresenterResourceOwnerKind::light, light_id, light.archive,
                     {});
           }
         } else if (const auto *fg = std::get_if<PresenterForeground>(&block.value)) {
+          legacy_files(sid, block_id, none, PresenterResourceOwnerKind::foreground,
+                       none, fg->foreground.legacy_shader);
           collect(sid, block_id, none, fg->archives, PresenterResourceOwnerKind::foreground,
                   none, fg->foreground.archive, {});
         } else if (const auto *env = std::get_if<PresenterEnvironment>(&block.value)) {
@@ -4587,7 +4700,11 @@ class Loader {
             collect(sid, block_id, none, rpc->archives, PresenterResourceOwnerKind::rpc,
                     i, rpc->entities[i].archive, {});
         } else if (const auto *style = std::get_if<RenderStyleData>(&block.value);
-                   style && style->entity) {
+                   style) {
+          legacy_files(sid, block_id, none, PresenterResourceOwnerKind::render_style,
+                       none, style->legacy_shader);
+          if (!style->entity)
+            continue;
           collect(sid, block_id, none, {&*style->entity, 1},
                   PresenterResourceOwnerKind::render_style, none, 0, {});
         }

@@ -116,12 +116,13 @@ enum class LwiOrigin {
   plot,
   resource,
   fbx_texture,
-  fbx_video
+  fbx_video,
+  inline_presenter
 };
 struct LwiUse {
   LwiOrigin origin{};
   Id source = none;
-  // Project vector index for presenter, texture and plot. Scene::resources
+  // Project index for presenter, inline_presenter, texture and plot. Scene::resources
   // or FbxData::textures/videos index for the other three origins.
   Id index = none;
   Id block = none; // scene resource directory index for origin == resource

@@ -313,6 +313,10 @@ std::vector<LwiAsset> lwi_assets(const Project &project, uint64_t max_uses) {
     if (r.bytes)
       add(*r.bytes, {LwiOrigin::presenter, r.source, i});
   });
+  visit(project.inline_presenter_resources, [&](Id i, const auto &r) {
+    if (r.bytes)
+      add(*r.bytes, {LwiOrigin::inline_presenter, r.source, i});
+  });
   visit(project.textures, [&](Id i, const auto &r) {
     if (r.bytes)
       add(*r.bytes, {LwiOrigin::texture, r.source, i});

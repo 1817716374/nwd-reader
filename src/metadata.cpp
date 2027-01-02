@@ -1688,6 +1688,15 @@ public:
                               ": unsupported metadata type " +
                               std::to_string(o.type));
     }
+    if (!o.shaders.empty() &&
+        std::any_of(o.shaders.begin(), o.shaders.end(), [&](const Shader &s) {
+          return std::any_of(s.arguments.begin(), s.arguments.end(),
+                             [&](const ShaderArgument &a) {
+                               return a.value.tag == 10 &&
+                                      resolve_string(graph, a.name) == "file name";
+                             });
+        }))
+      graph.presenter_file_owners.push_back(index);
     graph.objects[index] = std::move(o);
     return index;
   }

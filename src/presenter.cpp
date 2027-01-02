@@ -88,6 +88,8 @@ InlineShaderValue inline_shader_value(const LegacyShaderArgument &a) {
     if (auto v = std::get_if<std::vector<double>>(&a.value); v && v->size() == 3)
       return std::array<double, 3>{(*v)[0], (*v)[1], (*v)[2]};
   } else if (a.type == 10) {
+    if (a.null_string)
+      return {};
     if (auto v = std::get_if<std::string>(&a.value))
       return std::string_view(*v);
   } else if (auto v = std::get_if<uint32_t>(&a.value))
@@ -420,5 +422,213 @@ PresenterBindingIndex::find(Id source, Id block, ProductBindingKind kind,
       start, rows_.end(), key,
       [](const auto &key, const auto &row) { return key < binding_key(row); });
   return {start, end};
+}
+
+namespace {
+PresenterPathEvidence image_evidence(const InlinePresenterResource &a,
+                                     const PresenterResourceReference &b) {
+  using E = PresenterPathEvidence;
+  if (a.null_path || a.raw_path.empty() || b.raw_path.empty() ||
+      a.raw_path.find('\0') != a.raw_path.npos ||
+      b.raw_path.find('\0') != b.raw_path.npos)
+    return E::unavailable;
+  auto slash = [](char c) { return c == '\\' ? '/' : c; };
+  if (std::equal(a.raw_path.begin(), a.raw_path.end(), b.raw_path.begin(),
+                 b.raw_path.end(), [&](char x, char y) {
+                   return slash(x) == slash(y);
+                 }))
+    return E::same_path;
+  if (b.reference && b.reference->embedded && b.reference->embedded->local &&
+      b.status == "embedded_resource") {
+    std::string_view path = a.raw_path;
+    if (auto pos = path.find_last_of("/\\"); pos != path.npos)
+      path.remove_prefix(pos + 1);
+    auto key = std::string_view(b.reference->embedded->chunk_name);
+    if (!path.empty() && key.starts_with("nwd:") && key.substr(4) == path)
+      return E::embedded_leaf;
+  }
+  return E::different_path;
+}
+} // namespace
+
+PresenterImageIndex::PresenterImageIndex(const Project &p, uint64_t max_rows,
+                                         uint64_t max_work) {
+  using detail::require;
+  auto charge = [&](uint64_t n = 1) {
+    require(n <= max_work, "Presenter image join work limit");
+    max_work -= n;
+  };
+  const auto &files = p.inline_presenter_resources;
+  require(files.size() < none && p.presenter_resources.size() < none &&
+              p.nodes.size() < none,
+          "Presenter image ID limit");
+  using ModelKey = std::pair<Id, Id>;
+  using Key = std::pair<Id, Id>;
+  struct Attachments {
+    std::vector<Id> nodes;
+    std::map<Key, std::vector<Id>> attributes;
+  };
+  std::map<ModelKey, Attachments> models;
+  charge(files.size());
+  for (Id i = 0; i < files.size(); ++i) {
+    const auto &r = files[i];
+    if (r.block != none || r.record.scope != ModelRecordScope::metadata)
+      continue;
+    charge();
+    models[{r.source, r.model}].attributes[{r.record.index, r.record.object}]
+        .push_back(i);
+  }
+  if (models.empty())
+    return;
+  charge(p.nodes.size());
+  for (Id i = 0; i < p.nodes.size(); ++i) {
+    const auto &n = p.nodes[i];
+    auto model = models.find({n.source, n.model});
+    if (model != models.end())
+      model->second.nodes.push_back(i);
+  }
+  for (const auto &[key, entries] : models) {
+    if (entries.nodes.empty())
+      continue;
+    const auto [sid, mid] = key;
+    require(sid < p.sources.size() && p.sources[sid].scene &&
+                mid < p.sources[sid].scene->models.size(),
+            "Presenter image model");
+    const auto &m = p.sources[sid].scene->models[mid];
+    require(m.paths.size() < none, "Presenter image path limit");
+    charge(m.paths.size());
+    for (Id path = 0; path < m.paths.size(); ++path) {
+      if (!path && m.missing_partition() && m.hierarchy_root_alias == none)
+        continue;
+      const auto &attrs = path_object(m, path).attributes;
+      require(attrs.size() < none, "Presenter image attribute limit");
+      charge(attrs.size());
+      for (Id slot = 0; slot < attrs.size(); ++slot) {
+        const auto ref = attrs[slot];
+        auto found = entries.attributes.find({ref.graph, ref.object});
+        if (found == entries.attributes.end())
+          continue;
+        for (Id id : found->second)
+          for (Id node : entries.nodes) {
+            require(uses_.size() < max_rows, "Presenter image use limit");
+            uses_.push_back({id, node, path, slot});
+          }
+      }
+    }
+  }
+  std::stable_sort(uses_.begin(), uses_.end(), [](const auto &a, const auto &b) {
+    return a.resource < b.resource;
+  });
+  if (uses_.empty() || p.presenter_resources.empty())
+    return;
+
+  // A node-level selector must resolve to the very same occurrence.
+  // A material override from a parent NWF is not the saved source material.
+  using BindingKey = std::tuple<Id, Id, Id>;
+  std::map<BindingKey, std::vector<Id>> by_record;
+  charge(p.presenter_resources.size());
+  for (Id i = 0; i < p.presenter_resources.size(); ++i) {
+    const auto &r = p.presenter_resources[i];
+    if (r.owner_kind != PresenterResourceOwnerKind::material ||
+        r.property_name != "file name" || !models.contains({r.source, r.model}))
+      continue;
+    charge(r.binding_records.size());
+    for (Id b : r.binding_records)
+      by_record[{r.source, r.block, b}].push_back(i);
+  }
+  if (by_record.empty())
+    return;
+  PresenterBindingIndex bindings(p, max_work, max_work);
+  // A node selector identifies a shared object. Keep all paths to that
+  // object, but never extend a path-only selector to its siblings.
+  auto target_key = [&](Id node, Id path) {
+    const auto &n = p.nodes[node];
+    const auto &m = p.sources[n.source].scene->models[n.model];
+    auto ref = path_reference(m, path);
+    return std::tuple{node, ref.graph, ref.object};
+  };
+  std::map<std::tuple<Id, Id, Id>, std::vector<std::pair<Id, Id>>> targets;
+  charge(bindings.assignments().size());
+  for (const auto &a : bindings.assignments()) {
+    const auto &b = a.target;
+    if (b.kind != ProductBindingKind::presenter_material || !b.node_scope ||
+        b.status != ProductBindingStatus::resolved || b.project_root ||
+        a.product_binding != none || b.node >= p.nodes.size())
+      continue;
+    auto found = by_record.find({a.source, b.block, b.record});
+    if (found == by_record.end())
+      continue;
+    charge(found->second.size());
+    const auto &node = p.nodes[b.node];
+    for (Id id : found->second) {
+      const auto &r = p.presenter_resources[id];
+      if (node.source == r.source && node.model == r.model &&
+          a.material == r.entity && a.archive == r.archive)
+        targets[target_key(b.node, b.path)].emplace_back(id, b.record);
+    }
+  }
+  std::map<const LightWorksArchive *, PresenterShaderIndex> shaders;
+  for (auto &use : uses_) {
+    const auto &file = files[use.resource];
+    if (file.owner_kind != PresenterResourceOwnerKind::material ||
+        file.shader_name.empty())
+      continue;
+    auto it = targets.find(target_key(use.node, use.path));
+    if (it == targets.end())
+      continue;
+    charge(it->second.size());
+    use.first_candidate = candidates_.size();
+    for (const auto &[id, record] : it->second) {
+      const auto &r = p.presenter_resources[id];
+      auto archive = presenter_archive(p, r.source, r.block, r.archive);
+      if (!archive)
+        continue;
+      if (!shaders.contains(archive))
+        charge(archive->objects.size());
+      const auto &index =
+          shaders.try_emplace(archive, *archive, archive->objects.size())
+              .first->second;
+      auto owners = index.owners(r.object);
+      charge(owners.size());
+      for (Id owner : owners) {
+        const auto *shader = index.shader(owner);
+        if (!shader || shader->conflicting_fields ||
+            shader->type_name != file.shader_name)
+          continue;
+        auto args = index.arguments(owner);
+        charge(args.size());
+        for (const auto &arg : args) {
+          if (arg.object != r.object || arg.conflicting_fields ||
+              arg.name != r.property_name || !arg.value ||
+              arg.value->id != r.value_field)
+            continue;
+          auto value = std::get_if<std::string>(&arg.value->value);
+          if (!value || *value != r.raw_path)
+            continue;
+          require(candidates_.size() < max_rows, "Presenter image candidate limit");
+          candidates_.push_back(
+              {id, record, owner, arg.slot, image_evidence(file, r)});
+        }
+      }
+    }
+    use.candidate_count = candidates_.size() - use.first_candidate;
+  }
+}
+
+std::span<const PresenterImageUse>
+PresenterImageIndex::find(Id resource) const noexcept {
+  auto start = std::lower_bound(uses_.begin(), uses_.end(), resource,
+                                [](const auto &r, Id id) { return r.resource < id; });
+  auto end = std::upper_bound(start, uses_.end(), resource,
+                              [](Id id, const auto &r) { return id < r.resource; });
+  return {start, end};
+}
+std::span<const PresenterImageCandidate>
+PresenterImageIndex::candidates(const PresenterImageUse &use) const {
+  detail::require(use.first_candidate <= candidates_.size() &&
+                      use.candidate_count <= candidates_.size() - use.first_candidate,
+                  "Presenter image candidate range");
+  return std::span<const PresenterImageCandidate>(candidates_)
+      .subspan(use.first_candidate, use.candidate_count);
 }
 } // namespace nwd

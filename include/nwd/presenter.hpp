@@ -150,4 +150,37 @@ public:
   std::span<const PresenterAssignment>
   find(Id source, Id block, ProductBindingKind kind, Id record) const noexcept;
 };
+
+// Evidence for an inline material on one exact project occurrence.
+// An embedded leaf match alone does not prove byte identity. No candidate
+// changes the saved path, resolution status or bytes of the inline record.
+enum class PresenterPathEvidence {
+  same_path, embedded_leaf, different_path, unavailable
+};
+struct PresenterImageCandidate {
+  Id resource = none; // Project::presenter_resources
+  Id binding = none;  // node-scoped PresenterData::material_bindings
+  Id shader = none, argument_slot = none; // LightWorks object IDs
+  PresenterPathEvidence evidence = PresenterPathEvidence::unavailable;
+};
+struct PresenterImageUse {
+  Id resource = none; // Project::inline_presenter_resources
+  Id node = none, path = none; // project occurrence, model path
+  Id attribute_slot = none; // index in path_object(model, path).attributes
+  size_t first_candidate = 0, candidate_count = 0;
+};
+class PresenterImageIndex {
+  std::vector<PresenterImageUse> uses_;
+  std::vector<PresenterImageCandidate> candidates_;
+
+public:
+  // Index direct model attachments only. For legacy block resources use
+  // binding_records with PresenterBindingIndex. max_work bounds joins.
+  explicit PresenterImageIndex(const Project &, uint64_t max_rows = 20000000,
+                               uint64_t max_work = 100000000);
+  std::span<const PresenterImageUse> uses() const noexcept { return uses_; }
+  std::span<const PresenterImageUse> find(Id inline_resource) const noexcept;
+  std::span<const PresenterImageCandidate>
+  candidates(const PresenterImageUse &) const;
+};
 } // namespace nwd

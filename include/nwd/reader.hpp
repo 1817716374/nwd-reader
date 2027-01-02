@@ -551,6 +551,8 @@ struct ObjectGraph {
   // Present when the reader encountered an inline spatial list or root.
   // An attachment conflict does not remove records or change object IDs.
   std::optional<LegacySpatialAttachments> legacy_spatial_attachments;
+  // Sparse object IDs with inline Presenter file-name arguments.
+  std::vector<Id> presenter_file_owners;
 };
 struct Path {
   Id parent = none, object = none;
@@ -5125,6 +5127,7 @@ struct LegacyShaderArgument {
   std::string name;
   uint32_t type = 0;
   LightWorksValue value;
+  bool null_string = false;
 };
 struct LegacyShader {
   std::string name;
@@ -6111,6 +6114,21 @@ struct PresenterResourceReference {
   std::shared_ptr<const std::vector<uint8_t>>
       bytes; // shared embedded/external bytes when texture loading is enabled
 };
+// A file-name argument in a model attribute or an older Presenter block.
+// block == none identifies a model record. Otherwise entity and bindings
+// refer to the original product block, as for PresenterResourceReference.
+struct InlinePresenterResource {
+  Id source = none, model = none;
+  ModelRecord record;
+  Id block = none, entity = none;
+  PresenterResourceOwnerKind owner_kind = PresenterResourceOwnerKind::material;
+  std::vector<Id> binding_records;
+  Id slot = none, argument = none; // slot only applies to material shaders
+  std::string shader_name, raw_path, status;
+  bool null_path = false;
+  std::shared_ptr<const ProjectFileReference> reference;
+  std::shared_ptr<const std::vector<uint8_t>> bytes;
+};
 enum class NwfAppearanceEvidence {
   missing_anchor, ambiguous_anchor, missing_target, ambiguous_target,
   unavailable_bounds, changed_bounds, conflicting_target, eligible,
@@ -6218,6 +6236,8 @@ struct Project {
   std::vector<Id> texture_targets; // indices into textures
   std::vector<NativeRfaTarget> rfa_targets; // saved NWF occurrences, parents first
   std::shared_ptr<const LightResources> light_resources;
+  // reader.products enables discovery. load_textures controls byte reads.
+  std::vector<InlinePresenterResource> inline_presenter_resources;
 };
 // One dictionary lookup in one source layer. A hit with an empty list
 // explicitly clears that value. Different blocks are never merged by name.
