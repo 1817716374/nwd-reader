@@ -1,5 +1,7 @@
 #pragma once
 #include "reader.hpp"
+#include "plot.hpp"
+#include "text.hpp"
 
 namespace nwd {
 struct GeometryBlock {
@@ -16,6 +18,37 @@ struct GeometryBatch {
   std::vector<Id> slots;         // request position -> records index
   uint32_t blocks_read = 0;
   uint64_t bytes_inflated = 0;
+};
+
+// Offsets in the decoded shared-node chunk. An alias has its own extent
+// but refers to the original object, even when it was defined within a root.
+struct SharedNodeSlot {
+  enum class Kind { null_value, definition, alias };
+  uint64_t offset = 0, end = 0;
+  Id object = none, wire_id = 0;
+  Kind kind = Kind::null_value;
+};
+
+struct GeometryResources;
+class GeometrySelection {
+  friend class GeometryStore;
+  std::shared_ptr<const GeometryResources> resources_;
+  GeometryBatch batch_;
+  GeometrySelection() = default;
+  const Geometry &at(Id page) const;
+
+public:
+  // All views borrow from this selection. Page numbers are original store IDs.
+  const GeometryBatch &batch() const noexcept { return batch_; }
+  std::optional<size_t> shared_chunk() const noexcept;
+  const ObjectGraph *shared_nodes() const noexcept;
+  std::span<const SharedNodeSlot> shared_slots() const noexcept;
+  // Omit owner for a text page, supply the graph object for nested text.
+  std::optional<TextGeometryView> text(Id page, Id owner = none) const;
+  // Resolve a drawing field from the specified page, including inline links.
+  PlotLinkView plot_link(Id page, Id owner, PlotEdgeRole role) const;
+  // A shared GeomRef may address a page outside this batch.
+  std::optional<Id> referenced_page(Id shared_object) const;
 };
 
 // One indexed LcOpNwdGeometry directory entry. Retains the Document mapping.
@@ -38,5 +71,8 @@ public:
   std::vector<uint8_t> read_raw(Id) const;
   // Only selected blocks are validated. No recursive reference expansion.
   GeometryBatch read(std::span<const Id>) const;
+  // Explicitly decode the matching shared table, even with metadata disabled.
+  // An empty ID span requests the dictionary alone. Cached per store.
+  GeometrySelection read_linked(std::span<const Id>) const;
 };
 } // namespace nwd

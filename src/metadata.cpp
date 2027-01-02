@@ -6,7 +6,7 @@
 #include "xref_string.hpp"
 #include <map>
 #include "spatial_rules.hpp"
-#include "geometry_stream.hpp"
+#include "geometry_resources.hpp"
 #include "shape_fields.hpp"
 #include "legacy_cs.hpp"
 namespace nwd::detail {
@@ -1811,11 +1811,33 @@ public:
       graph.roots.push_back(object());
     r.exact();
   }
-  void shared() {
+  void shared(std::vector<SharedNodeSlot> *slots = nullptr) {
     auto n = count();
     require(n < none && n <= (r.data.size() - r.pos) / 4,
             "truncated shared node dictionary");
-    properties(n);
+    if (!slots) {
+      properties(n);
+      return;
+    }
+    graph.roots.reserve(n);
+    slots->reserve(n);
+    for (Id j = 0; j < n; ++j) {
+      r.align(4);
+      const auto start = r.pos;
+      auto owner = object();
+      graph.roots.push_back(owner);
+      // object() already validated the complete root and any alias target.
+      Cursor header(r.data.subspan(start, r.pos - start));
+      auto wire = header.u32();
+      using Kind = SharedNodeSlot::Kind;
+      auto kind = wire == 0   ? Kind::null_value
+                  : wire == 1 ? Kind::alias
+                              : Kind::definition;
+      if (kind == Kind::alias)
+        wire = header.u32();
+      slots->push_back({start, r.pos, owner, wire, kind});
+    }
+    r.exact();
   }
 };
 #include "plot_reader.inc"
@@ -1912,9 +1934,15 @@ void read_shared_nodes(Model &model, std::span<const uint8_t> bytes,
                        const GeometryStreamContext *context) {
   auto local = context ? *context : GeometryStreamContext{};
   local.version = version;
-  local.use_shared_nodes = false; // enabled only after this table is read
-  GraphReader(bytes, model.shared_nodes, none, version, options, false, &local)
-      .shared();
+  read_shared_table(model, bytes, options, local, nullptr);
+}
+void read_shared_table(Model &model, std::span<const uint8_t> bytes,
+                       const Options &options, GeometryStreamContext local,
+                       std::vector<SharedNodeSlot> *slots) {
+  local.use_shared_nodes = false; // dictionary fields use local objects
+  GraphReader(bytes, model.shared_nodes, none, local.version, options, false,
+              &local)
+      .shared(slots);
 }
 void read_metadata(Model &model, std::span<const uint8_t> file,
                    const std::vector<Chunk> &chunks, uint32_t version,

@@ -1,6 +1,5 @@
 #include "internal.hpp"
-#include "geometry_stream.hpp"
-#include "nwd/geometry_store.hpp"
+#include "geometry_resources.hpp"
 #include <zlib.h>
 #include <type_traits>
 namespace nwd::detail {
@@ -723,6 +722,9 @@ void read_geometry(Model &model, std::span<const uint8_t> file, const Chunk &c,
   auto bytes = inflate_pages(file, index, o.threads);
   const auto &record_offsets = index.offsets;
   const auto count = record_offsets.size() - 1;
+  // Nested references also need the source page count during decoding.
+  auto page_context = context ? *context : GeometryStreamContext{};
+  page_context.geometry_record_count = static_cast<Id>(count);
   model.geometries.resize(count);
   auto parse = [&](unsigned bits, bool raw = false) {
     parallel_for(count, o.threads, [&](size_t i) {
@@ -732,10 +734,10 @@ void read_geometry(Model &model, std::span<const uint8_t> file, const Chunk &c,
         const auto limit = std::min<uint64_t>(
             o.max_objects, o.max_decoded_chunk / (3 * sizeof(float)));
         model.geometries[i] =
-            context
-                ? contextual_record(data, *context, o.normal_bits, limit, &o)
-                : geometry_record(data, bits, raw, raw, nullptr, limit,
-                                  wire_version, use_shared_nodes, &o);
+            context ? contextual_record(data, page_context, o.normal_bits,
+                                        limit, &o)
+                    : geometry_record(data, bits, raw, raw, nullptr, limit,
+                                      wire_version, use_shared_nodes, &o);
       } catch (const Error &e) {
         throw Error("record " + std::to_string(i + 1) + ": " + e.what());
       }
@@ -774,6 +776,82 @@ void read_geometry(Model &model, std::span<const uint8_t> file, const Chunk &c,
 } // namespace nwd::detail
 
 namespace nwd {
+struct GeometryResources {
+  std::optional<size_t> chunk;
+  Model model; // shared graph only, for the same resolvers used by read_scene
+  std::vector<SharedNodeSlot> slots;
+};
+
+std::optional<size_t> GeometrySelection::shared_chunk() const noexcept {
+  return resources_->chunk;
+}
+const ObjectGraph *GeometrySelection::shared_nodes() const noexcept {
+  return resources_->chunk ? &resources_->model.shared_nodes : nullptr;
+}
+std::span<const SharedNodeSlot>
+GeometrySelection::shared_slots() const noexcept {
+  return resources_->slots;
+}
+const Geometry &GeometrySelection::at(Id page) const {
+  const auto &ids = batch_.ids;
+  auto it = std::lower_bound(ids.begin(), ids.end(), page);
+  detail::require(it != ids.end() && *it == page, "geometry page not selected");
+  return batch_.records[it - ids.begin()];
+}
+std::optional<TextGeometryView> GeometrySelection::text(Id page,
+                                                        Id owner) const {
+  const auto &g = at(page);
+  if (owner == none)
+    return text_geometry(resources_->model, g);
+  const auto *graph = detail::page_graph(g);
+  detail::require(graph && owner < graph->objects.size(),
+                  "text owner outside page");
+  if (graph->objects[owner].type != 103)
+    return {};
+  return text_geometry(resources_->model, geometry_object_view(*graph, owner));
+}
+PlotLinkView GeometrySelection::plot_link(Id page, Id owner,
+                                          PlotEdgeRole role) const {
+  const auto *graph = detail::page_graph(at(page));
+  detail::require(graph && owner < graph->objects.size(),
+                  "drawing owner outside page");
+  const PlotLink *field = nullptr;
+  using Role = PlotEdgeRole;
+  if (role == Role::figure_style) {
+    if (auto p = plot_fields<PlotFigure>(*graph, owner))
+      field = &p->style;
+  } else if (role == Role::fill || role == Role::stroke) {
+    if (auto p = plot_fields<PlotPathStyle>(*graph, owner))
+      field = role == Role::fill ? &p->fill : &p->stroke;
+  } else if (role == Role::text_brush) {
+    if (auto p = plot_fields<PlotTextStyle>(*graph, owner))
+      field = &p->brush;
+  } else if (role == Role::embedded_font) {
+    if (auto p = plot_fields<PlotFont>(*graph, owner); p && p->embedded)
+      field = &*p->embedded;
+  }
+  detail::require(field, "missing drawing link field");
+  return resolve_plot_link(resources_->model, *graph, *field);
+}
+std::optional<Id> GeometrySelection::referenced_page(Id owner) const {
+  const auto *graph = shared_nodes();
+  detail::require(graph && owner < graph->objects.size(),
+                  "shared object outside table");
+  if (graph->objects[owner].type != 93)
+    return {};
+  detail::require(bool(graph->geometry_arena), "missing geometry arena");
+  const auto &refs = graph->geometry_arena->references;
+  auto it = std::lower_bound(
+      refs.begin(), refs.end(), owner,
+      [](const GeometryReferenceObject &r, Id id) { return r.owner < id; });
+  detail::require(it != refs.end() && it->owner == owner,
+                  "missing shared geometry reference");
+  if (!it->uses_store)
+    return {};
+  detail::require(it->store_range_checked && it->data_id,
+                  "unchecked shared geometry reference");
+  return it->data_id - 1;
+}
 struct GeometryStore::Impl {
   Document source;
   size_t chunk;
@@ -781,6 +859,9 @@ struct GeometryStore::Impl {
   detail::PageIndex index;
   std::vector<SchemaDefinition> schemas;
   detail::GeometryStreamContext context;
+  std::optional<size_t> shared_chunk;
+  mutable std::mutex resources_mutex;
+  mutable std::shared_ptr<const GeometryResources> resources;
 
   Impl(const Document &doc, size_t slot) : source(doc), chunk(slot) {
     using namespace detail;
@@ -815,6 +896,7 @@ struct GeometryStore::Impl {
                                     doc.version() <= 455 && name == shared)) {
         require(!context.use_shared_nodes, "duplicate shared-nodes chunk");
         context.use_shared_nodes = true;
+        shared_chunk = i;
       } else if (name == "LcOpCommonSchemas") {
         require(!have_schemas, "duplicate common schema table");
         schemas = decode_schemas(doc.read_chunk(i), doc.version());
@@ -826,6 +908,30 @@ struct GeometryStore::Impl {
       context.compression.flags = 0x01 | 0x10 | 0x20;
   }
 };
+GeometrySelection GeometryStore::read_linked(std::span<const Id> ids) const {
+  GeometrySelection out;
+  out.batch_ = read(ids);
+  auto &s = *impl_;
+  std::lock_guard lock(s.resources_mutex);
+  if (!s.resources) {
+    auto resources = std::make_shared<GeometryResources>();
+    resources->chunk = s.shared_chunk;
+    if (s.shared_chunk) {
+      const auto i = *s.shared_chunk;
+      const auto &c = s.source.chunks()[i];
+      const auto &o = s.source.options();
+      detail::require(c.flags == 1 || (s.context.version < 28 && !c.flags),
+                      "shared-nodes encoding");
+      detail::require(c.flags || c.size <= o.max_decoded_chunk,
+                      "shared-nodes size limit");
+      detail::read_shared_table(resources->model, s.source.read_chunk(i), o,
+                                s.context, &resources->slots);
+    }
+    s.resources = std::move(resources);
+  }
+  out.resources_ = s.resources;
+  return out;
+}
 GeometryStore::GeometryStore(const Document &doc, size_t slot)
     : impl_(std::make_shared<Impl>(doc, slot)) {}
 size_t GeometryStore::chunk_index() const noexcept { return impl_->chunk; }

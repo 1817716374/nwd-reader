@@ -3067,6 +3067,25 @@ Select the model’s `LcOpNwdGeometry` directory index from `doc.chunks()`. IDs 
 
 Random access requires an index consistent with fixed-size blocks. The entire decoded geometry stream must fit `max_decoded_chunk`. Only selected data blocks are checked for integrity. Shared styles and external references retain their source identities. Use `read_scene()` or `load_project()` for model-level links.
 
+#### 共享节点与样式 / Shared nodes and styles
+
+```cpp
+#include <nwd/geometry_store.hpp>
+
+std::optional<std::string> page_font(const nwd::GeometryStore &store,
+                                     nwd::Id page) {
+    const auto selected = store.read_linked(std::span(&page, 1));
+    const auto text = selected.text(page);
+    if (text && text->style && text->style->typeface)
+        return std::string(*text->style->typeface);
+    return std::nullopt;
+}
+```
+
+`read_linked(ids)` 返回选中记录和同一模型的共享节点表，即使关闭了 `metadata` 也会读取该表。传入空列表可单独查看字典。成功解码的表在同一个 `GeometryStore` 中复用。`shared_chunk()` 区分缺表和空表，`shared_slots()` 保留各槽的定义、别名或空值、原始对象号、图内对象号和解压后字节范围。用原始页号调用 `text(page, owner)` 查看嵌套文字，`plot_link(page, owner, role)` 查询图形样式、填充、描边、文字画刷或内嵌字体。`referenced_page(object)` 接受共享图内对象号，返回分页几何引用指向的页号，即使该页未被选中。使用视图时请保留选择结果。
+
+`read_linked(ids)` reads the selected records and the model’s shared table even with `metadata` disabled. Pass an empty span for just the dictionary. The store caches a successful decode. Use `shared_chunk()` to distinguish a missing table from an empty one. Each `shared_slots()` entry retains its definition, alias or null marker, wire ID, graph object ID and decoded byte range. With the original page ID, use `text(page, owner)` for nested text or `plot_link(page, owner, role)` for figure style, fill, stroke, text brush and embedded font links. Pass a shared graph object ID to `referenced_page(object)` to locate a paged geometry reference even outside the selection. Keep the selection alive while using borrowed views.
+
 #### 片段透明度 / Fragment transparency
 
 ```cpp
